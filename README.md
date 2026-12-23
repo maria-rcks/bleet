@@ -1,4 +1,7 @@
-# bleet
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="logo/wordmark-dark.svg">
+  <img src="logo/wordmark-light.svg" alt="bleet" height="56">
+</picture>
 
 One command to run a job on whichever machine has room, and one page that shows them all.
 
