@@ -20,6 +20,8 @@ const KEEP_WORK_S: u64 = 7 * 86_400
 const SWEEP_MS: u64 = 3_600_000
 const HEALTH_MS: u64 = 60_000
 const THREADS_MS: u64 = 30_000
+const LOOK_MS: u64 = 600_000
+const LOGINS_MS: u64 = 3_600_000
 const NONE: u64 = std.u64.MAX
 
 const LISTENER: u64 = 1
@@ -66,13 +68,13 @@ pub struct Job {
 pub struct Serve {
     pub cfg: bleet.config.Config, pub me: u64, lib: mutual.Library, circle: mutual.Circle, file: std.sys.Stat, pub wrong: str,
     poller: std.sys.Poller, listener: i32, page: i32,
-    pub conns: Vec<Conn>, pub peers: Vec<Peer>, pub jobs: Vec<Job>, kept: Vec<str>, swept: u64, user_ok: bool,
+    pub conns: Vec<Conn>, pub peers: Vec<Peer>, pub jobs: Vec<Job>, kept: Vec<str>, swept: u64, user_ok: bool, user_asked: bool,
     pub web: bleet.web.Web,
     pub now: u64, pub wall: i64, sampler: bleet.sample.Sampler, pub state: bleet.talk.State,
     pub groups: bleet.groups.Groups, others: u64, steal: u64, jobs_us: u64, sampled: u64, boot: str,
     pub history: bleet.history.History, self_path: str, crowded: bool, changed: bool,
     teller: bleet.alert.Teller, began: bleet.alert.Began, born: u64,
-    vessels: Vec<Vessel>, passages: Vec<Passage>, billed: u64, bill_pid: i32, asked: u64, ask_pid: i32, read_at: u64, read_pid: i32, pub book: bleet.outage.Book,
+    vessels: Vec<Vessel>, passages: Vec<Passage>, billed: u64, bill_pid: i32, asked: u64, ask_pid: i32, read_at: u64, read_pid: i32, looked_at: u64, scan_pid: i32, login_at: u64, login_pid: i32, pub book: bleet.outage.Book,
 }
 
 fn token(slot: u64, gen: u64) -> u64 { 256 + slot + (gen & 0xff_ffff) * (1 << 32) }
@@ -88,6 +90,7 @@ pub fn run() needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys }
     let file = config_file()
     let cfg = bleet.config.read()?
     let self_ = bleet.config.me(cfg, lib)?
+    let cfg = bleet.config.from_here(cfg, self_.at)
     let circle = cfg.circle(lib, self_.secret)?
     let m = cfg.machines[self_.at].clone()
     for d in ["jobs", "history", "boats"] { std.sys.Fs.make_dir_all("${cfg.dir}/$d") catch { _ => fail bleet.sys.Trouble { why: "cannot make ${cfg.dir}/$d" } } }
@@ -103,13 +106,13 @@ pub fn run() needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys }
     let history = bleet.history.History.load("${cfg.dir}/history", [x.name.clone() for x in cfg.machines])
     let s = Serve {
         cfg: cfg.clone(), me: self_.at, lib, circle, file, wrong: "",
-        poller, listener, page, conns: [], peers: [new_peer(history, i, wall) for i in 0..cfg.machines.len()], jobs: [], kept: [], swept: 0, user_ok: false,
+        poller, listener, page, conns: [], peers: [new_peer(history, i, wall) for i in 0..cfg.machines.len()], jobs: [], kept: [], swept: 0, user_ok: false, user_asked: false,
         web: bleet.web.Web.empty(),
         now, wall, sampler: bleet.sample.Sampler.new(), state: bleet.talk.State { name: m.name.clone() },
         groups, others: 0, steal: 0, jobs_us: 0, sampled: 0, boot: bleet.sys.text("/proc/sys/kernel/random/boot_id").trim().clone(),
         history, self_path: std.sys.Process.self_path() ?? "", crowded: false, changed: false,
         teller: bleet.alert.Teller.load("${cfg.dir}/told.json"), began: bleet.alert.Began.new(), born: now,
-        vessels: [], passages: [], billed: 0, bill_pid: 0, asked: 0, ask_pid: 0, read_at: 0, read_pid: 0, book: bleet.outage.load("${cfg.dir}/outages.json"),
+        vessels: [], passages: [], billed: 0, bill_pid: 0, asked: 0, ask_pid: 0, read_at: 0, read_pid: 0, looked_at: 0, scan_pid: 0, login_at: 0, login_pid: 0, book: bleet.outage.load("${cfg.dir}/outages.json"),
     }
     s.adopt()
     s.adopt_boats()
@@ -233,7 +236,7 @@ fn Serve.drop_conn(mut s: Serve, i: u64) needs { std.sys.Host, bleet.sys.C, mutu
     match s.conns[i].role {
         .Peer { p } => { s.peers[p].conn = NONE; s.peers[p].dial_at = s.now + REDIAL_MS },
         .Hands => s.hands_gone(id),
-        .Sweeper => if !s.user_ok { s.swept = s.now.saturating_sub(SWEEP_MS - 30_000) },
+        .Sweeper => { s.user_asked = true; if !s.user_ok { s.swept = s.now.saturating_sub(SWEEP_MS - 30_000) } },
         .Called => {
             s.caller_gone(id, s.conns[i].ended)
             if half is .Some(h) && s.conns[h].role is .Through { .. } { s.drop_conn(h) }
@@ -315,6 +318,7 @@ priv fn Serve.reread(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Nat
 priv fn Serve.apply(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } fails { bleet.sys.Trouble } {
     let cfg = bleet.config.read()?
     let self_ = bleet.config.me(cfg, s.lib)?
+    let cfg = bleet.config.from_here(cfg, self_.at)
     let circle = cfg.circle(s.lib, self_.secret)?
     let old = s.cfg.clone()
     let history = std.mem.replace(mut s.history, bleet.history.History { lines: [] })
@@ -336,6 +340,13 @@ priv fn Serve.apply(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Nati
     s.cfg = cfg
     for j in 0..s.jobs.len() { if s.jobs[j].stage == .Running && s.cfg.at(s.jobs[j].spec.from) is .None { s.groups.kill(s.jobs[j].spec.id) } }
     bleet.config.settle_key(s.cfg, s.lib)
+}
+
+/// Whether this machine can take jobs at all.
+fn Serve.judge_itself(mut s: Serve) needs { std.sys.Env, std.sys.Fs, bleet.sys.C } {
+    let m = s.mine()
+    s.state.why_not = if m.from.is_empty() { "it takes jobs from nobody" } else if !s.groups.ok() { s.groups.why_not.clone() } else if !is_closed(bleet.config.home()) { "its owner's home folder can be read by every user" } else if !s.user_ok { "the user ${s.cfg.jobs_user} is not set up" } else { "" }
+    s.state.takes = s.state.why_not.is_empty()
 }
 
 priv fn Serve.measure(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
@@ -367,8 +378,7 @@ priv fn Serve.measure(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Na
         s.groups.lid(s.state.cap_cores)
     }
     let r = s.room()
-    s.state.why_not = if m.from.is_empty() { "it takes jobs from nobody" } else if !s.groups.ok() { s.groups.why_not.clone() } else if !is_closed(bleet.config.home()) { "its owner's home folder can be read by every user" } else if !s.user_ok { "the user ${s.cfg.jobs_user} is not set up" } else { "" }
-    s.state.takes = s.state.why_not.is_empty()
+    s.judge_itself()
     s.state.limit_cores = r.limit_cores / 1000
     s.state.limit_mb = r.limit_mb
     s.state.tells = !m.alert.is_empty() && !s.teller.broken
@@ -377,6 +387,8 @@ priv fn Serve.measure(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Na
     s.measure_boats()
     s.measure_health()
     s.measure_threads()
+    s.measure_fills()
+    s.measure_logins()
     s.keep_book()
     s.publish()
     for p in 0..s.peers.len() { if s.peers[p].heard > 0 && s.now - s.peers[p].heard < SILENT_MS && s.peers[p].state is .Some(x) { s.history.add(p, s.wall, x) } }
@@ -412,6 +424,41 @@ priv fn Serve.measure_threads(mut s: Serve) needs { std.sys.Host, bleet.sys.C, m
         s.read_pid = start_alone(cmd)
     }
     s.state.threads = bleet.threads.last(file, s.wall / 1_000_000_000)
+}
+
+/// Starts a scan when one is due: a single one at a time, and never right after a start.
+priv fn Serve.measure_fills(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    if s.scan_pid > 0 { let status: i32 = 0; if bleet.sys.C.waitpid(s.scan_pid, mut status, 1) != 0 { s.scan_pid = 0; s.looked_at = 0 } }
+    if s.looked_at > 0 && s.now - s.looked_at < LOOK_MS { return }
+    s.looked_at = s.now
+    s.state.fills = []
+    let at = s.sampler.mounts()
+    for i in 0..at.len() {
+        if i >= s.state.disks.len() { break }
+        let file = "${s.cfg.dir}/fill-$i.json"
+        let f = bleet.disk.last(file)
+        // Its place in the list may have been another disk's.
+        if f.at != at[i] { f = bleet.disk.Fill { at: "" } }
+        if s.scan_pid == 0 && s.mine().scan && s.now - s.born > LOOK_MS && bleet.disk.is_due(f, s.state.disks[i], s.wall / 1_000_000_000) {
+            let cmd = std.sys.command(s.self_path)
+            for a in ["__disk", at[i].clone(), file.clone(), s.groups.aside()] { std.sys.arg(mut cmd, a) }
+            s.scan_pid = start_alone(cmd)
+        }
+        if f.at_s > 0 { f.at = s.state.disks[i].at.clone(); s.state.fills.push(f) }
+    }
+}
+
+/// Asks once an hour when logins end.
+priv fn Serve.measure_logins(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    let file = "${s.cfg.dir}/logins.json"
+    if s.login_pid > 0 { let status: i32 = 0; if bleet.sys.C.waitpid(s.login_pid, mut status, 1) != 0 { s.login_pid = 0 } }
+    if s.login_pid == 0 && (s.login_at == 0 || s.now - s.login_at > LOGINS_MS) {
+        s.login_at = s.now
+        let cmd = std.sys.command(s.self_path)
+        for a in ["__logins", "${bleet.config.folder()}/logins", file.clone()] { std.sys.arg(mut cmd, a) }
+        s.login_pid = start_alone(cmd)
+    }
+    s.state.logins = bleet.logins.last(file)
 }
 
 /// Writes outages down, and tells the others of them.
@@ -467,9 +514,7 @@ priv fn Serve.publish(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Na
 /// This machine's state for another one. Commands and folders only go to those that may send jobs
 /// here: they could look at them anyway.
 priv fn Serve.state_for(s: Serve, who: str) -> bleet.talk.State {
-    let st = s.state.clone()
-    if !s.may_send(who) { for j in mut st.jobs { j.line = ""; j.place = "" }; st.threads = bleet.threads.untitled(st.threads) }
-    st
+    if s.may_send(who) { s.state.clone() } else { bleet.talk.bare(s.state) }
 }
 
 pub fn Serve.may_send(s: Serve, who: str) -> bool { !who.is_empty() && s.cfg.machines[s.me].from.contains(who) }
@@ -525,7 +570,7 @@ priv fn Serve.hear_state(mut s: Serve, i: u64, body: [u8]) needs { std.sys.Host,
 
 priv fn Serve.hear_all(mut s: Serve, i: u64) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
     let all = s.all()
-    if !s.may_send(s.conns[i].w.who) && s.conns[i].w.who != s.state.name { for x in mut all { if x.state is .Some(st) { let y = st.clone(); y.threads = bleet.threads.untitled(y.threads); for j in mut y.jobs { j.line = ""; j.place = "" }; x.state = .Some(y) } } }
+    if !s.may_send(s.conns[i].w.who) && s.conns[i].w.who != s.state.name { for x in mut all { if x.state is .Some(st) { x.state = .Some(bleet.talk.bare(st)) } } }
     s.conns[i].w.send_json(bleet.talk.ALL, all)
 }
 

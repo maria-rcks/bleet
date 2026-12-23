@@ -5,6 +5,15 @@ namespace bleet.page
 @derive(std.Json)
 struct Page { at: i64, me: str, machines: Vec<Machine>, warnings: Vec<Warning>, cloud: Option<Cloud>, outages: Vec<Outage> }
 
+/// What fills one disk. Growth is since the scan before.
+@derive(std.Json)
+struct Fill { at: str, seen: i64, whole: bool, unread_mb: u64, mb: u64, kinds: Vec<bleet.disk.Kind>, spots: Vec<Spot> }
+@derive(std.Json)
+struct Spot { id: str, mb: u64, grew_mb: i64, file: bool }
+
+@derive(std.Json)
+struct Login { id: str, kind: str, ends: i64, named: bool }
+
 /// An outage that is over and that the owner has not clicked away.
 @derive(std.Json)
 struct Outage { name: str, from: i64, to: i64 }
@@ -24,7 +33,7 @@ struct Machine {
     name: str, down: bool, sleeps: bool, known: bool, heard_at: i64, os: str, up_s: u64, cores: u64, cpu: u64, cpu_jobs: u64, steal: u64,
     memory_mb: u64, used_mb: u64, jobs_mb: u64, swap_mb: u64, swap_used_mb: u64, heat: u64,
     disks: Vec<bleet.talk.Disk>, eaters: Vec<bleet.talk.Eater>, agents: Vec<bleet.talk.Eater>, jobs: Vec<Job>, queue: Vec<Waiting>,
-    services: Vec<bleet.talk.Service>, others_failed: Vec<str>, system: bleet.health.System, threads_state: str, threads: Vec<Thread>, clock_off_s: i64, services_running: u64, services_known: bool, takes: bool, limit_cores: u64, limit_mb: u64, cap_cores: u64,
+    services: Vec<bleet.talk.Service>, others_failed: Vec<str>, system: bleet.health.System, threads_state: str, threads: Vec<Thread>, fills: Vec<Fill>, logins: Vec<Login>, clock_off_s: i64, services_running: u64, services_known: bool, takes: bool, limit_cores: u64, limit_mb: u64, cap_cores: u64,
 }
 
 @derive(std.Json)
@@ -33,7 +42,7 @@ struct Job { id: str, from: str, what: str, state: str, cores: u64, memory_mb: u
 @derive(std.Json)
 struct Waiting { from: str, what: str, cores: u64, memory_mb: u64, since: i64 }
 
-/// `kind` is down, system, disk, memory, heat, service, clock or config.
+/// `kind` is down, system, login, disk, memory, heat, service, clock or config.
 @derive(std.Json)
 struct Warning { kind: str, machine: str, text: str }
 
@@ -66,16 +75,25 @@ fn one(x: bleet.talk.Seen, at: i64, names: Vec<str>) -> Machine {
         services: [bleet.talk.Service { name: bleet.talk.plain_name(v.name), state: if v.state == "failed" || v.state == "stopped" || v.state == "missing" { v.state.clone() } else { "restarting" } } for v in s.services],
         others_failed: [bleet.talk.plain_name(v.name) for v in s.others_failed], system: bleet.health.plain(s.system),
         threads_state: if s.threads.state == "known" || s.threads.state == "unknown" { s.threads.state.clone() } else { "absent" },
-        threads: [Thread { id: t.id.clone(), project: bleet.talk.plain_words(t.project), model: bleet.talk.plain_name(t.model), since: heard - t.age_ms.to_i64(), asks: t.asks, queued: t.queued } for t in s.threads.all if is_id(t.id)], clock_off_s: x.clock_off_s,
+        threads: [Thread { id: t.id.clone(), project: bleet.talk.plain_words(t.project), model: bleet.talk.plain_name(t.model), since: heard - t.age_ms.to_i64(), asks: t.asks, queued: t.queued } for t in s.threads.all if is_id(t.id)],
+        fills: [Fill {
+            at: disk_name(f.at), seen: (f.at_s - x.clock_off_s) * 1000, whole: f.whole, unread_mb: if f.closed > 0 && f.whole { f.taken_mb.saturating_sub(f.mb) } else { 0 }, mb: f.mb,
+            kinds: [k.clone() for k in f.kinds if bleet.disk.is_kind(k.name)], spots: [Spot { id: p.id.clone(), mb: p.mb, grew_mb: p.grew_mb, file: p.file } for p in f.spots if is_id(p.id)],
+        } for f in s.fills],
+        logins: [Login { id: l.id.clone(), kind: bleet.talk.plain_name(l.kind), ends: (l.expires_s - x.clock_off_s) * 1000, named: true } for l in s.logins.all if is_id(l.id)], clock_off_s: x.clock_off_s,
         services_running: s.services_running, services_known: s.services_known, takes: s.takes, limit_cores: s.limit_cores, limit_mb: s.limit_mb, cap_cores: s.cap_cores,
     }
 }
 
 fn known(names: Vec<str>, n: str) -> str { if names.contains(n) { n.clone() } else { "" } }
 
-fn warn(m: Machine) -> Vec<Warning> {
+fn warn(m: Machine, at: i64) -> Vec<Warning> {
     let out: Vec<Warning> = []
     if m.down { if !m.sleeps { out.push(Warning { kind: "down", machine: m.name.clone(), text: "" }) }; return out }
+    for l in m.logins {
+        let left = (l.ends - at) / 1000
+        if left < bleet.logins.SOON_S { out.push(Warning { kind: "login", machine: m.name.clone(), text: if left <= 0 { "The ${l.kind} login has ended" } else { "The ${l.kind} login ends in ${bleet.fleet.span(left.to_u64() * 1000)}" } }) }
+    }
     for p in m.system.problems { out.push(Warning { kind: "system", machine: m.name.clone(), text: if p == bleet.health.OTHER { "Not healthy" } else { p.clone() } }) }
     for d in m.disks { if bleet.alert.is_full(d) { out.push(Warning { kind: "disk", machine: m.name.clone(), text: "${d.free_mb / 1024} GB left on ${d.at}" }) } }
     if m.memory_mb > 0 && m.used_mb.saturating_mul(100) > m.memory_mb.saturating_mul(94) { out.push(Warning { kind: "memory", machine: m.name.clone(), text: "Memory is nearly full" }) }
@@ -101,7 +119,7 @@ pub fn state(s: bleet.serve.Serve) -> str {
     let names = [m.name.clone() for m in s.cfg.machines]
     let machines = [one(x, at, names) for x in s.all()]
     let warnings: Vec<Warning> = []
-    for m in machines { for w in warn(m) { warnings.push(w.clone()) } }
+    for m in machines { for w in warn(m, at) { warnings.push(w.clone()) } }
     if !s.wrong.is_empty() { warnings.push(Warning { kind: "config", machine: s.state.name.clone(), text: "The changed list of machines is wrong, so the old one is used" }) }
     std.json.encode(Page { at, me: s.state.name.clone(), machines, warnings, cloud: cloud(s.all(), at), outages: [Outage { name: o.name.clone(), from: o.from_s * 1000, to: o.to_s * 1000 } for o in s.outages()] })
 }
@@ -183,6 +201,16 @@ pub fn answer(mut s: bleet.serve.Serve, web: bleet.web.Web, q: bleet.web.Query) 
         for x in s.all() { if x.state is .Some(st) { for j in st.jobs { if j.id == id { return json(200, std.json.encode(Shown { text: "${j.line}\n${j.place}" })) } } } }
         return refuse(404, "That job is gone.")
     }
+    if q.path == "/api/folder" || q.path == "/api/login" {
+        let id = q.param("id")
+        for x in s.all() {
+            let .Some(st) = x.state else { continue }
+            let found: Option<str> = .None
+            if q.path == "/api/folder" { for f in st.fills { for p in f.spots { if p.id == id { found = .Some(p.path.clone()) } } } } else { for l in st.logins.all { if l.id == id { found = .Some(l.label.clone()) } } }
+            if found is .Some(t) { return json(200, std.json.encode(Shown { text: if t.is_empty() { "Only the page of ${x.name} can show this" } else { t.clone() } })) }
+        }
+        return refuse(404, "That is gone.")
+    }
     if q.path == "/api/thread" {
         let id = q.param("id")
         for x in s.all() { if x.state is .Some(st) { for t in st.threads.all { if t.id == id { return json(200, std.json.encode(Shown { text: if t.title.is_empty() { "Only the page of ${x.name} can show this" } else { t.title.clone() } })) } } } }
@@ -200,9 +228,11 @@ test "nothing personal passes, whatever a machine says" {
     st.jobs = [bleet.talk.Job { id: "0123456789", from: bad.clone(), what: "/home/someone/run", state: "running", cores: 1, memory_mb: 1, why: bad.clone(), line: bad.clone(), place: "/home/someone" }, bleet.talk.Job { id: bad.clone(), from: "", what: "", state: "", cores: 1, memory_mb: 1 }]
     st.system = bleet.health.System { state: "known", problems: ["/home/someone is odd"] }
     st.threads = bleet.threads.Threads { state: bad.clone(), all: [bleet.threads.Thread { id: "0123456789", project: bad.clone(), model: bad.clone(), title: bad.clone() }] }
+    st.fills = [bleet.disk.Fill { at: "/home/someone", kinds: [bleet.disk.Kind { name: "someone", places: 1, mb: 1 }], spots: [bleet.disk.Spot { id: "0123456789", mb: 1, path: "/home/someone/x" }] }]
+    st.logins = bleet.logins.Logins { all: [bleet.logins.Login { id: "0123456789", kind: bad.clone(), expires_s: 5, label: bad.clone() }] }
     st.queue = [bleet.talk.Waiting { from: bad.clone(), what: "x /home/someone someone@example.test", cores: 1, memory_mb: 1, age_ms: 0 }]
     let m = one(bleet.talk.Seen { name: "box", state: .Some(st) }, 1000, ["box"])
-    let text = std.json.encode(Page { at: 0, me: "box", warnings: warn(m), machines: [m], cloud: .None, outages: [] })
+    let text = std.json.encode(Page { at: 0, me: "box", warnings: warn(m, 0), machines: [m], cloud: .None, outages: [] })
     assert !text.contains("example") && !text.contains("home/someone")  && text.contains("0123456789")
 }
 

@@ -1,6 +1,6 @@
 # Status
 
-December 23, 2026. The agent, `run`, `ps`, `logs`, `stop`, the page with outages and T3 threads, and boat VMs work on Linux. It is installed nowhere.
+December 23, 2026. The agent, `run`, `ps`, `logs`, `stop`, the page with outages, T3 threads, full disks and logins, and boat VMs work on Linux. It is installed nowhere.
 
 ## Tested
 
@@ -37,14 +37,18 @@ Between four VMs in different places on a private WireGuard network that stands 
 | A machine silent for 30 s | gone from the page once it was back |
 | T3's threads | read from a real database of 6 GB in 20 ms, titles only on a click |
 | `bloodos status --json` missing, failing, hanging, of a newer schema, or with unknown problems | absent, unknown, unknown after 3 s without holding up the agent, unknown, "Not healthy". Checked with stand-ins, and with a line that a real bloodos machine printed. The two have not met on one machine yet |
+| A scan of a disk with 358,000 files, nothing cached | 221 s at 5% of one core and 5 MB. Its sum was within 0.02% of `du`'s, and what had grown or shrunk since the scan before was right |
+| Logins from made-up files | shown by when they end. A file with a token field and a link to another file were refused. Names only on a click |
+| The agent in a container on a Tailscale network, its host passing the port on | jobs both ways, each seen with its caller's own address, also after Tailscale restarted. Without the host's rule for that, the caller was refused |
+| OpenSSL cut down to what bleet uses, as in the Mac's program | jobs with every other machine, tried on Linux |
 | The agent | 0.08% of one core idle, 0.8% with jobs, 11 to 15 MB |
 
-`blood test`: 38 pass. `blood test src/files.blood -k "random edits" --seeds 5000:45` tries new random edits.
+`blood test`: 43 pass. `blood test src/files.blood -k "random edits" --seeds 5000:45` tries new random edits.
 
 ## Not done
 
-- **macOS.** Never linked or run. All of it compiles to Apple silicon objects on Linux, and they need nothing that macOS doesn't have. `docs/build-mac.sh link` is the step for a Mac. There the agent reads processor, memory, swap, disk and programs from the system, takes no jobs, and says nothing about services or heat. What it reads has only been checked against made-up bytes.
-- **What fills a disk**, and logins about to expire.
+- **macOS.** Never run. `docs/build-mac.sh` links the whole program on Linux: 5.4 MB, of which 2.7 MB is OpenSSL. It asks for nothing but the system's own library. There the agent reads processor, memory, swap, disk and programs from the system, takes no jobs, and says nothing about services or heat. What it reads has only been checked against made-up bytes.
+- **Logins other than Tailscale's** need somebody to write their file. Nothing does so yet.
 
 ## Good to know
 
@@ -57,4 +61,4 @@ Between four VMs in different places on a private WireGuard network that stands 
 - Jobs wait in the order they asked, per machine. A big one that waits holds back smaller ones behind it on that machine.
 - A job goes on when its caller is killed. `bleet stop` ends it.
 - `blood build` can refuse what `blood check` accepts: a long function with many index loops failed with "unverified BIR proof (index bounds)". Splitting it helps.
-- `src/tree.blood` comes from bloodtools' `remote/`. `src/mutual.blood` is shared: the same file is in btools' `openssl/`, so change both.
+- `src/mutual.blood` is also used by another project, btools, as `openssl/mutual.blood`. A change to one belongs in both.

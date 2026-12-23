@@ -80,6 +80,17 @@ pub struct Signal { pub id: str, pub number: u64 }
 @derive(std.Json)
 pub struct Back { pub id: str, pub paths: Vec<str> }
 
+/// A state without what only machines that may send jobs here get to see: commands, folders, titles,
+/// paths and the names of accounts.
+pub fn bare(s: State) -> State {
+    let st = s.clone()
+    for j in mut st.jobs { j.line = ""; j.place = "" }
+    st.threads = bleet.threads.untitled(st.threads)
+    st.fills = bleet.disk.pathless(st.fills)
+    st.logins = bleet.logins.unlabelled(st.logins)
+    st
+}
+
 /// How a job ended. `lost` means nobody knows: the machine went down under it.
 @derive(std.Json)
 pub struct End { pub code: u64, pub signal: u64 = 0, pub why: str = "", pub lost: bool = false, pub ran_ms: u64 = 0, pub peak_mb: u64 = 0, pub cpu_ms: u64 = 0 }
@@ -104,6 +115,7 @@ pub struct State {
     /// Whether it is fit for use, on machines that bloodos runs.
     pub system: bleet.health.System = bleet.health.System {},
     pub threads: bleet.threads.Threads = bleet.threads.Threads {},
+    pub fills: Vec<bleet.disk.Fill> = [], pub logins: bleet.logins.Logins = bleet.logins.Logins {},
     /// Outages this machine saw, and what the owner has clicked away on its page.
     pub outages: Vec<bleet.outage.Outage> = [], pub marks: Vec<bleet.outage.Mark> = [],
     /// This machine's own clock, in seconds since 1970.

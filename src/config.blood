@@ -11,6 +11,9 @@ pub struct Machine {
     pub old_key: str = "",
     /// Where its agent listens, `address:port`. Calls that come from another address are not answered.
     pub address: str,
+    /// Where its agent listens when that is not `address`: a container whose host passes `address` on to
+    /// it. The host has to leave the caller's own address in place.
+    pub listen: str = "",
     /// The machines that may send it jobs. Empty: nobody, so it only gives work away.
     pub from: Vec<str> = [],
     /// The most that all jobs together may use. 0 leaves two cores and a quarter of the memory.
@@ -24,6 +27,8 @@ pub struct Machine {
     pub sleeps: bool = false,
     /// Services it is meant to run. One of them that does not run is a warning.
     pub services: Vec<str> = [],
+    /// Whether it may look, slowly, for what fills its disks.
+    pub scan: bool = true,
     /// T3 Code's database, when it is not `~/.t3/userdata/statev2.sqlite`.
     pub t3: str = "",
     /// A command that tells the owner something outside the page; the message is added as its last
@@ -92,6 +97,10 @@ pub fn parse(raw: str) -> Config fails { bleet.sys.Trouble } {
         }
         let a = std.sys.SocketAddr.parse(m.address) catch { _ => fail bleet.sys.Trouble { why: "${m.name}'s address is not address:port" } }
         if !is_private(a) { fail bleet.sys.Trouble { why: "${m.name}'s address is public. Use its Tailscale address" } }
+        if !m.listen.is_empty() {
+            let l = std.sys.SocketAddr.parse(m.listen) catch { _ => fail bleet.sys.Trouble { why: "${m.name}'s `listen` is not address:port" } }
+            if !is_private(l) { fail bleet.sys.Trouble { why: "${m.name} would listen on a public address" } }
+        }
         if m.boat is .Some(b) && !(b.size == "small" || b.size == "default" || b.size == "large" || b.size == "xlarge") { fail bleet.sys.Trouble { why: "${m.name}'s boat size is small, default, large or xlarge" } }
     }
     for m in c.machines { for f in m.from { if !names.contains(f) { fail bleet.sys.Trouble { why: "${m.name} takes jobs from $f, which is not listed" } } } }
@@ -205,6 +214,13 @@ pub fn me(c: Config, l: mutual.Library) -> Self_ needs { std.sys.Env, std.sys.Fs
     fail bleet.sys.Trouble { why: if shown.is_empty() { "this machine has no key yet. Run `bleet key`" } else { "this machine is not in ${folder()}/bleet.json. Its key is $shown" } }
 }
 
+/// The list as this machine uses it: it reaches itself where it listens, not through its host.
+pub fn from_here(c: Config, me: u64) -> Config {
+    let out = c.clone()
+    if !out.machines[me].listen.is_empty() { out.machines[me].address = out.machines[me].listen.clone() }
+    out
+}
+
 /// Once the list has the new key, it is the key.
 pub fn settle_key(c: Config, l: mutual.Library) needs { std.sys.Env, std.sys.Fs, bleet.sys.C, mutual.Native } {
     let fresh = "${folder()}/key.new"
@@ -225,5 +241,10 @@ test "a config says who may send jobs, and mistakes are named" {
     let b = "{\"name\":\"b\",\"key\":\"${fake(2)}\",\"old_key\":\"${fake(3)}\",\"address\":\"100.64.0.2:7117\"}"
     let c = parse("{\"machines\":[$a,$b]}")?
     assert c.machines[0].from == ["b"] && c.machines[1].from.is_empty() && c.name_of(fake(3)) == "b" && c.name_of(fake(4)) == "" && c.name_of("") == ""
+    let box = "{\"name\":\"b\",\"key\":\"${fake(2)}\",\"address\":\"100.64.0.2:7117\",\"listen\":\"10.88.0.9:7117\"}"
+    let d = parse("{\"machines\":[$a,$box]}")?
+    assert d.is_at("b", "100.64.0.2") && !d.is_at("b", "10.88.0.9")
+    assert from_here(d, 1).is_at("b", "10.88.0.9") && !from_here(d, 1).is_at("b", "100.64.0.2") && from_here(d, 0).is_at("b", "100.64.0.2")
+    assert (try parse("{\"machines\":[{\"name\":\"b\",\"key\":\"${fake(2)}\",\"address\":\"100.64.0.2:7117\",\"listen\":\"0.0.0.0:7117\"}]}")) is .Err(_)
     for bad in ["{\"machines\":[$a]}", "{\"machines\":[$b,$b]}", "{\"machines\":[]}", "{\"machines\":[$b],\"typo\":1}", "{\"machines\":[{\"name\":\"x\",\"key\":\"zz\",\"address\":\"100.64.0.1:1\"}]}", "{\"machines\":[$b],\"jobs_user\":\"-u root\"}"] { assert (try parse(bad)) is .Err(_) }
 }

@@ -64,6 +64,8 @@ fn Serve.offer(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, s
     let line: Vec<(u64, u64)> = []
     for i in 0..s.conns.len() { if s.conns[i].ask is .Some(_) && s.conns[i].job.is_empty() && s.conns[i].w.is_open() { line.push((s.conns[i].asked, i)) } }
     if line.is_empty() { return }
+    // Right after a start it is not known yet whether the jobs' user is there. The answer takes a moment.
+    if !s.user_ok && !s.user_asked && s.groups.ok() && !s.mine().from.is_empty() && s.now - s.born < 10_000 { return }
     line.sort_by { a, b => a.0.cmp(b.0) }
     let r = s.room()
     let held_up = false
@@ -461,6 +463,6 @@ fn Serve.sweep(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, s
 
 fn Serve.hear_sweeper(mut s: Serve, h: u64, m: bleet.wire.Message) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
     if m.kind != bleet.talk.SWEEP { return }
-    if (try std.json.decode_bytes<bleet.hands.Kept>(m.body)) is .Ok(k) { s.kept = k.names; s.user_ok = true }
+    if (try std.json.decode_bytes<bleet.hands.Kept>(m.body)) is .Ok(k) { s.kept = k.names; s.user_ok = true; s.judge_itself() }
     s.drop_conn(h)
 }

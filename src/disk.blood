@@ -1,0 +1,242 @@
+/// What fills a disk. One process, one file at a time, at the lowest priority. It rests nine times as
+/// long as it works, so a slow disk makes it slower and not the other way round, and it stops while the
+/// machine waits for its disk or memory. A big disk takes hours, and that is fine.
+namespace bleet.disk
+
+/// Folders of one well-known name together. Such a name says nothing about its owner.
+@derive(std.Json)
+pub struct Kind { pub name: str, pub places: u64, pub mb: u64, pub grew_mb: i64 = 0 }
+
+/// A folder or a big file. `path` goes only to machines that may send jobs here, and to the page on a
+/// click.
+@derive(std.Json)
+pub struct Spot { pub id: str, pub mb: u64, pub grew_mb: i64 = 0, pub file: bool = false, pub path: str = "" }
+
+/// One scan. `whole` is false when it ran out of time.
+@derive(std.Json)
+pub struct Fill {
+    pub at: str, pub at_s: i64 = 0, pub took_s: u64 = 0, pub whole: bool = true, pub files: u64 = 0, pub mb: u64 = 0,
+    /// What was taken in all when it ended, also by what this user may not read.
+    pub taken_mb: u64 = 0,
+    /// Folders that this user may not read.
+    pub closed: u64 = 0,
+    pub kinds: Vec<Kind> = [], pub spots: Vec<Spot> = [],
+}
+
+const KINDS: [str; 17] = ["node_modules", ".git", "target", ".cache", "dist", "build", ".next", ".turbo", ".vite", "__pycache__", ".venv", "containers", "store", "worktrees", ".blood", "DerivedData", "snapshots"]
+/// Smaller folders are not remembered one by one.
+const SMALL: u64 = 128 << 20
+const SPOTS: u64 = 8
+const LONGEST_NS: u64 = 4 * 3_600 * 1_000_000_000
+/// Files looked at between two rests, and how much longer a rest is than the work before it.
+const STEP: u64 = 64
+const REST: u64 = 9
+const LONGEST_REST_NS: u64 = 10_000_000_000
+/// Thousandths of the last ten seconds that something waited for the disk, or for memory.
+const TIRED_IO: u64 = 100
+const TIRED_MEMORY: u64 = 20
+
+/// A folder of some size with what is big in it.
+priv struct Node { path: str, bytes: u64, file: bool, parts: Vec<Node> }
+
+priv struct Level { path: str, names: Vec<str>, at: u64, bytes: u64, kind: u64, parts: Vec<Node> }
+
+priv struct Pace { n: u64, began: u64, start: u64, looked: u64, over: bool, gentle: bool }
+
+priv fn Pace.step(mut p: Pace) needs { std.sys.Clock, std.sys.Fs } {
+    p.n += 1
+    if p.n % STEP != 0 || !p.gentle { return }
+    let now = std.sys.Clock.now()
+    if now - p.start > LONGEST_NS { p.over = true; return }
+    let rest = std.num.clamp((now - p.began) * REST, 500_000, LONGEST_REST_NS)
+    std.sys.Clock.sleep(std.time.nanos(rest))
+    if now - p.looked > 2_000_000_000 {
+        p.looked = now
+        while is_tired() && std.sys.Clock.now() - p.start < LONGEST_NS { std.sys.Clock.sleep(std.time.millis(5_000)) }
+    }
+    p.began = std.sys.Clock.now()
+}
+
+priv fn is_tired() -> bool needs { std.sys.Fs } { bleet.sample.pressure(bleet.sys.text("/proc/pressure/io")) > TIRED_IO || bleet.sample.pressure(bleet.sys.text("/proc/pressure/memory")) > TIRED_MEMORY }
+
+priv fn kind_of(name: str) -> u64 {
+    for i in 0..KINDS.len() { if KINDS[i] == name { return i } }
+    std.u64.MAX
+}
+
+/// Walks one file system from `root`. A file with several names counts in equal parts for each, which
+/// needs no memory of the ones seen.
+fn scan(root: str, gentle: bool) -> (Fill, Node) needs { std.sys.Fs, std.sys.Clock, bleet.sys.C } {
+    let fill = Fill { at: root.clone() }
+    let places: Vec<u64> = [0u64 for _ in 0..KINDS.len()]
+    let sums: Vec<u64> = [0u64 for _ in 0..KINDS.len()]
+    let start = std.sys.Clock.now()
+    let pace = Pace { n: 0, began: start, start, looked: 0, over: false, gentle }
+    let whole = Node { path: root.clone(), bytes: 0, file: false, parts: [] }
+    let .Some(top) = bleet.sys.look(root) else { fill.whole = false; return (fill, whole) }
+    let stack: Vec<Level> = [enter(root, std.u64.MAX, mut fill)]
+    while !stack.is_empty() {
+        let i = stack.len() - 1
+        if stack[i].at >= stack[i].names.len() || pace.over {
+            let done = stack.pop() ?? break
+            let node = Node { path: done.path.clone(), bytes: done.bytes, file: false, parts: done.parts.clone() }
+            if stack.is_empty() { whole = node; break }
+            let up = stack.len() - 1
+            stack[up].bytes += done.bytes
+            if done.kind != std.u64.MAX && stack[up].kind == std.u64.MAX { sums[done.kind] += done.bytes; places[done.kind] += 1 }
+            if done.bytes >= SMALL { stack[up].parts.push(node) }
+            continue
+        }
+        let name = stack[i].names[stack[i].at].clone()
+        stack[i].at += 1
+        let path = if stack[i].path == "/" { "/$name" } else { "${stack[i].path}/$name" }
+        pace.step()
+        let .Some((st, blocks, links)) = bleet.sys.weigh(path) else { continue }
+        // Another disk below this one is counted on its own.
+        if st.dev != top.dev { continue }
+        if st.kind == .Dir {
+            let kind = if stack[i].kind != std.u64.MAX { stack[i].kind } else { kind_of(name) }
+            let next = enter(path, kind, mut fill)
+            next.bytes = blocks
+            stack.push(next)
+            continue
+        }
+        fill.files += 1
+        let bytes = blocks / std.num.max(links, 1)
+        stack[i].bytes += bytes
+        if bytes >= SMALL * 4 { stack[i].parts.push(Node { path, bytes, file: true, parts: [] }) }
+    }
+    fill.whole = !pace.over
+    fill.mb = whole.bytes >> 20
+    fill.took_s = (std.sys.Clock.now() - start) / 1_000_000_000
+    for k in 0..KINDS.len() { if sums[k] >= SMALL { fill.kinds.push(Kind { name: KINDS[k].clone(), places: places[k], mb: sums[k] >> 20 }) } }
+    fill.kinds.sort_by { a, b => b.mb.cmp(a.mb) }
+    if fill.kinds.len() > 6 { fill.kinds = fill.kinds.slice(0, 6) }
+    (fill, whole)
+}
+
+priv fn enter(path: str, kind: u64, mut fill: Fill) -> Level needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    match (try std.sys.Fs.list(path)) {
+        .Ok(all) => for e in all { names.push(e.name.clone()) },
+        .Err(_) => { fill.closed += 1 },
+    }
+    Level { path: path.clone(), names, at: 0, bytes: 0, kind, parts: [] }
+}
+
+/// The folders to look at first. It starts with the whole disk and keeps opening the biggest one, as
+/// long as a few of its parts explain most of it.
+fn spots(whole: Node, most: u64) -> Vec<Node> {
+    let out: Vec<Node> = [whole.clone()]
+    for _ in 0..64 {
+        let best = std.u64.MAX
+        for i in 0..out.len() {
+            let sum: u64 = 0
+            let n: u64 = 0
+            for p in out[i].parts { if p.bytes >= out[i].bytes / 10 { sum += p.bytes; n += 1 } }
+            // Opened up, its big parts have to stand for at least half of it, and have to fit.
+            if n == 0 || sum < out[i].bytes / 2 || out.len() - 1 + n > most { continue }
+            if best == std.u64.MAX || out[i].bytes > out[best].bytes { best = i }
+        }
+        if best == std.u64.MAX { break }
+        let open = out[best].clone()
+        let _ = out.remove(best) ?? break
+        for p in open.parts { if p.bytes >= open.bytes / 10 { out.push(p.clone()) } }
+    }
+    out.sort_by { a, b => b.bytes.cmp(a.bytes) }
+    out
+}
+
+/// Takes over the ids of the scan before, and says what each thing grew since, when both saw it.
+fn grown(mut now: Fill, was: Fill) {
+    for s in mut now.spots { for w in was.spots { if w.path == s.path && !w.id.is_empty() { s.id = w.id.clone() } } }
+    if !now.whole || !was.whole { return }
+    for k in mut now.kinds { for w in was.kinds { if w.name == k.name { k.grew_mb = k.mb.to_i64() - w.mb.to_i64() } } }
+    for s in mut now.spots { for w in was.spots { if w.path == s.path { s.grew_mb = s.mb.to_i64() - w.mb.to_i64() } } }
+}
+
+/// `bleet __disk <folder> <answer> <group>`: scans once and writes the answer down, for the owner alone.
+pub fn run(root: str, path: str, group: str) -> u8 needs { std.sys.Host, bleet.sys.C } {
+    // In a group of its own the names it reads cannot push the owner's files out of memory.
+    if !group.is_empty() {
+        let fd = bleet.sys.C.open(bleet.sys.cpath("$group/cgroup.procs"), std.os.O_WRONLY | std.os.O_CLOEXEC, 0) ?? -1
+        if fd < 0 || (try bleet.sys.C.write(fd, "0")) is .Err(_) { return 1 }
+        let _ = bleet.sys.C.close(fd)
+    }
+    // One scan at a time, also when the agent that started the last one is gone. The system lets go of the
+    // lock when this process ends.
+    let lock = bleet.sys.C.open(bleet.sys.cpath("$path.lock"), std.os.O_WRONLY | std.os.O_CREAT | std.os.O_CLOEXEC, 0o600) ?? -1
+    if lock < 0 || bleet.sys.C.flock(lock, 6) != 0 { return 0 }
+    let _ = bleet.sys.C.nice(19)
+    bleet.sys.rest_disk()
+    let was = last(path)
+    let (fill, whole) = scan(root, true)
+    for n in spots(whole, SPOTS) { if n.path != root { fill.spots.push(Spot { id: bleet.sys.fresh_id(), mb: n.bytes >> 20, file: n.file, path: n.path.clone() }) } }
+    fill.at_s = std.sys.Clock.wall().ns / 1_000_000_000
+    fill.taken_mb = bleet.sys.taken(root) >> 20
+    grown(mut fill, was)
+    if bleet.sys.replace_private(path, std.json.encode(fill)) { 0 } else { 1 }
+}
+
+pub fn last(path: str) -> Fill needs { std.sys.Fs } { std.json.decode<Fill>(bleet.sys.text(path)) catch { _ => Fill { at: "" } } }
+
+/// When to look again: a full disk every day, one with room every week.
+pub fn is_due(f: Fill, d: bleet.talk.Disk, wall_s: i64) -> bool {
+    let day: i64 = 86_400
+    let every = if d.free_mb.saturating_mul(100) < d.total_mb.saturating_mul(30) { day } else { 7 * day }
+    f.at_s == 0 || f.at_s > wall_s + day || wall_s - f.at_s > every
+}
+
+/// The same without paths.
+pub fn pathless(all: Vec<Fill>) -> Vec<Fill> {
+    let out = all.clone()
+    for f in mut out { for s in mut f.spots { s.path = "" } }
+    out
+}
+
+pub fn is_kind(name: str) -> bool { kind_of(name) != std.u64.MAX }
+
+priv fn node(path: str, gb: u64, parts: Vec<Node>) -> Node { Node { path: path.clone(), bytes: gb << 30, file: false, parts: parts.clone() } }
+
+test "the list opens what is explained by a few parts, and names each byte once" {
+    let home = node("/h", 90, [node("/h/repos", 60, [node("/h/repos/a", 30, []), node("/h/repos/b", 25, [])]), node("/h/.t3", 20, []), node("/h/x", 2, [])])
+    let all = spots(node("/", 100, [home, node("/nix", 9, [])]), 8)
+    assert [n.path.clone() for n in all] == ["/h/repos/a", "/h/repos/b", "/h/.t3"]
+    // Many small things stay one folder.
+    let many = node("/m", 50, [node("/m/$i", 1, []) for i in 0..50])
+    assert [n.path.clone() for n in spots(node("/", 60, [many]), 8)] == ["/m"]
+    assert spots(node("/", 1, []), 8).len() == 1
+}
+
+test "a scan counts what is there, by kind and by folder, and a second name does not count twice" {
+    provide { std.sys.Host, bleet.sys.C } {
+        let t = std.r#test.TempDir.with_prefix("bleet")?
+        defer std.r#test.TempDir.close(move t)?
+        let mb: Vec<u8> = [7u8 for _ in 0..1_048_576u64]
+        for d in ["a/node_modules/x/node_modules", "b/node_modules", "c/src"] { std.sys.Fs.make_dir_all("${t.path()}/$d")? }
+        for f in ["a/node_modules/one", "a/node_modules/x/two", "a/node_modules/x/node_modules/three", "b/node_modules/four", "c/src/five"] { std.sys.Fs.write("${t.path()}/$f", mb.clone())? }
+        let _ = bleet.sys.C.symlink(bleet.sys.cpath("/"), bleet.sys.cpath("${t.path()}/c/all"))
+        let (fill, whole) = scan(t.path(), false)
+        assert fill.whole && fill.files == 6 && fill.mb == 5 && whole.bytes >> 20 == 5 && fill.closed == 0
+        // The same content under a second name.
+        let c = std.sys.command("ln")
+        for a in ["${t.path()}/c/src/five", "${t.path()}/c/six"] { std.sys.arg(mut c, a) }
+        let _ = std.sys.run_bytes(c, 4096)?
+        let (again, _) = scan(t.path(), false)
+        assert again.mb == 5 && again.files == 7
+    }
+}
+
+test "growth needs two whole scans, and a full disk is looked at every day" {
+    let one = Fill { at: "/", at_s: 1000, spots: [Spot { id: "x", mb: 100, path: "/x" }], kinds: [Kind { name: "target", places: 1, mb: 10 }] }
+    let two = Fill { at: "/", at_s: 2000, spots: [Spot { id: "n", mb: 400, path: "/x" }, Spot { id: "y", mb: 5, path: "/y" }], kinds: [Kind { name: "target", places: 1, mb: 4 }] }
+    grown(mut two, one)
+    assert two.spots[0].id == "x" && two.spots[1].id == "y" && two.spots[0].grew_mb == 300 && two.spots[1].grew_mb == 0 && two.kinds[0].grew_mb == -6
+    let cut = Fill { whole: false, ..two.clone() }
+    cut.spots[0].grew_mb = 0
+    grown(mut cut, one)
+    assert cut.spots[0].grew_mb == 0
+    let full = bleet.talk.Disk { at: "/", total_mb: 100, free_mb: 20 }
+    let roomy = bleet.talk.Disk { at: "/", total_mb: 100, free_mb: 60 }
+    assert is_due(one, full, 1000 + 90_000) && !is_due(one, roomy, 1000 + 90_000) && is_due(Fill { at: "/" }, roomy, 5)
+}

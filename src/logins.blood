@@ -1,0 +1,92 @@
+/// Logins that end some day. Nothing here opens a file that holds a token, and nothing renews one.
+///
+/// - Tailscale says when this machine's own key ends. After that the machine is off the network.
+/// - Whoever owns another login can say when it ends: one file per login in `~/.config/bleet/logins/`,
+///   `{"kind": "Claude", "label": "...", "expires_s": 1798000000}`. A file with anything else in it is
+///   not read further, so that nobody points it at a file with a token by mistake.
+namespace bleet.logins
+
+/// `label` is the account's name. It goes only to machines that may send jobs here, and to the page on
+/// a click.
+@derive(std.Json)
+pub struct Login { pub id: str, pub kind: str, pub expires_s: i64, pub label: str = "" }
+
+@derive(std.Json)
+pub struct Logins { pub at_s: i64 = 0, pub all: Vec<Login> = [] }
+
+/// Two weeks are enough to find a quiet moment for it.
+pub const SOON_S: i64 = 14 * 86_400
+const LARGEST: u64 = 1024
+
+@derive(std.Json)
+priv struct Node { KeyExpiry: str = "", UserID: u64 = 0 }
+@derive(std.Json)
+priv struct User { LoginName: str = "" }
+@derive(std.Json)
+priv struct Tailnet { @std.Json(rename: "Self") me: Option<Node> = .None, User: Map<str, User> = Map.new() }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct Told { kind: str, label: str = "", expires_s: i64 }
+
+/// This machine's key. One that never ends is left out.
+fn read_tailscale(text: str) -> Option<Login> {
+    let t = std.json.decode<Tailnet>(text) catch { _ => return .None }
+    let .Some(me) = t.me else { return .None }
+    let at = std.time.parse_rfc3339(me.KeyExpiry) catch { _ => return .None }
+    let label = if t.User.get_view("${me.UserID}") is .Some(u) { u.LoginName.clone() } else { "" }
+    .Some(Login { id: "", kind: "Tailscale", expires_s: at.ns / 1_000_000_000, label })
+}
+
+fn read_told(text: str) -> Option<Login> {
+    let t = std.json.decode<Told>(text) catch { _ => return .None }
+    if t.expires_s <= 0 || t.label.len() > 200 { return .None }
+    let kind = bleet.talk.plain_name(t.kind)
+    .Some(Login { id: "", kind, expires_s: t.expires_s, label: t.label.clone() })
+}
+
+/// `bleet __logins <folder> <answer>`: asks once and writes the answer down, for the owner alone.
+pub fn ask(folder: str, path: str) -> u8 needs { std.sys.Host, bleet.sys.C } {
+    let said = Logins { at_s: std.sys.Clock.wall().ns / 1_000_000_000 }
+    let cmd = std.sys.command("tailscale")
+    for a in ["status", "--json", "--peers=false"] { std.sys.arg(mut cmd, a) }
+    cmd.timeout_ns = 5_000_000_000
+    if (try std.sys.run_bytes(cmd, 4 << 20)) is .Ok(got) && got.status is .Code(0) && read_tailscale(std.text.from_utf8_lossy(got.stdout)) is .Some(l) { said.all.push(l) }
+    for e in std.sys.Fs.list(folder) ?? [] {
+        if !e.name.ends_with(".json") || said.all.len() >= 50 { continue }
+        let .Some(st) = bleet.sys.look("$folder/${e.name}") else { continue }
+        // A link could lead to a file that is somebody's secret.
+        if st.kind != .File || st.len > LARGEST { continue }
+        if read_told(bleet.sys.text("$folder/${e.name}")) is .Some(l) { said.all.push(l) }
+    }
+    let was = last(path)
+    for l in mut said.all {
+        l.id = bleet.sys.fresh_id()
+        for w in was.all { if w.kind == l.kind && w.label == l.label && !w.id.is_empty() { l.id = w.id.clone() } }
+    }
+    said.all.sort_by { a, b => a.expires_s.cmp(b.expires_s) }
+    if bleet.sys.replace_private(path, std.json.encode(said)) { 0 } else { 1 }
+}
+
+pub fn last(path: str) -> Logins needs { std.sys.Fs } { std.json.decode<Logins>(bleet.sys.text(path)) catch { _ => Logins {} } }
+
+/// The same without labels.
+pub fn unlabelled(l: Logins) -> Logins {
+    let out = l.clone()
+    for x in mut out.all { x.label = "" }
+    out
+}
+
+test "Tailscale's answer gives a date and an account, and no date gives nothing" {
+    let text = "{\"Version\":\"1\",\"Self\":{\"ID\":\"n\",\"UserID\":42,\"KeyExpiry\":\"2027-02-27T04:43:02Z\",\"Online\":true},\"User\":{\"42\":{\"ID\":42,\"LoginName\":\"someone@example.test\"}},\"Peer\":null}"
+    let .Some(l) = read_tailscale(text) else { assert false; return }
+    assert l.kind == "Tailscale" && l.expires_s == 1803703382 && l.label == "someone@example.test"
+    assert !std.json.encode(unlabelled(Logins { all: [l] })).contains("example")
+    for none in ["", "{}", "{\"Self\":{\"UserID\":1}}", "{\"Self\":null}", "[]"] { assert read_tailscale(none) is .None }
+}
+
+test "a file with more in it than a label and a date is refused" {
+    let .Some(l) = read_told("{\"kind\":\"Claude\",\"label\":\"one\",\"expires_s\":1798000000}") else { assert false; return }
+    assert l.kind == "Claude" && l.expires_s == 1798000000
+    for bad in ["{\"kind\":\"Claude\",\"label\":\"one\",\"expires_s\":1,\"access_token\":\"x\"}", "{\"access_token\":\"x\",\"expired\":\"2026-12-23T09:00:00Z\"}", "{\"kind\":\"Claude\",\"expires_s\":0}", "", "x"] { assert read_told(bad) is .None }
+}

@@ -77,6 +77,7 @@ pub fn run(move o: Options) -> u8 needs { std.sys.Host, bleet.sys.C, mutual.Nati
     let cfg = bleet.config.read()?
     let lib = bleet.config.library()?
     let me = bleet.config.me(cfg, lib)?
+    let cfg = bleet.config.from_here(cfg, me.at)
     let circle = cfg.circle(lib, me.secret)?
     std.sys.Process.ignore_sigpipe()
     let cwd = std.sys.Fs.resolve(".") catch { _ => fail bleet.sys.Trouble { why: "this folder is gone" } }
@@ -360,6 +361,7 @@ priv fn Run.reread(mut r: Run) needs { std.sys.Env, std.sys.Fs, bleet.sys.C, mut
     let lib = bleet.config.library()?
     let cfg = bleet.config.read()?
     let me = bleet.config.me(cfg, lib)?
+    let cfg = bleet.config.from_here(cfg, me.at)
     let circle = cfg.circle(lib, me.secret)?
     r.circle.close()
     r.cfg = cfg

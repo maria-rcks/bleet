@@ -24,8 +24,9 @@ If the machine dies, `run` looks for it for two minutes, then says so. It repeat
 
 ## Trust
 
-- Connections are TLS 1.3 by the system's OpenSSL. Each machine has its own key, and OpenSSL accepts only the certificates in the fleet's list, on both sides. Dates are not checked, so a wrong clock changes nothing.
+- Connections are TLS 1.3 by the system's OpenSSL, or on a Mac by one linked into the program. Each machine has its own key, and OpenSSL accepts only the certificates in the fleet's list, on both sides. Dates are not checked, so a wrong clock changes nothing.
 - A key counts only from its own machine's address. A stranger's address gets no byte at all, and a stranger's key gets no further than the handshake.
+- In a container whose host passes the port on, `listen` is where the agent listens and `address` stays what others call. The host must leave the caller's address as it is. Tailscale rewrites it on what it forwards, so the host has to take its mark off those packets, or nobody is answered.
 - `from` says, per machine, who may send it jobs. Nobody may unless listed.
 - Jobs and their files are handled only by a separate user, `bleet-jobs`. It can't read the owner's files, logins or the machine's key. One narrow `sudo` rule lets the agent start its helpers as that user.
 - A key is replaced with `bleet key --new`: the list holds both until every machine has it. Taking a machine off the list ends its connections and jobs within seconds, without a restart.
@@ -39,12 +40,28 @@ An outage of a minute or more stays there with its duration after the machine is
 
 Nothing leaves the page. `alert` in the config can name a command that gets the same news. It is empty unless the owner sets it.
 
+## What fills a disk
+
+Every machine looks through its disks for itself: once a day when less than 30% is free, else once a week, one scan at a time. `"scan": false` turns it off. A scan reads names and sizes and opens no file. It is one process that takes one file after the other, rests nine times as long as it works, gets at most a tenth of a core, and stops while the machine waits for its disk or memory. After four hours it gives up and says so.
+
+The page shows disks with less than 30% free: well-known names such as `node_modules` added up, the folders to look at first, and what grew since the scan before.
+
+## Logins
+
+Tailscale says when a machine's key ends. For any other login, whoever owns it can say so in a small file, `~/.config/bleet/logins/<any name>.json`:
+
+```json
+{ "kind": "GitHub", "label": "work account", "expires_s": 1798000000 }
+```
+
+A file with any other field is refused, so that a token file put there by mistake is never shown. bleet opens no file of a login itself, and renews nothing. The page warns two weeks ahead.
+
 ## Boat VMs
 
 The machine with the boat login offers cloud machines like its own room, and starts one when somebody takes the offer. One small process looks after each: it writes down a random token first, labels the VM with it, and only ever deletes the VM with that token. It deletes it when idle, and also when the agent has been gone for ten minutes. If that fails too, the VM's own time runs out within the hour. The VM holds no login. It listens on loopback only, to that one agent, through boat's tunnel.
 
 ## The page
 
-It has bloodapi's look, sign-in and rule for single trusted devices. `src/page.blood` builds all the page is sent. Commands, folders and thread titles are not in it; a click fetches one, and hiding it drops it. T3's threads come from its own database, opened for reading only with the system's `sqlite3`.
+It has bloodapi's look, sign-in and rule for single trusted devices. `src/page.blood` builds all the page is sent. Commands, folders, thread titles and account names are not in it; a click fetches one, and hiding it drops it. T3's threads come from its own database, opened for reading only with the system's `sqlite3`.
 
 Service health is the system manager's word, read through `systemctl`: systemd today, [bsys](https://github.com/maria-rcks/bsys) later. "Running" never claims that a service answers. Whether a machine is fit for use is the word of `bloodos status --json`, on machines that have it. The page shows only problems from its known list, and of what names files only how many. No answer means unknown, not unhealthy.

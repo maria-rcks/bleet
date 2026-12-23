@@ -69,6 +69,8 @@ priv fn go(args: Vec<str>) -> u8 needs { std.sys.Host, bleet.sys.C, mutual.Nativ
     if verb == "__boat" && rest.len() == 1 { return bleet.boat.skipper(rest[0]) }
     if verb == "__bill" && rest.len() == 1 { return bleet.boat.bill(rest[0]) }
     if verb == "__health" && rest.len() == 1 { return bleet.health.ask(rest[0]) }
+    if verb == "__disk" && rest.len() == 3 { return bleet.disk.run(rest[0], rest[1], rest[2]) }
+    if verb == "__logins" && rest.len() == 2 { return bleet.logins.ask(rest[0], rest[1]) }
     if verb == "__threads" && rest.len() == 2 { return bleet.threads.ask(rest[0], rest[1]) }
     if verb == "__hands" { return bleet.hands.run() }
     if verb == "--help" || verb == "help" || verb == "-h" { let _ = try std.sys.Stdio.write_out(HELP); return 0 }

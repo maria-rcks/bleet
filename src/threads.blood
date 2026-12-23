@@ -65,12 +65,7 @@ pub fn ask(db: str, path: str) -> u8 needs { std.sys.Host, bleet.sys.C } {
     }
     said.at_s = std.sys.Clock.wall().ns / 1_000_000_000
     // Titles are in it.
-    let beside = "$path.new"
-    let _ = try std.sys.Fs.remove(beside)
-    let fd = bleet.sys.C.open(bleet.sys.cpath(beside), std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, 0o600) catch { _ => return 1 }
-    let wrote = try bleet.sys.write_all(fd, std.json.encode(said))
-    let _ = bleet.sys.C.close(fd)
-    if wrote is .Ok(_) && (try std.sys.Fs.rename(beside, path)).is_ok() { 0 } else { 1 }
+    if bleet.sys.replace_private(path, std.json.encode(said)) { 0 } else { 1 }
 }
 
 pub fn last(path: str, wall_s: i64) -> Threads needs { std.sys.Fs } {

@@ -25,6 +25,7 @@ priv fn open(cfg: bleet.config.Config, circle: mutual.Circle, i: u64) -> Option<
 priv fn own(cfg: bleet.config.Config) -> (u64, mutual.Circle) needs { std.sys.Host, bleet.sys.C, mutual.Native } fails { bleet.sys.Trouble } {
     let lib = bleet.config.library()?
     let me = bleet.config.me(cfg, lib)?
+    let cfg = bleet.config.from_here(cfg, me.at)
     (me.at, cfg.circle(lib, me.secret)?)
 }
 

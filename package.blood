@@ -6,7 +6,7 @@ Package {
     ffi: Ffi {
         symbols: [
             "recv", "send", "close", "open", "read", "write", "pread", "kill", "statvfs", "getuid", "clock_gettime", "nice", "chdir",
-            "getpeername", "fstat", "lstat", "fchmod", "chmod", "readlink", "symlink", "rmdir", "pwrite", "waitpid", "flock", "socketpair", "__errno_location", "__error", "dlopen", "dlsym", "@indirect", "sysctlbyname", "mach_host_self", "host_statistics64",
+            "getpeername", "fstat", "lstat", "fchmod", "chmod", "readlink", "symlink", "rmdir", "pwrite", "waitpid", "flock", "socketpair", "__errno_location", "__error", "dlopen", "dlsym", "@indirect", "sysctlbyname", "mach_host_self", "setiopolicy_np", "syscall", "host_statistics64",
         ]
     }
     deps: [

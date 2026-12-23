@@ -30,7 +30,7 @@ Measured between virtual machines in different places. bleet hasn't been compare
 
 ## Set it up
 
-Build it with `blood build bleet.main -o ./bleet` (Blood 0.0.19, clang 16 or newer, lld). It needs OpenSSL 3 where it runs. For a Mac, `docs/build-mac.sh` has the two halves of the build.
+Build it with `blood build bleet.main -o ./bleet` (Blood 0.0.19, clang 16 or newer, lld). It needs OpenSSL 3 where it runs. For a Mac, run `docs/build-mac.sh DIR` on Linux: that program has OpenSSL inside and needs nothing installed.
 
 1. Put it at `/usr/local/bin/bleet` on every machine.
 2. On each machine that takes jobs, run `docs/setup-user.sh <your user>` as root. It makes the user `bleet-jobs`, which jobs run as, and lets you start bleet's helpers as that user. Then close your home folder to others: `chmod o-rwx ~`.

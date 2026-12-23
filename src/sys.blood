@@ -27,6 +27,8 @@ pub shareable extern service C {
     @target(os: "macos") fn mac_sysctl(@ptr name: [u8], @ptr mut out: [u8], mut len: u64, new: u64, new_len: u64) -> i32 = "sysctlbyname";
     @target(os: "macos") fn mac_host() -> u32 = "mach_host_self";
     @target(os: "macos") fn mac_statistics(host: u32, flavor: i32, @ptr mut out: [u8], mut count: u32) -> i32 = "host_statistics64";
+    @target(os: "linux") fn linux_call(nr: i64, ...a: i64, b: i64, c: i64) -> i64 = "syscall";
+    @target(os: "macos") fn mac_disk_policy(kind: i32, scope: i32, policy: i32) -> i32 = "setiopolicy_np";
     fn flock(fd: i32, how: i32) -> i32 = "flock";
     fn socketpair(family: i32, kind: i32, protocol: i32, mut fds: std.sys.PipePair) -> i32 = "socketpair";
     fn waitpid(pid: i32, mut status: i32, flags: i32) -> i32 = "waitpid";
@@ -63,6 +65,14 @@ pub fn disk(path: str) -> Option<(u64, u64)> needs { C } {
     .Some(((b[2] & 0xffff_ffff).saturating_mul(b[1]), (b[3] & 0xffff_ffff).saturating_mul(b[1])))
 }
 
+/// Bytes that are taken on the disk that holds `path`, whoever they belong to.
+pub fn taken(path: str) -> u64 needs { C } {
+    let b: [u64; 32] = [0; 32]
+    if C.statvfs(cpath(path), mut b) != 0 { return 0 }
+    if std.os.linux() { return b[2].saturating_sub(b[3]).saturating_mul(b[1]) }
+    (b[2] & 0xffff_ffff).saturating_sub(b[2] >> 32).saturating_mul(b[1])
+}
+
 /// Starts a program with one end of a socket pair as its standard input and output, in a process group
 /// of its own. Gives its number and our end, or `.None`.
 pub fn start_talking(argv: Vec<str>) -> Option<(i32, i32)> needs { C, std.sys.ProcSys, std.sys.Env } {
@@ -97,6 +107,38 @@ pub fn look(path: str) -> Option<std.sys.Stat> needs { C } {
     let st = std.sys.zero_stat()
     if C.lstat(cpath(path), mut st) != 0 { return .None }
     .Some(std.sys.stat_meta(st))
+}
+
+/// How a file looks, the bytes it takes on the disk, and how many names it has.
+pub fn weigh(path: str) -> Option<(std.sys.Stat, u64, u64)> needs { C } {
+    let st = std.sys.zero_stat()
+    if C.lstat(cpath(path), mut st) != 0 { return .None }
+    .Some((std.sys.stat_meta(st), std.num.max(std.sys.stat_blocks(st), 0).to_u64() * 512, std.sys.stat_nlink(st)))
+}
+
+/// Names something on the page without saying anything about it, as a hash of its name would.
+pub fn fresh_id() -> str needs { std.sys.Random, C } { std.enc.hex_str((random32() ?? return "")[0..5]) }
+
+/// From now on this process gets the disk only when nobody else wants it.
+pub fn rest_disk() needs { C } {
+    if std.os.linux() {
+        // ioprio_set, for this process, to the idle class.
+        let nr: i64 = match std.os.host_cpu() { .X86_64 => 251, .Aarch64 => 30 }
+        let _ = C.linux_call(nr, 1, 0, 3 << 13)
+    } else {
+        // The disk, for this process, throttled.
+        let _ = C.mac_disk_policy(0, 0, 3)
+    }
+}
+
+/// Writes a file that only its owner can read, beside `path` first.
+pub fn replace_private(path: str, data: str) -> bool needs { std.sys.Fs, C } {
+    let beside = "$path.new"
+    let _ = try std.sys.Fs.remove(beside)
+    let fd = C.open(cpath(beside), std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, 0o600) catch { _ => return false }
+    let wrote = try write_all(fd, data)
+    let _ = C.close(fd)
+    wrote is .Ok(_) && (try std.sys.Fs.rename(beside, path)).is_ok()
 }
 
 pub fn size_of(fd: i32) -> u64 needs { C } {

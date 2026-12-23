@@ -28,6 +28,17 @@ pub fn open() -> Groups needs { std.sys.Fs, bleet.sys.C } {
     Groups { base, why_not: "" }
 }
 
+/// A small group for a scan of the disk. The kernel remembers every name such a scan reads, and here it
+/// has to forget them again before they push out anything else. Empty without control groups.
+pub fn Groups.aside(g: Groups) -> str needs { std.sys.Fs, bleet.sys.C } {
+    if !g.ok() { return "" }
+    let at = "${g.base}/scan"
+    if (try std.sys.Fs.make_dir_all(at)) is .Err(_) || !put("$at/memory.high", "134217728") { return "" }
+    let _ = put("$at/cpu.max", "10000 100000")
+    let _ = put("$at/cpu.weight", "1")
+    at
+}
+
 pub fn Groups.ok(g: Groups) -> bool { g.why_not.is_empty() }
 pub fn Groups.of(g: Groups, id: str) -> str { "${g.base}/jobs/$id" }
 

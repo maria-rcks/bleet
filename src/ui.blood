@@ -50,7 +50,10 @@ header { display: flex; align-items: center; gap: 12px; min-height: 36px; }
 .seg button { padding: 5px 13px; color: var(--ink2); border-radius: 7px; }
 .seg button:hover { color: var(--ink); }
 .seg button[aria-pressed=true] { background: var(--soft); color: var(--ink); font-weight: 500; }
-#down:empty, #warnings:empty, #cloud:empty, #threads:empty { display: none; }
+#down:empty, #warnings:empty, #cloud:empty, #threads:empty, #fills:empty { display: none; }
+.fill { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 44px; align-items: start; }
+.fill + h2 { margin-top: 26px; }
+.fill .item { align-items: baseline; }
 .stack { display: grid; gap: 20px; }
 #down { display: grid; gap: 12px; }
 .down { background: #b3211f; color: #fff; border-radius: 11px; padding: 40px 44px; min-height: 40vh; display: flex; flex-direction: column; justify-content: center; }
@@ -76,8 +79,8 @@ header { display: flex; align-items: center; gap: 12px; min-height: 36px; }
 .tip div { display: flex; align-items: center; gap: 8px; line-height: 1.6; }
 .tip div span:last-child { margin-left: auto; padding-left: 14px; }
 .key { width: 14px; height: 2px; flex: none; }
-.bars { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 26px; }
-.bar div { display: flex; justify-content: space-between; gap: 10px; white-space: nowrap; }
+.bars { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 26px; align-items: end; }
+.bar div { display: flex; justify-content: space-between; flex-wrap: wrap; column-gap: 10px; white-space: nowrap; }
 .bar div span:first-child { color: var(--ink2); }
 .track { height: 6px; border-radius: 3px; background: var(--track); overflow: hidden; margin-top: 7px; }
 .track i { display: block; height: 100%; border-radius: 3px; transition: width .6s cubic-bezier(.2,.8,.2,1); }
@@ -106,6 +109,8 @@ input { width: 100%; padding: 10px 13px; border-radius: 9px; border: 1px solid v
 
 @media (max-width: 900px) { #machines, .pair { grid-template-columns: minmax(0, 1fr); } }
 @media (max-width: 760px) {
+  .fill { grid-template-columns: minmax(0, 1fr); }
+  .fill > div + div { border-top: 1px solid var(--line); }
   body { font-size: 14.5px; }
   main { padding: 14px 12px 40px; gap: 14px; }
   #machines, .pair { gap: 14px; }
@@ -149,7 +154,7 @@ const pct = x => Math.round(x / 10) + "%";
 const gb = mb => mb >= 1048576 ? (mb / 1048576).toFixed(1) + " TB" : mb >= 10240 ? Math.round(mb / 1024) + " GB" : mb >= 1024 ? +(mb / 1024).toFixed(1) + " GB" : mb + " MB";
 /** `1.2 of 16 GB`: one unit for both. */
 const part = (a, b) => { const x = gb(b).split(" "), v = a / (x[1] === "TB" ? 1048576 : x[1] === "GB" ? 1024 : 1); return `${v < 9.95 ? +v.toFixed(1) : Math.round(v)} of ${x.join(" ")}`; };
-const cores = n => n >= 1000 ? +(n / 1000).toFixed(1) + (n === 1000 ? " core" : " cores") : Math.round(n / 10) + "%";
+const cores = n => n >= 1000 ? +(n / 1000).toFixed(1) + (n < 1050 ? " core" : " cores") : Math.round(n / 10) + "%";
 
 // Private text. The page never holds it: a click fetches one piece, and hiding it drops it again.
 
@@ -326,6 +331,30 @@ function model(id) {
   return id;
 }
 
+/** What fills the disks that are getting full. A disk with room is nobody's worry. */
+function fills() {
+  const size = x => `${gb(x.mb)}${Math.abs(x.grew_mb) >= 512 ? `<div class="sub">${x.grew_mb > 0 ? "+" : "\u2212"}${gb(Math.abs(x.grew_mb))}</div>` : ""}`;
+  return state.machines.filter(m => !m.down).flatMap(m => m.fills.map(f => ({ m, f, d: m.disks.find(d => d.at === f.at) })))
+    .filter(x => x.d && x.d.free_mb / x.d.total_mb < .3)
+    .map(({ m, f, d }) => {
+      const used = d.total_mb - d.free_mb, ago = span(now() - f.seen).split(" ")[0];
+      const kinds = f.kinds.map(k => `<div class="item"><div><b>${esc(k.name)}</b><div class="sub num">${k.places} ${k.places > 1 ? "places" : "place"}</div></div><div class="num">${size(k)}</div></div>`).join("");
+      const spots = f.spots.map(p => `<div class="item"><div>${veil("/api/folder?id=" + p.id, p.file ? "File" : "Folder")}</div><div class="num">${size(p)}</div></div>`).join("");
+      const more = [!f.whole && "Not finished", f.unread_mb > used * .05 && `${gb(f.unread_mb)} it may not read`].filter(Boolean).join(", ");
+      return `<h2>${esc(m.name)}${m.disks.length > 1 ? " " + esc(f.at) : ""} <span class="num">${gb(used)} of ${gb(d.total_mb)}, looked ${ago} ago${more ? ", " + more : ""}</span></h2><div class="fill"><div>${kinds}</div><div>${spots}</div></div>`;
+    }).join("");
+}
+
+/** Logins by when they end, the next one first. */
+function logins() {
+  const all = state.machines.filter(m => !m.down).flatMap(m => m.logins.map(l => ({ ...l, on: m.name }))).sort((a, b) => a.ends - b.ends);
+  if (!all.length) return "";
+  return `<h2 style="margin:22px 0 8px">Logins</h2>` + all.slice(0, 8).map(l => {
+    const left = l.ends - now(), soon = left < 14 * DAY;
+    return `<div class="item"><div><b>${esc(l.kind)}</b><div class="sub">${esc(l.on)}</div>${veil("/api/login?id=" + l.id, "Account")}</div><div class="num ${left <= 0 ? "bad" : soon ? "low" : "two"}">${left <= 0 ? "Ended" : "in " + span(left).split(" ")[0]}</div></div>`;
+  }).join("");
+}
+
 /** T3 threads at work, those with a question first. */
 function threads() {
   const from = state.machines.filter(m => !m.down && m.threads_state !== "absent");
@@ -368,7 +397,7 @@ function others() {
   const services = state.machines.filter(m => !m.down && m.services_known);
   return `<h2>Agents <span class="num">${agents.reduce((n, a) => n + a.n, 0) || ""}</span></h2>`
     + (agents.map(a => `<div class="item"><div><b>${esc(a.name)}</b> <span class="two num">${a.n > 1 ? a.n : ""}</span><div class="sub">${esc(a.on)}</div></div><div class="num">${cores(a.cpu)}<div class="sub">${gb(a.mb)}</div></div></div>`).join("") || `<p class="none">None at work.</p>`)
-    + systems() + `<h2 style="margin:22px 0 8px">Services</h2>` + state.machines.filter(m => !m.down && m.known).map(m => { const bad = m.services, odd = m.others_failed.length; return `<div class="item"><div><b>${esc(m.name)}</b>${bad.map(v => `<div class="bad">${esc(v.name)} ${v.state === "failed" ? "failed" : v.state === "restarting" ? "keeps restarting" : "does not run"}</div>`).join("")}</div><div class="num two">${m.services_known ? `${m.services_running} running` : "Not reported"}${odd ? `<div title="${esc(m.others_failed.join(", "))}">${odd} other${odd > 1 ? "s" : ""} failed</div>` : ""}</div></div>`; }).join("");
+    + logins() + systems() + `<h2 style="margin:22px 0 8px">Services</h2>` + state.machines.filter(m => !m.down && m.known).map(m => { const bad = m.services, odd = m.others_failed.length; return `<div class="item"><div><b>${esc(m.name)}</b>${bad.map(v => `<div class="bad">${esc(v.name)} ${v.state === "failed" ? "failed" : v.state === "restarting" ? "keeps restarting" : "does not run"}</div>`).join("")}</div><div class="num two">${m.services_known ? `${m.services_running} running` : "Not reported"}${odd ? `<div title="${esc(m.others_failed.join(", "))}">${odd} other${odd > 1 ? "s" : ""} failed</div>` : ""}</div></div>`; }).join("");
 }
 
 // Page
@@ -378,7 +407,7 @@ function frame() {
   app.innerHTML = `<main><header><h1>bleet</h1><div class="seg" role="group" aria-label="Time range">${[["hour", "Hour"], ["day", "Day"], ["week", "Week"]].map(([k, t]) => `<button data-do="range" data-v="${k}" aria-pressed="${k === range}">${t}</button>`).join("")}</div></header>
     <div id="down"></div><section class="panel" id="warnings"></section>
     <div id="machines">${state.machines.map((m, i) => `<section class="panel" id="m${i}"><div class="top" id="t${i}"></div><div class="graph" id="g${i}"><svg role="img" aria-label="Processor over time on ${esc(m.name)}"></svg><div class="tip" hidden></div></div><div class="bars" id="b${i}"></div><div id="e${i}"></div></section>`).join("")}</div>
-    <div class="pair"><section class="panel" id="jobs"></section><div class="stack"><section class="panel" id="threads"></section><section class="panel" id="cloud"></section><section class="panel" id="others"></section></div></div></main>`;
+    <section class="panel" id="fills"></section><div class="pair"><section class="panel" id="jobs"></section><div class="stack"><section class="panel" id="threads"></section><section class="panel" id="cloud"></section><section class="panel" id="others"></section></div></div></main>`;
 }
 const ICON = bad => `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">${bad ? '<rect width="16" height="16" rx="4" fill="#d3302d"/><path d="M8 3.5v5.5M8 12v.01" stroke="#fff" stroke-width="2.2" stroke-linecap="round"/>' : '<path d="M3.5 13V9M8 13V3M12.5 13V6.500" stroke="#338ced" stroke-width="2.600" stroke-linecap="round"/>'}</svg>`)}`;
 let names = "", icon = null;
@@ -393,6 +422,7 @@ function show(next) {
   graphs();
   draw("jobs", jobs());
   draw("cloud", cloud());
+  draw("fills", fills());
   draw("threads", threads());
   draw("others", others());
 }
