@@ -200,7 +200,7 @@ fn Serve.hear_caller(mut s: Serve, i: u64, m: bleet.wire.Message) needs { std.sy
     let body = m.body.view_of()
     if m.kind == bleet.talk.ASK { s.hear_ask(i, body) }
     else if m.kind == bleet.talk.TAKE { s.hear_take(i, body) }
-    else if m.kind == bleet.talk.FILES || m.kind == bleet.talk.ALL_FILES || m.kind == bleet.talk.DATA || m.kind == bleet.talk.ZDATA || m.kind == bleet.talk.WANT { s.pass_on(i, m) }
+    else if m.kind == bleet.talk.FILES || m.kind == bleet.talk.ALL_FILES || m.kind == bleet.talk.STREAM || m.kind == bleet.talk.LAST || m.kind == bleet.talk.DATA || m.kind == bleet.talk.ZDATA || m.kind == bleet.talk.WANT { s.pass_on(i, m) }
     else if m.kind == bleet.talk.BACK { s.hear_back(i, m) }
     else if m.kind == bleet.talk.INPUT || m.kind == bleet.talk.INPUT_END { s.hear_input(i, body, m.kind == bleet.talk.INPUT_END) }
     else if m.kind == bleet.talk.FETCHED { s.hear_fetched(i, body) }

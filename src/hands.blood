@@ -41,7 +41,7 @@ priv struct Hands {
 
 priv fn now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
 
-pub fn run() -> u8 needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+pub fn run() -> u8 needs { std.tasks.Tasks, std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
     std.sys.Process.ignore_sigpipe()
     // Jobs have the same user, and must not get at what this one holds.
     bleet.sys.shut_out()
@@ -74,9 +74,10 @@ priv fn Hands.refuse(mut h: Hands, why: str) needs { bleet.sys.C, mutual.Native 
     if !h.mute { h.w.send_json(bleet.talk.NO, bleet.talk.Why { why: why.clone() }) }
 }
 
-priv fn Hands.hear(mut h: Hands, m: bleet.wire.Message) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+priv fn Hands.hear(mut h: Hands, m: bleet.wire.Message) needs { std.tasks.Tasks, std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
     if m.kind == bleet.talk.WORK { h.settle(m.body) }
-    else if m.kind == bleet.talk.FILES || m.kind == bleet.talk.ALL_FILES { h.expect(m.body, m.kind == bleet.talk.ALL_FILES) }
+    else if m.kind == bleet.talk.FILES || m.kind == bleet.talk.ALL_FILES || m.kind == bleet.talk.STREAM { h.expect(m.body, m.kind != bleet.talk.FILES, m.kind == bleet.talk.STREAM) }
+    else if m.kind == bleet.talk.LAST { h.last(m.body) }
     else if m.kind == bleet.talk.DATA { h.store(m.body) }
     else if m.kind == bleet.talk.ZDATA { h.unpack(m.body) }
     else if m.kind == bleet.talk.SEAL { h.mute = true; let _ = h.results(m.body); h.mute = false }
@@ -171,7 +172,7 @@ priv fn Hands.settle(mut h: Hands, body: [u8]) needs { std.sys.Host, bleet.sys.C
 }
 
 /// The list of what the folder should hold: finds what is missing and asks for it.
-priv fn Hands.expect(mut h: Hands, body: [u8], all: bool) needs { std.sys.Host, bleet.sys.C, mutual.Native } {
+priv fn Hands.expect(mut h: Hands, body: [u8], all: bool, blind: bool) needs { std.tasks.Tasks, std.sys.Host, bleet.sys.C, mutual.Native } {
     let .Some(items) = bleet.files.unpack(body) else { h.refuse("a broken list of files"); return }
     if h.at.is_empty() || h.recv is .Some(_) { h.refuse("a broken request"); return }
     let root = "${h.at}/files"
@@ -186,24 +187,41 @@ priv fn Hands.expect(mut h: Hands, body: [u8], all: bool) needs { std.sys.Host, 
         for k in want { list.push_u32_le(k) }
         h.w.send(bleet.talk.WANT, list)
     }
-    h.recv = .Some(bleet.files.Receiver.new(root, items, want))
+    let r = bleet.files.Receiver.new(root, items, want)
+    r.blind = blind
+    h.recv = .Some(move r)
     h.store("")
 }
 
-priv fn Hands.unpack(mut h: Hands, body: [u8]) needs { std.sys.Host, bleet.sys.C, mutual.Native } {
+priv fn Hands.unpack(mut h: Hands, body: [u8]) needs { std.tasks.Tasks, std.sys.Host, bleet.sys.C, mutual.Native } {
     let plain = std.compress.zstd.decompress(body, BLOCK) catch { _ => { h.refuse("broken data"); return } }
     h.store(plain)
 }
 
-priv fn Hands.store(mut h: Hands, plain: [u8]) needs { std.sys.Host, bleet.sys.C, mutual.Native } {
+priv fn Hands.store(mut h: Hands, plain: [u8]) needs { std.tasks.Tasks, std.sys.Host, bleet.sys.C, mutual.Native } {
     let taken = std.mem.replace(mut h.recv, .None)
     let .Some(r) = move taken else { return }
     let wrote = try r.write(plain, mut h.memory)
     if wrote is .Err(e) { r.close(); h.refuse(e.why); return }
-    if r.got < r.total { h.recv = .Some(move r); return }
+    // Without hashes only the sender knows whether all of it was as it should be. It says so at the end.
+    if r.got < r.total || r.blind { h.recv = .Some(move r); return }
     r.close()
     if !r.wrong.is_empty() { h.memory.save("${h.at}/index"); h.refuse("${bleet.talk.CHANGED}${r.wrong[0]}"); return }
     h.tidy(r.items)
+}
+
+/// The sender's last word: which file changed while it was read, or nothing.
+priv fn Hands.last(mut h: Hands, body: [u8]) needs { std.sys.Host, bleet.sys.C, mutual.Native } {
+    let taken = std.mem.replace(mut h.recv, .None)
+    let .Some(r) = move taken else { return }
+    let said = try std.json.decode_bytes<bleet.talk.Why>(body)
+    let fine = r.blind && r.got == r.total && said is .Ok(_)
+    let changed = if said is .Ok(y) { y.why } else { "" }
+    let items = r.items.clone()
+    r.close()
+    if !fine { h.refuse("a broken request"); return }
+    if !changed.is_empty() { h.memory.save("${h.at}/index"); h.refuse("${bleet.talk.CHANGED}$changed"); return }
+    h.tidy(items)
 }
 
 /// Everything is here: what does not belong goes.

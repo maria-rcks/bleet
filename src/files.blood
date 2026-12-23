@@ -8,7 +8,28 @@ pub enum Kind { File, Program, Link }
 pub struct Item { pub path: str, pub kind: Kind, pub size: u64, pub hash: [u8; 32], pub link: str = "" }
 
 /// What a folder holds and what was left out of it.
-pub struct Listing { pub items: Vec<Item>, pub secrets: Vec<str>, pub odd: u64, pub bytes: u64 }
+pub struct Listing {
+    pub items: Vec<Item>, pub secrets: Vec<str>, pub odd: u64, pub bytes: u64,
+    /// The files were not read, so they have no hashes yet.
+    pub bare: bool = false,
+}
+
+/// Reads what was not read, for a machine that has some of it already. A file that is gone by now is left out.
+pub fn Listing.fill(mut l: Listing, root: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, bleet.sys.C } {
+    if !l.bare { return }
+    l.bare = false
+    let read = hashes(root, [it.path.clone() for it in l.items if it.kind != .Link])
+    let items: Vec<Item> = []
+    l.bytes = 0
+    for it in l.items {
+        if it.kind == .Link { items.push(it.clone()); continue }
+        let .Some(st) = bleet.sys.look("$root/${it.path}") else { continue }
+        let forget = Memory.new()
+        let now: Option<Item> = if st.kind == .File && read.get_cloned(it.path) is .Some(h) { .Some(Item { path: it.path.clone(), kind: if (st.mode & 0o111) != 0 { .Program } else { .File }, size: st.len, hash: h }) } else { item(root, it.path, st, mut forget) }
+        if now is .Some(x) { l.bytes += x.size; items.push(x) }
+    }
+    l.items = items
+}
 
 const LINK_MAX: u64 = 4096
 
@@ -103,8 +124,11 @@ pub fn walked(root: str, all: bool) -> Vec<str> needs { std.sys.Fs } {
 }
 
 /// Reads the folder. `with` names paths that go although they are ignored or look like secrets.
-pub fn list(root: str, with: Vec<str>, mut memory: Memory) -> Listing needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, bleet.sys.C } fails { bleet.sys.Trouble } {
-    let out = Listing { items: [], secrets: [], odd: 0, bytes: 0 }
+pub fn list(root: str, with: Vec<str>, mut memory: Memory) -> Listing needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, bleet.sys.C } fails { bleet.sys.Trouble } { list_as(root, with, mut memory, true)? }
+
+/// The same. Without `read` files get no hashes, and the list is `bare`.
+pub fn list_as(root: str, with: Vec<str>, mut memory: Memory, read: bool) -> Listing needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, bleet.sys.C } fails { bleet.sys.Trouble } {
+    let out = Listing { items: [], secrets: [], odd: 0, bytes: 0, bare: !read }
     let skip = walk.Ignore.empty()
     let own = bleet.sys.text("$root/.bleetignore")
     if !own.is_empty() { skip.add(own, "") }
@@ -141,11 +165,18 @@ pub fn list(root: str, with: Vec<str>, mut memory: Memory) -> Listing needs { st
         }
         found.push((path, st))
     }
+    if !read {
+        for f in found {
+            let it: Option<Item> = if f.1.kind == .File { .Some(Item { path: f.0.clone(), kind: if (f.1.mode & 0o111) != 0 { .Program } else { .File }, size: f.1.len, hash: [0; 32] }) } else { item(root, f.0, f.1, mut memory) }
+            if it is .Some(x) { out.bytes += x.size; out.items.push(x) } else { out.odd += 1 }
+        }
+        return out
+    }
     // Reading them is most of the work when a folder goes out for the first time.
     let unread: Vec<str> = [f.0.clone() for f in found if f.1.kind == .File && memory.recall(f.0, f.1) is .None]
-    let read = hashes(root, unread)
+    let had = hashes(root, unread)
     for f in found {
-        let it: Option<Item> = if read.get_cloned(f.0) is .Some(h) {
+        let it: Option<Item> = if had.get_cloned(f.0) is .Some(h) {
             if std.sys.Clock.wall().ns - f.1.changed.ns > memory.settled { memory.note(f.0, f.1, h) }
             let kind: Kind = if (f.1.mode & 0o111) != 0 { .Program } else { .File }; .Some(Item { path: f.0.clone(), kind, size: f.1.len, hash: h }) } else { item(root, f.0, f.1, mut memory) }
         if it is .Some(x) { out.bytes += x.size; out.items.push(x) } else { out.odd += 1 }
@@ -360,13 +391,19 @@ priv fn Plain.reaches(mut p: Plain, root: str, path: str) -> bool needs { bleet.
 }
 
 /// Makes way for a file: real folders above it, and nothing in its place.
-pub fn clear_way(root: str, path: str) needs { std.sys.Fs, bleet.sys.C } fails { std.sys.IoError } {
-    let _ = open_one(root)
+pub fn clear_way(root: str, path: str) needs { std.sys.Fs, bleet.sys.C } fails { std.sys.IoError } { clear_from(root, path, 0)? }
+
+/// The same, when the first `known` bytes of `path` lead to a folder that is there and plain.
+priv fn clear_from(root: str, path: str, known: u64) needs { std.sys.Fs, bleet.sys.C } fails { std.sys.IoError } {
+    if known == 0 { let _ = open_one(root) }
     let at = root.clone()
     let parts = path.split("/")
+    let gone: u64 = 0
     for i in 0..parts.len() - 1 {
         at.push("/")
         at.push(parts[i])
+        gone += parts[i].len() + 1
+        if gone <= known { continue }
         match bleet.sys.look(at) {
             .Some(st) => if st.kind != .Dir { std.sys.Fs.remove(at)?; std.sys.Fs.make_dir_all(at)? } else { let _ = open_one(at) },
             .None => std.sys.Fs.make_dir_all(at)?,
@@ -384,13 +421,18 @@ pub struct Sender {
     pub slow: bool,
     /// Pieces to send as they are, after one that did not get smaller.
     pub skip: u64,
+    /// Hashes of what is sent, for a list that has none, and what is noted of each file.
+    pub hashing: bool = false, pub sums: Vec<[u8; 32]>, pub seen: Memory,
+    /// The first file that was not the same before and after it was read, or not what the list said.
+    pub changed: str = "",
+    priv hash: std.hash.Blake3, priv before: std.sys.Stat, priv at: u64 = 0,
 }
 
 pub fn Sender.new(root: str, items: Vec<Item>, want: Vec<u32>) -> Sender {
     let total: u64 = 0
     let ok: Vec<u32> = []
     for w in want { if w.to_u64() < items.len() { total += items[w.to_u64()].size; ok.push(w) } }
-    Sender { root: root.clone(), items: items.clone(), want: ok, next: 0, fd: -1, left: 0, sent: 0, total, slow: false, skip: 0 }
+    Sender { root: root.clone(), items: items.clone(), want: ok, next: 0, fd: -1, left: 0, sent: 0, total, slow: false, skip: 0, sums: [], seen: Memory.new(), hash: std.hash.Blake3.new(), before: std.sys.stat_meta(std.sys.zero_stat()) }
 }
 
 pub fn Sender.is_done(s: Sender) -> bool { s.sent == s.total }
@@ -407,8 +449,10 @@ pub fn Sender.read(mut s: Sender, max: u64, mut out: std.bytes.Bytes) needs { bl
             let it = s.items[s.want[s.next].to_u64()]
             s.next += 1
             s.left = it.size
-            if it.size == 0 { continue }
+            s.at = s.next - 1
+            if it.size == 0 { if s.hashing { s.sums.push(if it.kind == .Link { it.hash } else { std.hash.blake3("") }) }; continue }
             s.fd = bleet.sys.C.open(bleet.sys.cpath("${s.root}/${it.path}"), std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { _ => -1 }
+            if s.hashing { s.start() }
         }
         let n = std.num.min(s.left, max - (out.len() - from))
         let at = out.len()
@@ -419,8 +463,62 @@ pub fn Sender.read(mut s: Sender, max: u64, mut out: std.bytes.Bytes) needs { bl
         out.resize(at + took, 0)
         s.left -= took
         s.sent += took
+        if s.hashing {
+            if got <= 0 { s.accuse() }
+            s.hash.update(out.view_of()[at..at + took])
+            if s.left == 0 { s.end() }
+        }
     }
 }
+
+/// The hash of every file, in the order of the list, once all of them are sent. Files without bytes at the end, or
+/// nothing but such files, are never read.
+pub fn Sender.all_sums(mut s: Sender) -> Vec<[u8; 32]> {
+    while s.hashing && s.sent == s.total && s.next < s.want.len() {
+        let it = s.items[s.want[s.next].to_u64()]
+        s.sums.push(if it.kind == .Link { it.hash } else { std.hash.blake3("") })
+        s.next += 1
+    }
+    s.sums.clone()
+}
+
+priv fn Sender.accuse(mut s: Sender) { if s.changed.is_empty() { s.changed = s.items[s.want[s.at].to_u64()].path.clone() } }
+
+/// How the open file is now.
+priv fn state_of(fd: i32) -> Option<std.sys.Stat> needs { bleet.sys.C } {
+    let st = std.sys.zero_stat()
+    if fd < 0 || bleet.sys.C.fstat(fd, mut st) != 0 { return .None }
+    .Some(std.sys.stat_meta(st))
+}
+
+/// Before the first byte of a file. One that was written to just now can be written to again within the same tick
+/// of the file system's clock, and nobody would see it. So it has to be a little older than that.
+priv fn Sender.start(mut s: Sender) needs { bleet.sys.C } {
+    s.hash = std.hash.Blake3.new()
+    let it = s.items[s.want[s.at].to_u64()].clone()
+    for _ in 0..4 {
+        let .Some(st) = state_of(s.fd) else { s.accuse(); return }
+        s.before = st
+        let age = bleet.sys.wall_ns() - st.changed.ns
+        if age < 0 || age > TICK_NS { break }
+        bleet.sys.pause_ms(10)
+    }
+    let kind: Kind = if (s.before.mode & 0o111) != 0 { .Program } else { .File }
+    if s.before.kind != .File || s.before.len != it.size || kind != it.kind { s.accuse() }
+}
+
+/// After its last byte: it has to be as it was before the first.
+priv fn Sender.end(mut s: Sender) needs { bleet.sys.C } {
+    let h = s.hash.finish()
+    s.sums.push(h)
+    let was = s.before
+    let same = state_of(s.fd) is .Some(now) && now.len == was.len && now.modified.ns == was.modified.ns && now.changed.ns == was.changed.ns && now.inode == was.inode
+    if !same { s.accuse(); return }
+    if bleet.sys.wall_ns() - was.changed.ns > s.seen.settled { s.seen.note(s.items[s.want[s.at].to_u64()].path, was, h) }
+}
+
+/// More than one tick of any file system's clock.
+priv const TICK_NS: i64 = 20_000_000
 
 /// The other end of a `Sender`: writes the contents where they belong.
 pub struct Receiver {
@@ -430,6 +528,10 @@ pub struct Receiver {
     priv ready: Set<str>,
     /// Files that are not what the list said: they changed while they were sent.
     pub wrong: Vec<str>,
+    /// Whole files in one block from which on they are made together.
+    many: u64 = MANY,
+    /// The list has no hashes. They are taken from what comes.
+    pub blind: bool = false,
 }
 
 pub fn Receiver.new(root: str, items: Vec<Item>, want: Vec<u32>) -> Receiver {
@@ -441,9 +543,10 @@ pub fn Receiver.new(root: str, items: Vec<Item>, want: Vec<u32>) -> Receiver {
 pub fn Receiver.close(mut r: Receiver) needs { bleet.sys.C } { if r.fd >= 0 { let _ = bleet.sys.C.close(r.fd); r.fd = -1 } }
 
 /// Takes bytes in the order they were asked for, and notes each finished file in `memory`.
-pub fn Receiver.write(mut r: Receiver, data: [u8], mut memory: Memory) needs { std.sys.Fs, bleet.sys.C } fails { bleet.sys.Trouble } {
+pub fn Receiver.write(mut r: Receiver, data: [u8], mut memory: Memory) needs { std.sys.Fs, bleet.sys.C, std.tasks.Tasks } fails { bleet.sys.Trouble } {
     let at: u64 = 0
     loop {
+        at += r.write_many(data[at..data.len], mut memory)?
         // Empty files and links have no bytes to wait for.
         while r.left == 0 && r.fd < 0 && r.next < r.want.len() { r.begin(mut memory)? }
         if at == data.len { return }
@@ -458,17 +561,86 @@ pub fn Receiver.write(mut r: Receiver, data: [u8], mut memory: Memory) needs { s
     }
 }
 
+/// Makes the files that are here as a whole. Gives how many bytes that were. Whatever is not plain and simple is
+/// left for the way that takes one after the other.
+priv fn Receiver.write_many(mut r: Receiver, data: [u8], mut memory: Memory) -> u64 needs { std.sys.Fs, bleet.sys.C, std.tasks.Tasks } fails { bleet.sys.Trouble } {
+    if r.left > 0 || r.fd >= 0 { return 0 }
+    let from: Vec<u64> = []
+    let end: u64 = 0
+    let k = r.next
+    while k < r.want.len() && r.items[r.want[k].to_u64()].kind != .Link && end + r.items[r.want[k].to_u64()].size <= data.len { from.push(end); end += r.items[r.want[k].to_u64()].size; k += 1 }
+    if from.len() < r.many { return 0 }
+    let some = [r.items[r.want[r.next + i].to_u64()].clone() for i in 0..from.len()]
+    // The way to each is looked at before anything is made.
+    for it in some { r.clear(it.path)? }
+    let root = r.root.clone()
+    // To make them takes the most time, and several cores at once only get into each other's way in the kernel. To
+    // hash them needs no kernel and goes on beside it.
+    let made: Vec<Option<std.sys.Stat>> = []
+    let sums = scope {
+        let h = fork { [std.hash.blake3(data[from[i]..from[i] + some[i].size]) for i in 0..some.len()] }
+        for i in 0..some.len() { made.push(make_one(root, some[i], data[from[i]..from[i] + some[i].size])) }
+        std.tasks.Task.join_ok(move h)
+    }
+    for i in 0..some.len() {
+        let it = some[i]
+        if made[i] is .Some(st) {
+            if r.blind { r.items[r.want[r.next].to_u64()].hash = sums[i] } else if sums[i] != it.hash { r.wrong.push(it.path.clone()) }
+            r.next += 1
+            r.got += it.size
+            memory.note(it.path, st, sums[i])
+            continue
+        }
+        // Something was in its place.
+        r.begin(mut memory)?
+        if it.size > 0 {
+            bleet.sys.write_all(r.fd, data[from[i]..from[i] + it.size]) catch { e => fail bleet.sys.Trouble { why: if e.code == std.os.ENOSPC { "the disk is full" } else { "cannot write a file" } } }
+            r.hash.update(data[from[i]..from[i] + it.size])
+            r.got += it.size
+            r.left = 0
+            r.finish(mut memory)
+        }
+    }
+    end
+}
+
+priv const MANY: u64 = 16
+
+/// Makes one new file. `.None` when it could not, or when something was there.
+priv fn make_one(root: str, it: Item, data: [u8]) -> Option<std.sys.Stat> needs { bleet.sys.C } {
+    let mode: u32 = if it.kind == .Program { 0o755 } else { 0o644 }
+    let path = bleet.sys.cpath("$root/${it.path}")
+    // Never into something that is there: it could be a link that leads outside.
+    let fd = bleet.sys.C.open(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, mode) catch { _ => return .None }
+    let ok = (try bleet.sys.write_all(fd, data)) is .Ok(_)
+    let st = std.sys.zero_stat()
+    ok = ok && bleet.sys.C.fstat(fd, mut st) == 0
+    // What new files may be here can be narrower.
+    if ok && (std.sys.stat_meta(st).mode & 0o777) != mode { ok = bleet.sys.C.fchmod(fd, mode) == 0 && bleet.sys.C.fstat(fd, mut st) == 0 }
+    let _ = bleet.sys.C.close(fd)
+    if !ok { return .None }
+    .Some(std.sys.stat_meta(st))
+}
+
+/// Sees to it that the folder for `path` is there and plain.
+priv fn Receiver.clear(mut r: Receiver, path: str) needs { std.sys.Fs, bleet.sys.C } fails { bleet.sys.Trouble } {
+    let end = path.len()
+    while end > 0 && std.bytes.of_str(path)[end - 1] != '/' { end -= 1 }
+    let dir = path[0..end].clone()
+    if r.ready.contains(dir) { return }
+    // The folders above it were often looked at for another one, and are plain as well.
+    let up = end
+    while up > 0 { up -= 1; while up > 0 && std.bytes.of_str(path)[up - 1] != '/' { up -= 1 }; if up > 0 && r.ready.contains(path[0..up].clone()) { break } }
+    clear_from(r.root, path, up) catch { std.sys.IoError { .. } => fail bleet.sys.Trouble { why: "cannot make a folder; the disk may be full" } }
+    let k: u64 = up
+    while k < end { k += 1; if std.bytes.of_str(path)[k - 1] == '/' { let _ = r.ready.insert(path[0..k].clone()) } }
+}
+
 priv fn Receiver.begin(mut r: Receiver, mut memory: Memory) needs { std.sys.Fs, bleet.sys.C } fails { bleet.sys.Trouble } {
     let i = r.want[r.next].to_u64()
     let it = r.items[i].clone()
     r.next += 1
-    let end = it.path.len()
-    while end > 0 && std.bytes.of_str(it.path)[end - 1] != '/' { end -= 1 }
-    let dir = it.path[0..end].clone()
-    if !r.ready.contains(dir) {
-        clear_way(r.root, it.path) catch { std.sys.IoError { .. } => fail bleet.sys.Trouble { why: "cannot make a folder; the disk may be full" } }
-        r.ready.insert(dir)
-    }
+    r.clear(it.path)?
     let whole = bleet.sys.cpath("${r.root}/${it.path}")
     if it.kind == .Link {
         if bleet.sys.C.symlink(bleet.sys.cpath(it.link), whole) != 0 {
@@ -493,9 +665,9 @@ priv fn Receiver.begin(mut r: Receiver, mut memory: Memory) needs { std.sys.Fs, 
 
 priv fn Receiver.finish(mut r: Receiver, mut memory: Memory) needs { bleet.sys.C } {
     r.close()
-    let it = r.items[r.want[r.next - 1].to_u64()]
+    let it = r.items[r.want[r.next - 1].to_u64()].clone()
     let hash = r.hash.finish()
-    if hash != it.hash { r.wrong.push(it.path.clone()) }
+    if r.blind { r.items[r.want[r.next - 1].to_u64()].hash = hash } else if hash != it.hash { r.wrong.push(it.path.clone()) }
     if bleet.sys.look("${r.root}/${it.path}") is .Some(st) { memory.note(it.path, st, hash) }
 }
 
@@ -726,19 +898,41 @@ priv fn mode(path: str, bits: u32) needs { bleet.sys.C } { let _ = bleet.sys.C.c
 priv struct Dice { x: u64 }
 priv fn Dice.roll(mut d: Dice, n: u64) -> u64 { d.x = d.x ^ (d.x << 13); d.x = d.x ^ (d.x >> 7); d.x = d.x ^ (d.x << 17); d.x % n }
 
-/// Both sides of a sync in one process, as `run` and the helper do it.
-priv fn send(from: str, to: str, mut here: Memory, mut there: Memory, mut r: Dice) -> Listing needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, bleet.sys.C } fails { bleet.sys.Trouble } {
-    let l = list(from, [], mut here)?
+/// Both sides of a sync in one process, as `run` and the helper do it. With `once` the files are read only while
+/// they go, as for a folder that nobody has seen.
+priv fn send(from: str, to: str, mut here: Memory, mut there: Memory, mut r: Dice, once: bool) -> Listing needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, bleet.sys.C } fails { bleet.sys.Trouble } {
+    let l = list_as(from, [], mut here, !once)?
     let items = unpack(pack(l.items)) ?? fail bleet.sys.Trouble { why: "a list that cannot be read back" }
     let was = survey(to, there)
-    let want = missing(to, items, there, was)
+    let want: Vec<u32> = if once { [k.to_u32() for k in 0..items.len()] } else { missing(to, items, there, was) }
     let settled = want.is_empty() && is_settled(items, there, was)
     let s = Sender.new(from, l.items, want)
+    s.hashing = once
+    s.seen.settled = here.settled
     let x = Receiver.new(to, items, want)
+    x.blind = once
+    // In bits, where every file is torn, or all in one piece, where files are made together.
+    let whole = r.roll(2) == 0
+    if whole { x.many = 2 }
     x.write("", mut there)?
-    while !s.is_done() { let b = std.bytes.Bytes.new(); s.read(1 + r.roll(12), mut b); x.write(b, mut there)? }
+    while !s.is_done() { let b = std.bytes.Bytes.new(); s.read(if whole { 1 << 20 } else { 1 + r.roll(12) }, mut b); x.write(b, mut there)? }
     s.close()
     x.close()
+    if once {
+        // One that cannot be read, or changed: `run` starts again and reads all of them first.
+        if !s.changed.is_empty() { return send(from, to, mut here, mut there, mut r, false)? }
+        let sums = s.all_sums()
+        if sums.len() != l.items.len() { fail bleet.sys.Trouble { why: "${sums.len()} hashes for ${l.items.len()} files" } }
+        for k in 0..l.items.len() {
+            if x.items[k].hash != sums[k] { fail bleet.sys.Trouble { why: "${l.items[k].path} has one hash here and another there" } }
+            l.items[k].hash = sums[k]
+        }
+        items = x.items.clone()
+        here = Memory.new()
+        for p in s.seen.paths() { if bleet.sys.look("$from/$p") is .Some(st) && s.seen.recall(p, st) is .Some(h) { here.note(p, st, h) } }
+        here.settled = s.seen.settled
+    }
+    if !x.wrong.is_empty() { fail bleet.sys.Trouble { why: "${x.wrong[0]} is not what the list said" } }
     if settled { drop_empty(to, was.dirs) } else { settle(to, items, mut there) }
     l
 }
@@ -793,7 +987,8 @@ test "random edits on both sides never leave a wrong file" (seed: u64) {
             if round > 0 { for _ in 0..r.roll(5) { meddle(to, mut r, true) } }
             if seed % 2 == 0 && r.roll(4) == 0 { let c = std.sys.command("git"); for a in ["-C", from.clone(), "add", "-A"] { std.sys.arg(mut c, a) }; let _ = try std.sys.run_bytes(c, 4096) }
             let before = there.paths()
-            let l = try send(from, to, mut here, mut there, mut r)
+            let once = r.roll(3) == 0
+            let l = try send(from, to, mut here, mut there, mut r, once)
             let wrong = match l { .Ok(x) => differs(from, to, x, before), .Err(e) => e.why.clone() }
             if !wrong.is_empty() { dbg("seed $seed round $round: $wrong") }
             assert wrong.is_empty()

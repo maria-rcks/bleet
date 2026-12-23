@@ -338,6 +338,14 @@ pub fn store(root: str, paths: Vec<str>) -> bool needs { C } {
     ok
 }
 
+pub fn wall_ns() -> i64 needs { C } {
+    let t = std.os.Timespec { sec: 0, nsec: 0 }
+    let _ = C.clock_gettime(0, mut t)
+    t.sec * 1_000_000_000 + t.nsec
+}
+
+pub fn pause_ms(n: i32) needs { C } { let none: [u8; 8] = [0; 8]; let _ = C.poll(mut none, 0, n) }
+
 /// Names this run of the machine. Empty where the system has no such name.
 pub fn boot_id() -> str needs { std.sys.Fs } { text("/proc/sys/kernel/random/boot_id").trim().clone() }
 

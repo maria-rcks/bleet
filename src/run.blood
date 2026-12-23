@@ -80,6 +80,8 @@ priv struct Run {
     /// When this began, by the clock on the wall.
     began: i64 = 0,
     typing: Typing,
+    /// Where the hashes of this folder are kept for the next time.
+    memo: str = "",
     /// What came in one breath with the word that the job started.
     early: Vec<bleet.wire.Message>,
     /// The connection broke when the job may just have started. The machine has to say whether it did.
@@ -102,13 +104,19 @@ pub fn run(move o: Options) -> u8 needs { std.tasks.Tasks, std.sys.Host, bleet.s
     let size = if bleet.sys.look("$cache/$folder") is .Some(_) { bleet.files.Memory.load("$cache/$folder").bytes() } else { 0 }
     let early = size > 0
     let list = bleet.files.Listing { items: [], secrets: [], odd: 0, bytes: size }
-    if !early { list = scan(root, o.with, cache, folder).open()?; tell_left_out(list, o.quiet) }
+    if !early {
+        // Nobody has seen this folder, most likely. Then its files need not be read before they go.
+        let none = bleet.files.Memory.new()
+        list = bleet.files.list_as(root, o.with, mut none, false)?
+        let _ = try std.sys.Fs.make_dir_all(cache)
+        tell_left_out(list, o.quiet)
+    }
     let signals = std.sys.Signals.open([.Int, .Term, .Hup]) catch { _ => fail bleet.sys.Trouble { why: "cannot watch for signals" } }
     defer { let _ = try signals.close() }
     let watcher_fd = if std.sys.Signals.poll_fd(signals) is .Some(fd) { fd.raw_fd() } else { -1 }
     let typing = Typing.new(o.stdin)
     if o.stdin && o.again { typing.spool = nameless() catch { _ => fail bleet.sys.Trouble { why: "--again keeps the input for a second run, and there is no room for it here" } } }
-    let r = Run { ways, cfg, o, root: root.clone(), at: if cwd == root { "" } else { cwd[root.len() + 1..cwd.len()].clone() }, folder: folder.clone(), list, net: Net.open()?, watcher_fd, struck: 0, last_signal: 0, refused: [], early: [], began, typing }
+    let r = Run { ways, cfg, o, root: root.clone(), at: if cwd == root { "" } else { cwd[root.len() + 1..cwd.len()].clone() }, folder: folder.clone(), list, net: Net.open()?, watcher_fd, struck: 0, last_signal: 0, refused: [], early: [], began, typing, memo: "$cache/$folder" }
     let first: Option<Try> = .None
     if early {
         let done = std.sync.WaitFlag.new()
@@ -349,13 +357,18 @@ test "a job is called by its program, and a script is a script" {
 priv enum Handed { Started, Unsure, Struck, Lost, Failed { why: str } }
 
 /// Sends the folder and starts the command.
-priv fn Run.hand_over(mut r: Run, mut w: bleet.wire.Wire, id: str, known: bool, far: bool, signals: std.sys.SignalWatcher) -> Handed needs { std.sys.Host, bleet.sys.C, mutual.Native } {
+priv fn Run.hand_over(mut r: Run, mut w: bleet.wire.Wire, id: str, known: bool, far: bool, signals: std.sys.SignalWatcher) -> Handed needs { std.tasks.Tasks, std.sys.Host, bleet.sys.C, mutual.Native } {
+    // What it lacks can only be told by hashes. When it has never seen the folder, one reading is enough: they are
+    // taken while the files go out.
+    if known { r.list.fill(r.root) }
+    let bare = r.list.bare
     let names = bleet.files.pack(r.list.items)
-    w.send(if known { bleet.talk.FILES } else { bleet.talk.ALL_FILES }, if far { bleet.files.squeeze(names) } else { names })
+    w.send(if known { bleet.talk.FILES } else if bare { bleet.talk.STREAM } else { bleet.talk.ALL_FILES }, if far { bleet.files.squeeze(names) } else { names })
     let out: Option<bleet.files.Sender> = .None
     if !known {
         let s = bleet.files.Sender.new(r.root, r.list.items, [k.to_u32() for k in 0..r.list.items.len()])
         s.slow = far
+        s.hashing = bare
         out = .Some(s)
     }
     let began = now()
@@ -395,7 +408,17 @@ priv fn Run.hand_over(mut r: Run, mut w: bleet.wire.Wire, id: str, known: bool, 
                 if !shown && t - began > 1_000 && s.total > 1 << 20 { shown = true; say("sending ${s.total >> 20} MB") }
                 bleet.hands.push_files(mut s, mut w)
                 w.flush(t)
-                if s.is_done() { s.close() } else { out = .Some(s) }
+                if s.is_done() {
+                    s.close()
+                    if bare {
+                        w.send_json(bleet.talk.LAST, bleet.talk.Why { why: s.changed.clone() })
+                        w.flush(t)
+                        let sums = s.all_sums()
+                        for k in 0..std.num.min(sums.len(), r.list.items.len()) { r.list.items[k].hash = sums[k] }
+                        r.list.bare = false
+                        if s.changed.is_empty() && s.seen.changed && !r.memo.is_empty() { s.seen.save(r.memo) }
+                    }
+                } else { out = .Some(s) }
             }
         }
         r.net.wait([(w.fd, w.waiting() > 0), (r.watcher_fd, false)], 100)
@@ -406,7 +429,7 @@ priv fn Run.hand_over(mut r: Run, mut w: bleet.wire.Wire, id: str, known: bool, 
 }
 
 /// Prints the job's output until it ends, across lost connections. `.None` when the job was lost.
-priv fn Run.follow(mut r: Run, move w: bleet.wire.Wire, i: u64, id: str, signals: std.sys.SignalWatcher) -> Option<u8> needs { std.sys.Host, bleet.sys.C, mutual.Native } fails { bleet.sys.Trouble } {
+priv fn Run.follow(mut r: Run, move w: bleet.wire.Wire, i: u64, id: str, signals: std.sys.SignalWatcher) -> Option<u8> needs { std.tasks.Tasks, std.sys.Host, bleet.sys.C, mutual.Native } fails { bleet.sys.Trouble } {
     let name = r.cfg.machines[i].name.clone()
     r.struck = 0
     let v = View.new(0)
@@ -771,7 +794,7 @@ pub fn waiting() -> u8 needs { std.sys.Host, bleet.sys.C } {
 }
 
 /// `bleet back <job>`: brings home the results of a job whose caller could not wait for them.
-pub fn back(id: str) -> u8 needs { std.sys.Host, bleet.sys.C, mutual.Native } fails { bleet.sys.Trouble } {
+pub fn back(id: str) -> u8 needs { std.tasks.Tasks, std.sys.Host, bleet.sys.C, mutual.Native } fails { bleet.sys.Trouble } {
     let cache = cache_folder()
     if !bleet.talk.is_job(id) { fail bleet.sys.Trouble { why: "$id is not a job" } }
     let c = std.json.decode<Receipt>(bleet.sys.text("$cache/back-$id.json")) catch { _ => fail bleet.sys.Trouble { why: "no results of $id are waiting for this machine" } }
@@ -792,7 +815,7 @@ pub fn back(id: str) -> u8 needs { std.sys.Host, bleet.sys.C, mutual.Native } fa
 
 /// Brings the results home, across lost connections. They stay where they are until this side has them all
 /// and has said so.
-priv fn Run.fetch(mut r: Run, move w: bleet.wire.Wire, name: str, id: str, signals: std.sys.SignalWatcher) needs { std.sys.Host, bleet.sys.C, mutual.Native } fails { bleet.sys.Trouble } {
+priv fn Run.fetch(mut r: Run, move w: bleet.wire.Wire, name: str, id: str, signals: std.sys.SignalWatcher) needs { std.tasks.Tasks, std.sys.Host, bleet.sys.C, mutual.Native } fails { bleet.sys.Trouble } {
     let paths = r.wanted()
     for p in paths { if p != "." && !bleet.files.is_inside(p) { fail bleet.sys.Trouble { why: "--back $p is not a path inside this folder" } } }
     let sent: Map<str, bleet.files.Item> = Map.new()
