@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """One case for each fault that somebody once found in bleet. Every case failed before its fault was repaired.
 
-  test/faults.py <machine> [case ...]     without a case: all of them but `power`, which cuts the machine's power
+  test/faults.py <machine> [case ...]     without a case: all of them. The last one, `power`, cuts the machine's power
 
 Runs on a throwaway machine that may send jobs to <machine>, may use sudo on both, and reaches it as `ssh worker`.
 After a power cut `~/after-boot.sh` on the worker has to bring its network back, if anything is needed for that.
@@ -516,7 +516,7 @@ def power_once():
 
 
 CASES = {f.__name__.replace("_", "-"): f for f in (secret, ignored, fake, steal, inject, profile, again, names, closing, lost_output, full, changing, unreadable, nonblocking, looking, no_way, clock, number, cut_result, as_whom, page_key, memory, missing_user, again_output, restarts, power, power_once)}
-for name in sys.argv[2:] or [n for n in CASES if not n.startswith("power")]:
+for name in sys.argv[2:] or [n for n in CASES if n != "power-once"]:
     try:
         CASES[name]()
     except (subprocess.SubprocessError, OSError, ValueError) as e:
