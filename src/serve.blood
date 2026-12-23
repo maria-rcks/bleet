@@ -26,6 +26,8 @@ const LOOK_MS: u64 = 600_000
 const RUNS_MS: u64 = 15_000
 const BAPI_MS: u64 = 120_000
 const QUIET_MS: u64 = 2
+/// Pieces of a log for one connection before the others get their turn.
+const MOST_BLOCKS: u64 = 32
 const LOGINS_MS: u64 = 3_600_000
 const NONE: u64 = std.u64.MAX
 
@@ -75,7 +77,7 @@ pub struct Job {
 
 pub struct Serve {
     pub cfg: bleet.config.Config, pub me: u64, lib: mutual.Library, circle: mutual.Circle, file: std.sys.Stat, pub wrong: str,
-    poller: std.sys.Poller, bell: i32, deaf: bool, listener: i32, page: i32,
+    poller: std.sys.Poller, bell: i32, deaf: bool, busy: bool, listener: i32, page: i32,
     pub conns: Vec<Conn>, pub peers: Vec<Peer>, pub jobs: Vec<Job>, kept: Vec<str>, swept: u64, user_ok: bool, user_asked: bool,
     pub web: bleet.web.Web,
     pub now: u64, pub wall: i64, sampler: bleet.sample.Sampler, pub state: bleet.talk.State,
@@ -114,7 +116,7 @@ pub fn run() needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys }
     let history = bleet.history.History.load("${cfg.dir}/history", [x.name.clone() for x in cfg.machines])
     let s = Serve {
         cfg: cfg.clone(), me: self_.at, lib, circle, file, wrong: "",
-        poller, bell: bleet.sys.bell(), deaf: false, listener, page, conns: [], peers: [new_peer(history, i, wall) for i in 0..cfg.machines.len()], jobs: [], kept: [], swept: 0, user_ok: false, user_asked: false,
+        poller, bell: bleet.sys.bell(), deaf: false, busy: false, listener, page, conns: [], peers: [new_peer(history, i, wall) for i in 0..cfg.machines.len()], jobs: [], kept: [], swept: 0, user_ok: false, user_asked: false,
         web: bleet.web.Web.empty(),
         now, wall, sampler: bleet.sample.Sampler.new(), state: bleet.talk.State { name: m.name.clone() },
         groups, others: 0, steal: 0, jobs_us: 0, sampled: 0, boot: bleet.sys.text("/proc/sys/kernel/random/boot_id").trim().clone(),
@@ -141,7 +143,7 @@ pub fn run() needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys }
         // A job that never stops printing rings all the time. Between two looks at the logs there is a moment
         // for everything else.
         if rested > 0 && s.now >= rested { rested = 0; let _ = try std.sys.Poll.register(mut s.poller, s.bell, std.sys.Token { raw: BELL }, readable) }
-        let wait: u64 = if rested > 0 { rested - s.now } else if s.is_following() { 30 } else { 500 }
+        let wait: u64 = if s.busy { 0 } else if rested > 0 { rested - s.now } else if s.is_following() { 30 } else { 500 }
         if (try std.sys.Poll.wait(mut s.poller, mut ready, .Some(wait * 1_000_000))) is .Err(_) { std.sys.Clock.sleep(std.time.millis(10)) }
         s.now = std.sys.Clock.now() / 1_000_000
         s.wall = std.sys.Clock.wall().ns
@@ -290,14 +292,21 @@ priv fn Serve.is_held(s: Serve, i: u64) -> bool { s.partner(i) is .Some(p) && s.
 /// What has to happen between two waits.
 priv fn Serve.turn(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
     if s.now - s.sampled >= EVERY_MS || s.sampled == 0 { s.reread(); s.measure() }
+    s.busy = false
     s.follow_jobs()
     s.offer()
     s.follow_passages()
     if s.changed { s.publish() }
     for i in 0..s.conns.len() {
         if s.conns[i].w.fd < 0 { continue }
-        s.follow_log(i)
-        s.conns[i].w.flush(s.now)
+        // Nothing rings for what is in the log already, so all that the network takes goes now. What it
+        // doesn't take wakes us once there is room.
+        for k in 0..MOST_BLOCKS {
+            let more = s.follow_log(i)
+            s.conns[i].w.flush(s.now)
+            if !more || s.conns[i].w.waiting() > 0 { break }
+            if k + 1 == MOST_BLOCKS { s.busy = true }
+        }
         s.look_at(i)
     }
     s.turn_page()

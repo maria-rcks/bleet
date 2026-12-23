@@ -407,10 +407,10 @@ priv fn Serve.look_after(mut s: Serve, j: u64) needs { std.sys.Host, bleet.sys.C
     s.changed = true
 }
 
-/// Passes on what the job has printed since, and then how it ended.
-fn Serve.follow_log(mut s: Serve, i: u64) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
-    if !s.conns[i].attached || s.conns[i].ended || s.conns[i].w.waiting() > BLOCK { return }
-    let .Some(j) = s.find(s.conns[i].job) else { return }
+/// Passes on what the job has printed since, and then how it ended. True when there can be more at once.
+fn Serve.follow_log(mut s: Serve, i: u64) -> bool needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    if !s.conns[i].attached || s.conns[i].ended || s.conns[i].w.waiting() > BLOCK { return false }
+    let .Some(j) = s.find(s.conns[i].job) else { return false }
     let done = s.jobs[j].stage == .Done
     let from = s.conns[i].log_at
     let fd = bleet.sys.C.open(bleet.sys.cpath("${s.job_dir(j)}/log"), std.os.O_RDONLY | std.os.O_CLOEXEC, 0) ?? -1
@@ -426,13 +426,14 @@ fn Serve.follow_log(mut s: Serve, i: u64) needs { std.sys.Host, bleet.sys.C, mut
         if n > 0 {
             s.conns[i].w.send(bleet.talk.LOG, b.view_of()[0..8 + n.to_u64()])
             s.conns[i].log_at = from + n.to_u64()
-            return
+            return true
         }
     }
     if done {
         s.conns[i].w.send_json(bleet.talk.END, s.jobs[j].end ?? bleet.talk.End { code: 125, lost: true })
         s.conns[i].ended = true
     } else if s.now - s.conns[i].w.sent > 5_000 { s.conns[i].w.send(bleet.talk.PING, "") }
+    false
 }
 
 /// After a restart: jobs that went on without the agent, and the ones the machine took with it.
