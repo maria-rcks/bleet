@@ -26,7 +26,7 @@ const BACKLOG: u64 = 4 << 20
 
 priv struct Hands {
     /// `new`: nothing was in its folder when it took it.
-    w: bleet.wire.Wire, base: str, at: str, new: bool, lock: i32, memory: bleet.files.Memory,
+    w: bleet.wire.Wire, base: str, at: str, new: bool, survey: Option<bleet.files.Survey>, settled: bool, lock: i32, memory: bleet.files.Memory,
     recv: Option<bleet.files.Receiver>, send: Option<bleet.files.Sender>, back: Vec<bleet.files.Item>,
     /// What a login gives this user, `PATH` above all.
     login: Vec<str>,
@@ -38,7 +38,7 @@ pub fn run() -> u8 needs { std.sys.Host, bleet.sys.C, mutual.Native } {
     std.sys.Process.ignore_sigpipe()
     let base = "${bleet.config.home()}/bleet-work"
     let _ = try std.sys.Fs.make_dir_all(base)
-    let h = Hands { w: bleet.wire.plain(0, "agent", now()), base, at: "", new: false, lock: -1, memory: bleet.files.Memory.new(), recv: .None, send: .None, back: [], login: [] }
+    let h = Hands { w: bleet.wire.plain(0, "agent", now()), base, at: "", new: false, survey: .None, settled: false, lock: -1, memory: bleet.files.Memory.new(), recv: .None, send: .None, back: [], login: [] }
     let poller = std.sys.Poll.open() catch { _ => return 1 }
     let watching = std.sys.Interest.of(.Readable)
     if (try std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 0 }, watching)) is .Err(_) { return 1 }
@@ -115,6 +115,8 @@ priv fn Hands.rest(mut h: Hands) needs { bleet.sys.C, mutual.Native } {
     if h.recv is .Some(_) || h.send is .Some(_) { h.w.close(); return }
     if h.lock >= 0 { let _ = bleet.sys.C.close(h.lock); h.lock = -1 }
     h.at = ""
+    h.survey = .None
+    h.settled = false
     h.back = []
     h.memory = bleet.files.Memory.new()
     h.w.send(bleet.talk.OK, "")
@@ -149,7 +151,14 @@ priv fn Hands.settle(mut h: Hands, body: [u8]) needs { std.sys.Host, bleet.sys.C
     // A second job from the same folder gets a copy of its own.
     for slot in 0..64 {
         let at = "${h.base}/${w.name}.$slot"
-        if !w.busy.contains(at) && h.take(at) { h.w.send_json(bleet.talk.WORK, Place { at }); return }
+        if !w.busy.contains(at) && h.take(at) {
+            h.w.send_json(bleet.talk.WORK, Place { at })
+            h.w.flush(now())
+            // The caller is still looking at its own side. When its list comes, only names and hashes are left
+            // to compare.
+            if !h.new { h.survey = .Some(bleet.files.survey("${h.at}/files", h.memory)) }
+            return
+        }
     }
     h.refuse("it cannot make a folder; its disk may be full")
 }
@@ -159,7 +168,11 @@ priv fn Hands.expect(mut h: Hands, body: [u8]) needs { std.sys.Host, bleet.sys.C
     let .Some(items) = bleet.files.unpack(body) else { h.refuse("a broken list of files"); return }
     if h.at.is_empty() || h.recv is .Some(_) { h.refuse("a broken request"); return }
     let root = "${h.at}/files"
-    let want = bleet.files.missing(root, items, h.memory)
+    let ready = std.mem.replace(mut h.survey, .None)
+    let s = ready ?? bleet.files.survey(root, h.memory)
+    let want = bleet.files.missing(root, items, h.memory, s)
+    h.settled = want.is_empty() && bleet.files.is_settled(items, h.memory, s)
+    if h.settled { bleet.files.drop_empty(root, s.dirs) }
     let list = std.bytes.Bytes.new()
     for k in want { list.push_u32_le(k) }
     h.w.send(bleet.talk.WANT, list)
@@ -185,9 +198,9 @@ priv fn Hands.store(mut h: Hands, plain: [u8]) needs { std.sys.Host, bleet.sys.C
 /// Everything is here: what does not belong goes.
 priv fn Hands.tidy(mut h: Hands, items: Vec<bleet.files.Item>) needs { std.sys.Host, bleet.sys.C, mutual.Native } {
     let root = "${h.at}/files"
-    if !h.new { bleet.files.settle(root, items, mut h.memory) }
+    if !h.new && !h.settled { bleet.files.settle(root, items, mut h.memory) }
     h.new = false
-    h.memory.save("${h.at}/index")
+    if h.memory.changed { h.memory.save("${h.at}/index") }
     h.w.send_json(bleet.talk.READY, Place { at: root })
 }
 

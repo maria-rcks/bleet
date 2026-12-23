@@ -453,8 +453,8 @@ fn Serve.follow_jobs(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Nat
     let j: u64 = 0
     while j < s.jobs.len() {
         match s.jobs[j].stage {
-            .Held | .Sending => if s.now - s.jobs[j].moved > HOLD_MS {
-                if s.caller_of(s.jobs[j].spec.id) is .Some(i) { s.refuse(i, "nothing came for ${HOLD_MS / 1000} seconds") } else { s.forget(j) }
+            .Held | .Sending => if s.now - s.jobs[j].moved > (if s.jobs[j].stage == .Held { HOLD_MS } else { FETCH_MS }) {
+                if s.caller_of(s.jobs[j].spec.id) is .Some(i) { s.refuse(i, "nothing came for a while") } else { s.forget(j) }
                 continue
             },
             .Running => s.look_after(j),

@@ -194,6 +194,7 @@ priv fn stamp(ns: i64) -> u64 { if ns < 0 { 0 } else { ns.to_u64() } }
 
 pub fn Memory.new() -> Memory { Memory { of: Map.new(), changed: false } }
 pub fn Memory.len(m: Memory) -> u64 { m.of.len() }
+pub fn Memory.bytes(m: Memory) -> u64 { let n: u64 = 0; m.of.for_each({ _, v => n += v.size }); n }
 
 pub fn Memory.recall(m: Memory, path: str, st: std.sys.Stat) -> Option<[u8; 32]> {
     let .Some(k) = m.of.get_view(path) else { return .None }
@@ -489,13 +490,55 @@ pub fn remove_all(path: str) needs { std.sys.Fs, bleet.sys.C } fails { std.sys.I
     std.sys.Fs.remove_tree(path)?
 }
 
-/// What of `items` is not in `root` as it should be.
-pub fn missing(root: str, items: Vec<Item>, memory: Memory) -> Vec<u32> needs { std.sys.Fs, bleet.sys.C } {
-    let _ = opened(root, false)
+/// What a folder holds: every file that no ignore file names, as far as it is known, and its folders.
+/// It is made while the caller still looks at its own side.
+pub struct Survey { files: Map<str, Seen>, dirs: Vec<str> }
+
+/// `hash` is empty for a file that changed since it was sent.
+priv struct Seen { kind: Kind, size: u64, hash: Option<[u8; 32]>, link: str }
+
+pub fn survey(root: str, memory: Memory) -> Survey needs { std.sys.Fs, bleet.sys.C } {
+    let s = Survey { files: Map.new(), dirs: opened(root, false) }
+    for p in walked(root, false) {
+        let .Some(st) = bleet.sys.look("$root/$p") else { continue }
+        s.files.insert(p.clone(), match st.kind {
+            .Symlink => Seen { kind: .Link, size: 0, hash: .None, link: std.sys.Fs.read_link("$root/$p") ?? "" },
+            .File => Seen { kind: if (st.mode & 0o111) != 0 { .Program } else { .File }, size: st.len, hash: memory.recall(p, st), link: "" },
+            // Whatever else it is, it is not what anybody sent.
+            _ => Seen { kind: .File, size: std.u64.MAX, hash: .None, link: "" },
+        })
+    }
+    s
+}
+
+/// Which of `items` are not there as they should be.
+pub fn missing(root: str, items: Vec<Item>, memory: Memory, s: Survey) -> Vec<u32> needs { std.sys.Fs, bleet.sys.C } {
     let want: Vec<u32> = []
     let plain = Plain { seen: Map.new() }
-    for k in 0..items.len() { if !plain.reaches(root, items[k].path) || !is_there(root, items[k], memory) { want.push(k.to_u32()) } }
+    for k in 0..items.len() {
+        let it = items[k]
+        let fine = match s.files.get_view(it.path) {
+            .Some(f) => f.kind == it.kind && (if it.kind == .Link { f.link == it.link } else { f.size == it.size && f.hash == .Some(it.hash) }),
+            // It can be there and be named by an ignore file, as what `--with` sends.
+            .None => plain.reaches(root, it.path) && is_there(root, it, memory),
+        }
+        if !fine { want.push(k.to_u32()) }
+    }
     want
+}
+
+/// Whether nothing is there that does not belong, so that only empty folders can be left over.
+pub fn is_settled(items: Vec<Item>, memory: Memory, s: Survey) -> bool {
+    let keep: Set<str> = Set.new()
+    for it in items { keep.insert(it.path.clone()) }
+    s.files.keys().all({ p => keep.contains(p) }) && memory.paths().all({ p => keep.contains(p) })
+}
+
+/// Takes empty folders away, the deepest first. One with ignored files in it stays.
+pub fn drop_empty(root: str, dirs: Vec<str>) needs { bleet.sys.C } {
+    let all = dirs.clone()
+    all.reverse()
+    for d in all { let _ = bleet.sys.C.rmdir(bleet.sys.cpath("$root/$d")) }
 }
 
 /// Once everything of `items` is in `root`: takes away what does not belong. What was sent earlier and
@@ -515,10 +558,7 @@ pub fn settle(root: str, items: Vec<Item>, mut memory: Memory) needs { std.sys.F
         }
         if !again { break }
     }
-    // Folders that are empty now go too, the deepest first. One with ignored files in it stays.
-    let dirs = opened(root, false)
-    dirs.reverse()
-    for d in dirs { let _ = bleet.sys.C.rmdir(bleet.sys.cpath("$root/$d")) }
+    drop_empty(root, opened(root, false))
 }
 
 test "paths that would leave the folder are refused" {
@@ -644,14 +684,16 @@ priv fn Dice.roll(mut d: Dice, n: u64) -> u64 { d.x = d.x ^ (d.x << 13); d.x = d
 priv fn send(from: str, to: str, mut here: Memory, mut there: Memory, mut r: Dice) -> Listing needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, bleet.sys.C } fails { bleet.sys.Trouble } {
     let l = list(from, [], mut here)?
     let items = unpack(pack(l.items)) ?? fail bleet.sys.Trouble { why: "a list that cannot be read back" }
-    let want = missing(to, items, there)
+    let was = survey(to, there)
+    let want = missing(to, items, there, was)
+    let settled = want.is_empty() && is_settled(items, there, was)
     let s = Sender.new(from, l.items, want)
     let x = Receiver.new(to, items, want)
     x.write("", mut there)?
     while !s.is_done() { let b = std.bytes.Bytes.new(); s.read(1 + r.roll(12), mut b); x.write(b, mut there)? }
     s.close()
     x.close()
-    settle(to, items, mut there)
+    if settled { drop_empty(to, was.dirs) } else { settle(to, items, mut there) }
     l
 }
 

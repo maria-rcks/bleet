@@ -86,20 +86,41 @@ pub fn run(move o: Options) -> u8 needs { std.tasks.Tasks, std.sys.Host, bleet.s
     if root == bleet.config.home() || root == "/" { fail bleet.sys.Trouble { why: "this would send your whole home folder. Run it inside a project" } }
     let folder = std.enc.hex_str(std.hash.blake3(root)[0..8])
     let cache = cache_folder()
-    let memory = bleet.files.Memory.load("$cache/$folder")
-    let list = bleet.files.list(root, o.with, mut memory)?
-    if memory.changed { let _ = try std.sys.Fs.make_dir_all(cache); memory.save("$cache/$folder") }
-    if !list.secrets.is_empty() && !o.quiet {
-        let few = [list.secrets[i].clone() for i in 0..std.num.min(list.secrets.len(), 4)]
-        say("kept ${std.text.join(few, ", ")}${if list.secrets.len() > 4 { " and ${list.secrets.len() - 4} more" } else { "" }} here, by the name a secret. --with <path> sends it")
-    }
-    if list.odd > 0 { say("left out ${list.odd} files whose names or kinds cannot be sent") }
+    // A folder that was sent before is in both places. Then both sides look at theirs at the same time.
+    let size = if bleet.sys.look("$cache/$folder") is .Some(_) { bleet.files.Memory.load("$cache/$folder").bytes() } else { 0 }
+    let early = size > 0
+    let list = bleet.files.Listing { items: [], secrets: [], odd: 0, bytes: size }
+    if !early { list = scan(root, o.with, cache, folder).open()?; tell_left_out(list, o.quiet) }
     let signals = std.sys.Signals.open([.Int, .Term, .Hup]) catch { _ => fail bleet.sys.Trouble { why: "cannot watch for signals" } }
     defer { let _ = try signals.close() }
     let watcher_fd = if std.sys.Signals.poll_fd(signals) is .Some(fd) { fd.raw_fd() } else { -1 }
-    let r = Run { ways, cfg, o, root: root.clone(), at: if cwd == root { "" } else { cwd[root.len() + 1..cwd.len()].clone() }, folder, list, net: Net.open()?, watcher_fd, struck: 0, last_signal: 0, refused: [], early: [] }
+    let r = Run { ways, cfg, o, root: root.clone(), at: if cwd == root { "" } else { cwd[root.len() + 1..cwd.len()].clone() }, folder: folder.clone(), list, net: Net.open()?, watcher_fd, struck: 0, last_signal: 0, refused: [], early: [] }
+    let first: Option<Try> = .None
+    if early {
+        let done = std.sync.WaitFlag.new()
+        let with = r.o.with.clone()
+        let picked: Result<Option<Try>, bleet.sys.Trouble> = .Ok(.None)
+        let got = scope {
+            let look = fork { scan_and_tell(root, with, cache, folder, done) }
+            picked = try r.choose(signals)
+            if picked is .Ok(.Some(t)) && t.offer is .Some(_) { r.take(mut t.w) }
+            // Whoever holds a place for us has to hear that we are still here.
+            while !done.wait_timeout(20_000_000) { if picked is .Ok(.Some(t)) { r.keep_warm(mut t.w) } }
+            std.tasks.Task.join_ok(move look)
+        }
+        std.sync.WaitFlag.close(move done)
+        first = .Some(picked? ?? return (128 + r.last_signal).to_u8())
+        let all = try got.open()
+        match move all {
+            .Ok(list) => r.list = list,
+            .Err(e) => { if first is .Some(t) { t.w.close() }; fail e },
+        }
+        tell_left_out(r.list, r.o.quiet)
+    }
     for tries in 0..5 {
-        let .Some(t) = r.choose(signals)? else { return (128 + r.last_signal).to_u8() }
+        let taken = first is .Some(_)
+        let t = if taken { std.mem.replace(mut first, .None) ?? return FAILED } else { r.choose(signals)? ?? return (128 + r.last_signal).to_u8() }
+        if !taken { r.take(mut t.w) }
         let i = t.at
         let .Some(offer) = t.offer.clone() else { continue }
         let w = t.w
@@ -132,6 +153,45 @@ pub fn run(move o: Options) -> u8 needs { std.tasks.Tasks, std.sys.Host, bleet.s
         }
     }
     fail bleet.sys.Trouble { why: "no machine could take the job" }
+}
+
+/// The list of a folder, or why there is none.
+priv struct Scanned { list: bleet.files.Listing, why: str }
+priv fn Scanned.open(move s: Scanned) -> bleet.files.Listing fails { bleet.sys.Trouble } { if s.why.is_empty() { s.list } else { fail bleet.sys.Trouble { why: s.why.clone() } } }
+
+priv fn scan(root: str, with: Vec<str>, cache: str, folder: str) -> Scanned needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, bleet.sys.C } {
+    let memory = bleet.files.Memory.load("$cache/$folder")
+    let list = bleet.files.list(root, with, mut memory) catch { bleet.sys.Trouble { why } => return Scanned { list: bleet.files.Listing { items: [], secrets: [], odd: 0, bytes: 0 }, why } }
+    if memory.changed { let _ = try std.sys.Fs.make_dir_all(cache); memory.save("$cache/$folder") }
+    Scanned { list, why: "" }
+}
+
+priv fn scan_and_tell(root: str, with: Vec<str>, cache: str, folder: str, done: std.sync.WaitFlag) -> Scanned needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, bleet.sys.C } {
+    defer done.notify_all()
+    scan(root, with, cache, folder)
+}
+
+priv fn tell_left_out(list: bleet.files.Listing, quiet: bool) needs { std.sys.Stdio } {
+    if !list.secrets.is_empty() && !quiet {
+        let few = [list.secrets[i].clone() for i in 0..std.num.min(list.secrets.len(), 4)]
+        say("kept ${std.text.join(few, ", ")}${if list.secrets.len() > 4 { " and ${list.secrets.len() - 4} more" } else { "" }} here, by the name a secret. --with <path> sends it")
+    }
+    if list.odd > 0 { say("left out ${list.odd} files whose names or kinds cannot be sent") }
+}
+
+/// Takes an offer. The list of files follows.
+priv fn Run.take(r: Run, mut w: bleet.wire.Wire) needs { std.sys.Env, std.sys.Clock, bleet.sys.C, mutual.Native } {
+    let env: Vec<str> = []
+    for name in r.o.env { if name.contains("=") { env.push(name.clone()) } else if std.sys.Env.var(name) is .Some(v) { env.push("$name=$v") } }
+    w.send_json(bleet.talk.TAKE, bleet.talk.Take { argv: r.o.argv.clone(), at: r.at.clone(), env, stdin: r.o.stdin, back: !r.o.back.is_empty(), place: "${r.root}${if r.at.is_empty() { "" } else { "/${r.at}" }}" })
+    w.flush(now())
+}
+
+priv fn Run.keep_warm(r: Run, mut w: bleet.wire.Wire) needs { std.sys.Clock, bleet.sys.C, mutual.Native } {
+    let t = now()
+    if w.is_open() && t - w.sent > ALIVE_MS / 2 { w.send(bleet.talk.PING, "") }
+    w.flush(t)
+    let _ = r
 }
 
 priv fn Run.check_signals(mut r: Run, s: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
@@ -247,9 +307,6 @@ priv enum Handed { Started, Unsure, Struck, Failed { why: str } }
 
 /// Sends the folder and starts the command.
 priv fn Run.hand_over(mut r: Run, mut w: bleet.wire.Wire, id: str, signals: std.sys.SignalWatcher) -> Handed needs { std.sys.Host, bleet.sys.C, mutual.Native } {
-    let env: Vec<str> = []
-    for name in r.o.env { if name.contains("=") { env.push(name.clone()) } else if std.sys.Env.var(name) is .Some(v) { env.push("$name=$v") } }
-    w.send_json(bleet.talk.TAKE, bleet.talk.Take { argv: r.o.argv.clone(), at: r.at.clone(), env, stdin: r.o.stdin, back: !r.o.back.is_empty(), place: "${r.root}${if r.at.is_empty() { "" } else { "/${r.at}" }}" })
     w.send(bleet.talk.FILES, bleet.files.pack(r.list.items))
     let out: Option<bleet.files.Sender> = .None
     let began = now()
