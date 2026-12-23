@@ -116,7 +116,7 @@ pub fn run() needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys }
     let circle = cfg.circle(lib, self_.secret)?
     let m = cfg.machines[self_.at].clone()
     for d in ["jobs", "history", "boats"] { std.sys.Fs.make_dir_all("${cfg.dir}/$d") catch { _ => fail bleet.sys.Trouble { why: "cannot make ${cfg.dir}/$d" } } }
-    let signals = std.sys.Signals.open([.Term, .Int]) catch { _ => fail bleet.sys.Trouble { why: "cannot watch for signals" } }
+    let signals = std.sys.Signals.open([.Term, .Int, .Hup]) catch { _ => fail bleet.sys.Trouble { why: "cannot watch for signals" } }
     defer { let _ = try signals.close() }
     let poller = std.sys.Poll.open() catch { _ => fail bleet.sys.Trouble { why: "cannot open a poller" } }
     let a = std.sys.SocketAddr.parse(m.address) catch { _ => fail bleet.sys.Trouble { why: "bad address" } }
@@ -148,7 +148,12 @@ pub fn run() needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys }
     if std.sys.Signals.poll_fd(signals) is .Some(fd) { let _ = try std.sys.Poll.register_fd(mut s.poller, fd, std.sys.Token { raw: SIGNALS }, readable) }
     if s.bell >= 0 { let _ = try std.sys.Poll.register(mut s.poller, s.bell, std.sys.Token { raw: BELL }, readable) }
     let rested: u64 = 0
-    std.sys.Stdio.eprintln("bleet: ${m.name} listens on ${m.address}")
+    // Whatever ends it without a word, such as SIGKILL, shows at the next start.
+    let mark = "${cfg.dir}/running"
+    if bleet.sys.look(mark) is .Some(st) { log("the one before (process ${bleet.sys.text(mark).trim()}) ended without a word, after ${stamp(st.modified.ns)}") }
+    let _ = bleet.sys.replace_private(mark, "${std.sys.Process.pid()}\n")
+    let marked = s.now
+    log("${m.name} listens on ${m.address}, as process ${std.sys.Process.pid()}")
     let ready: Vec<std.sys.PollEvent> = []
     loop {
         ready.clear()
@@ -166,12 +171,25 @@ pub fn run() needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys }
                 let _ = try std.sys.Poll.deregister(mut s.poller, s.bell)
                 rested = s.now + QUIET_MS
             } else if t == LISTENER { s.accept() } else if t == PAGE { s.accept_page() } else if t == SIGNALS {
-                if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) { s.history.save(); return }
+                if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(x) {
+                    // The terminal it was started from is gone. That is no reason to end.
+                    if x == .Hup { log("SIGHUP: goes on"); continue }
+                    s.history.save()
+                    log("ends: ${if x == .Term { "SIGTERM" } else { "SIGINT" }}, after ${bleet.fleet.span(s.now - s.born)}")
+                    let _ = try std.sys.Fs.remove("${s.cfg.dir}/running")
+                    return
+                }
             } else if (t & (1 << 31)) != 0 { s.on_page(t) } else { s.on_conn(t) }
         }
         s.turn()
+        if s.now - marked > 60_000 { marked = s.now; let _ = bleet.sys.replace_private(mark, "${std.sys.Process.pid()}\n") }
     }
 }
+
+priv fn stamp(ns: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: ns / 1_000_000_000 * 1_000_000_000 }) }
+
+/// One line with the time, for whoever keeps what it prints.
+fn log(text: str) needs { std.sys.Stdio, std.sys.Clock } { std.sys.Stdio.eprintln("bleet: ${stamp(std.sys.Clock.wall().ns)} $text") }
 
 /// A machine not heard yet. Its history knows since when it is silent, also across a restart of ours.
 priv fn new_peer(h: bleet.history.History, i: u64, wall: i64) -> Peer {
