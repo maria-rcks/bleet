@@ -30,6 +30,7 @@ There is no central server. Each agent holds one connection to every other one, 
 - The folder stays on the machine. The next job from it sends only changes and finds its ignored files (`node_modules`, build output) still there. Everything else is put back to exactly what was sent. A second job at the same time gets a copy of its own.
 - `--back <path>` brings results home, and `--back .` every changed file that is not ignored. A file that also changed here is never overwritten, and none is deleted here.
 - When the network is slower than the processor, what waits is compressed.
+- The rules come from the sync in bloodtools' `remote/`. Its transport, rsync over SSH with a Python half, does not: it would need logins between machines, and could not survive a cut.
 
 ## Limits
 
@@ -39,6 +40,7 @@ Set per machine in the config: `cores`, `memory_gb`, `min_free_gb`, `cost`, `tak
 
 - Every machine has an X25519 key, and the config lists the public ones. Connections use Noise IK (`Noise_IK_25519_ChaChaPoly_SHA256`), so both sides prove their key before anything is read. An unknown key gets no answer, whatever its address.
 - Nothing in it depends on the time of day, so clocks may disagree. Ages travel as durations, and each machine stamps history with its own clock.
+- A machine can run anything as its own user on the others. Whoever holds one key of the fleet holds the fleet, as with SSH keys.
 - `serve` refuses to run as root, and refuses to listen on any address that is not private (loopback, Tailscale or a private range).
 - Blood's cryptography has not been audited. Tailscale's encryption lies underneath, and the keys here come on top of it.
 
