@@ -31,7 +31,9 @@ Somebody else went through 793257e and made twenty faults happen on machines of 
 | 19 | "cannot put the job inside its limits" when the agent restarts | repaired, it waits up to four seconds for the group: `restarts`, `test/cuts.py` |
 | 20 | An input that cannot be read counted as empty | repaired: `unreadable` |
 
-The names are cases of `test/faults.py`. Each failed on the build before its repair, except `as-whom`, whose fault needs wider `sudo` rights than `docs/setup-user.sh` gives.
+The names are cases of `test/faults.py`. Each was seen to fail on a build that has the fault. Nine more old mistakes were put back one at a time, and the tests found every one.
+
+Found and repaired on the way: a caller could wait for ever for results that went into its old, broken connection (`no-way`).
 
 **All jobs of a machine share one user.** So a job can still read and change another job's folder, stop its processes, and get at what they have open. It cannot speak for another job's end or number. Send jobs that must not trust each other to different machines.
 
@@ -80,7 +82,7 @@ Between four VMs in different places on a private WireGuard network that stands 
 | OpenSSL cut down to what bleet uses, as in the Mac's program | jobs with every other machine, tried on Linux |
 | The agent | 0.11 to 0.24% of one core idle, up to 0.33% with its helpers. 11 MB after its start, 23 to 31 MB after heavy use |
 
-`blood test`: 50 pass. `blood test src/files.blood -k "random edits" --seeds 5000:45` tries new random edits.
+`blood test`: 51 pass. `blood test src/files.blood -k "random edits" --seeds 5000:45` tries new random edits.
 
 ## Which test proves what
 
@@ -101,6 +103,7 @@ Two machines that nobody needs are enough: one that sends jobs, and one that tak
 
 Machines take jobs only from those in their own `from`: `test/safety.py` has a line for it that passes without the check too, so it proves nothing yet.
 
+| A job ends as it did when the agent starts again in that moment | `test/faults.py`, case `restarts` |
 | After a power cut on the job machine nothing here is replaced by anything but what the job made | `test/faults.py`, case `power` |
 
 Not in a test here, only tried by hand: a power loss in the middle of a job, a disk without room for files (old folders go until there is room, and the job waits meanwhile), replacing and withdrawing keys, and cloud machines.

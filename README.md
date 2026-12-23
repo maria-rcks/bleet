@@ -45,6 +45,8 @@ A machine that takes jobs needs Linux with systemd, `sudo` and OpenSSL 3. One th
    }
    ```
 
+   A virtual machine that runs [bos](https://github.com/maria-rcks/bos) is reached from outside only at the ports in `/etc/bloodos/open-ports`. Put the two of bleet there, or use the tailnet.
+
 5. Run `bleet serve` as yourself. `docs/bleet.service` is a unit for it. Jobs need control groups, which the unit asks for.
 6. Open `http://<address>:7118`. Devices in `trusted` go straight in. Everyone else needs the key that you put in `~/.config/bleet/page-key` (16 characters or more).
 
