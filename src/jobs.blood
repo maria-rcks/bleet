@@ -280,7 +280,7 @@ priv fn Serve.end_job(mut s: Serve, j: u64) needs { std.sys.Host, bleet.sys.C } 
 
 /// Tells a caller how much of its input is stored here.
 priv fn Serve.tell_input(mut s: Serve, i: u64, j: u64, again: bool) needs { std.sys.Host, bleet.sys.C, mutual.Native } {
-    let dir = s.job_dir(j)
+    let dir = bleet.keeper.typed_at(s.job_dir(j))
     let b = std.bytes.Bytes.new()
     b.push_u64_le(if bleet.sys.look("$dir/stdin") is .Some(st) { st.len } else { 0 })
     let all: u8 = if bleet.sys.look("$dir/stdin.end") is .Some(_) { 1 } else { 0 }
@@ -295,7 +295,7 @@ priv fn Serve.hear_input(mut s: Serve, i: u64, body: [u8], last: bool) needs { s
     if !s.jobs[j].spec.stdin || s.jobs[j].stage != .Running { return }
     let r = std.bytes.Reader.new(body)
     let at = r.u64_le() ?? return
-    let dir = s.job_dir(j)
+    let dir = bleet.keeper.typed_at(s.job_dir(j))
     let fd = bleet.sys.C.open(bleet.sys.cpath("$dir/stdin"), std.os.O_WRONLY | std.os.O_CREAT | std.os.O_CLOEXEC, 0o600) catch { _ => { s.break_job(j, "was stopped: its input could not be stored"); return } }
     let have = bleet.sys.size_of(fd)
     if at > have || last && at != have { let _ = bleet.sys.C.close(fd); s.tell_input(i, j, true); return }
@@ -407,7 +407,7 @@ priv fn Serve.start(mut s: Serve, i: u64, j: u64, root: str) needs { std.sys.Hos
     if h == NONE { s.refuse(i, "its helper is gone"); return }
     spec.pipes = bleet.keeper.make_pipes()
     if spec.pipes.is_empty() { s.refuse(i, "it cannot make pipes for the job"); return }
-    let made = try { std.sys.Fs.make_dir_all(dir)?; bleet.sys.replace("$dir/spec.json", std.json.encode(spec))? }
+    let made = try { std.sys.Fs.make_dir_all(if spec.stdin { "$dir/in" } else { dir })?; bleet.sys.replace("$dir/spec.json", std.json.encode(spec))? }
     if made is .Err(_) { bleet.keeper.drop_pipes(spec.pipes); s.refuse(i, "its disk is full"); return }
     if !s.groups.make(spec.id, spec.cores, spec.memory_mb) { bleet.keeper.drop_pipes(spec.pipes); s.refuse(i, "it cannot set the job's limits"); return }
     let cmd = std.sys.command(s.self_path)
@@ -479,7 +479,7 @@ priv fn Serve.look_after(mut s: Serve, j: u64) needs { std.sys.Host, bleet.sys.C
     // half an input for a whole one.
     if s.jobs[j].spec.stdin && s.jobs[j].stage == .Running {
         if s.caller_of(id) is .Some(_) || s.jobs[j].moved == 0 { s.jobs[j].moved = s.now } else if s.now - s.jobs[j].moved > ALONE_MS {
-            if bleet.sys.look("$dir/stdin.end") is .None { s.break_job(j, "was stopped: whoever typed into it is gone") }
+            if bleet.sys.look("${bleet.keeper.typed_at(dir)}/stdin.end") is .None { s.break_job(j, "was stopped: whoever typed into it is gone") }
             s.jobs[j].moved = s.now
         }
     }

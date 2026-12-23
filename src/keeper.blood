@@ -36,6 +36,10 @@ pub fn read_note(dir: str) -> Option<Note> needs { std.sys.Fs } {
     .Some(n)
 }
 
+/// Where a job's typed input is kept. It has a folder of its own, so that storing it does not look to the
+/// agent as if the job had printed something. Jobs from before that have it beside the rest.
+pub fn typed_at(dir: str) -> str needs { bleet.sys.C } { if bleet.sys.look("$dir/in") is .Some(_) { "$dir/in" } else { dir.clone() } }
+
 /// Whether the keeper of the job in `dir` is still there.
 pub fn is_kept(dir: str) -> bool needs { bleet.sys.C } {
     let fd = bleet.sys.C.open(bleet.sys.cpath("$dir/end"), std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { _ => return false }
@@ -171,7 +175,7 @@ priv fn watch(dir: str, spec: Spec, log: i32) -> Note needs { std.sys.Host, blee
                 drop_pipes(spec.pipes)
                 w.pid = n
                 typing = spec.stdin
-                if typing { w.bell = bleet.sys.bell(); if bleet.sys.rings_for(w.bell, dir) { let _ = try std.sys.Poll.register(mut w.poller, w.bell, std.sys.Token { raw: BELL }, std.sys.Interest.of(.Readable)) } else { w.bell = -1 } }
+                if typing { w.bell = bleet.sys.bell(); if bleet.sys.rings_for(w.bell, typed_at(dir)) { let _ = try std.sys.Poll.register(mut w.poller, w.bell, std.sys.Token { raw: BELL }, std.sys.Interest.of(.Readable)) } else { w.bell = -1 } }
             }
             if line[0] == "runs" { let _ = try std.sys.write_text("$dir/pid", "$n") }
             if line[0] == "ended" && line.len() > 2 && w.ended is .None { w.ended = .Some((n, std.num.parse_u64(line[2]) ?? 0)) }
@@ -214,7 +218,8 @@ priv fn let_go(mut w: Watch, spec: Spec, pid: u64) -> bool needs { std.sys.Host,
 
 /// Passes on what the agent put in `stdin`. The file `stdin.end` says that nothing more comes. False when
 /// there is nothing more to do.
-priv fn Watch.feed(mut w: Watch, dir: str, mut fed: u64) -> bool needs { std.sys.Host, bleet.sys.C } {
+priv fn Watch.feed(mut w: Watch, job: str, mut fed: u64) -> bool needs { std.sys.Host, bleet.sys.C } {
+    let dir = typed_at(job)
     let b: [u8; 65536] = [0; 65536]
     let more = true
     for _ in 0..64 {
