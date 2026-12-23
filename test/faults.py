@@ -493,14 +493,15 @@ def reboot():
     return False
 
 
-def power(rests=(1, 40)):
-    """The machine loses its power right after a job ended, or after its results have rested a while."""
+def power(rests=(0, 1, 40)):
+    """The machine loses its power in the moment a job ends, soon after, or after its results have rested a while."""
     for rest in rests:
         files = {f"source{i}.txt": "".join(f"{k}\n" for k in range(i * 1000)) for i in range(1, 6)}
         d = folder(**files)
         abandoned(d, "--back", ".", "--", "sleep 2; head -c 3000000 /dev/urandom > result.bin; sha256sum < result.bin > result.sum")
         id = waiting(d)
-        time.sleep(2 + rest)
+        # The job ends about half a second from here.
+        time.sleep(2 + rest if rest else 0.6)
         if not reboot():
             check(f"power-{rest}", False, "the machine did not come back")
             return
