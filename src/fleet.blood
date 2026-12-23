@@ -49,7 +49,17 @@ priv fn pad(s: str, n: u64) -> str {
     out
 }
 
-pub fn ps() -> u8 needs { std.sys.Host, bleet.sys.C } fails { bleet.sys.Trouble } {
+priv fn cores(n: u64) -> str { if n == 1 { "1 core" } else { "$n cores" } }
+
+/// The first line of a command, as far as it fits.
+priv fn short(s: str) -> str {
+    let end = std.bytes.find_byte(s, 0, s.len(), '\n')
+    let cut = s.floor_char_boundary(std.num.min(end, 80))
+    if cut < s.len() { "${s[0..cut]}..." } else { s.clone() }
+}
+
+/// Jobs that run or wait; with `all`, also the ones that ended in the last ten minutes.
+pub fn ps(all_jobs: bool) -> u8 needs { std.sys.Host, bleet.sys.C } fails { bleet.sys.Trouble } {
     let cfg = bleet.config.read()?
     let me = bleet.config.me(cfg)?
     let all = look(cfg, me)?
@@ -57,8 +67,8 @@ pub fn ps() -> u8 needs { std.sys.Host, bleet.sys.C } fails { bleet.sys.Trouble 
     for x in all { if x.down && !x.sleeps { out.push("${x.name} IS DOWN, silent for ${span(x.silent_ms)}\n") } }
     for x in all {
         let .Some(s) = x.state else { continue }
-        for j in s.jobs { out.push("${pad(j.id, 12)}${pad(x.name, 12)}${pad(if x.down { "unknown" } else { j.state }, 10)}${pad("${j.cores} cores", 10)}${pad("${j.memory_mb / 1024} GB", 8)}${pad(span(j.age_ms), 10)}${pad(j.from, 12)}${j.line}\n") }
-        for q in s.queue { out.push("${pad("", 12)}${pad(x.name, 12)}${pad("waiting", 10)}${pad("${q.cores} cores", 10)}${pad("${q.memory_mb / 1024} GB", 8)}${pad(span(q.age_ms), 10)}${pad(q.from, 12)}${q.what}\n") }
+        for j in s.jobs { if all_jobs || j.state == "running" || j.state == "sending" { out.push("${pad(j.id, 12)}${pad(x.name, 12)}${pad(if x.down { "unknown" } else { j.state }, 10)}${pad(cores(j.cores), 10)}${pad(bleet.room.size(j.memory_mb), 8)}${pad(span(j.age_ms), 10)}${pad(j.from, 12)}${short(j.line)}\n") } }
+        for q in s.queue { out.push("${pad("", 12)}${pad(x.name, 12)}${pad("waiting", 10)}${pad(cores(q.cores), 10)}${pad(bleet.room.size(q.memory_mb), 8)}${pad(span(q.age_ms), 10)}${pad(q.from, 12)}${q.what}\n") }
     }
     let _ = try std.sys.Stdio.write_out(if out.is_empty() { "no jobs\n" } else { out })
     0

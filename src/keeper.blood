@@ -17,6 +17,8 @@ const LOG_MAX: u64 = 1 << 30
 const NOTE: u64 = 256
 /// How long output may still come after the command ended, from what it left running.
 const AFTER_MS: u64 = 2_000
+/// Tries of 50 ms each to write to a full disk.
+const PATIENT: u64 = 200
 
 @derive(std.Json)
 pub struct Note { pub code: u64, pub signal: u64, pub cut: bool = false }
@@ -43,7 +45,7 @@ pub fn keep(dir: str) -> u8 needs { std.sys.Host, bleet.sys.C } {
     0
 }
 
-priv fn say(log: i32, why: str) -> Note needs { bleet.sys.C } {
+priv fn say(log: i32, why: str) -> Note needs { bleet.sys.C, std.sys.Clock } {
     let kept = Log { fd: log, size: 0, cut: false }
     kept.add(2, "bleet: $why\n")
     Note { code: 127, signal: 0 }
@@ -51,16 +53,21 @@ priv fn say(log: i32, why: str) -> Note needs { bleet.sys.C } {
 
 priv struct Log { fd: i32, size: u64, cut: bool }
 
-priv fn Log.add(mut l: Log, stream: u8, data: [u8]) needs { bleet.sys.C } {
+priv fn Log.add(mut l: Log, stream: u8, data: [u8]) needs { bleet.sys.C, std.sys.Clock } {
     if data.len == 0 || l.cut { return }
     if l.size + data.len + HEAD > LOG_MAX { l.cut = true; return }
     let b = std.bytes.Bytes.with_capacity(data.len + HEAD)
     b.push_byte(stream)
     b.push_u32_le(data.len.to_u32())
     b.push_bytes(data)
-    // The command goes on when its output no longer fits on the disk.
-    if (try bleet.sys.write_all(l.fd, b)) is .Err(_) { l.cut = true; return }
-    l.size += b.len()
+    // A full disk is often full for a moment only. After that the command goes on without its log.
+    let done: u64 = 0
+    for _ in 0..PATIENT {
+        let n = bleet.sys.C.write(l.fd, b.view_of()[done..b.len()]) catch { _ => 0 }
+        if n > 0 { done += n.to_u64() } else { std.sys.Clock.sleep(std.time.millis(50)) }
+        if done == b.len() { l.size += done; return }
+    }
+    l.cut = true
 }
 
 priv fn watch(dir: str, spec: Spec, log: i32) -> Note needs { std.sys.Host, bleet.sys.C } {

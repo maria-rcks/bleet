@@ -49,7 +49,7 @@ pub struct Serve {
     pub web: bleet.web.Web,
     pub now: u64, pub wall: i64, sampler: bleet.sample.Sampler, pub state: bleet.talk.State,
     pub groups: bleet.groups.Groups, others: u64, jobs_us: u64, sampled: u64, boot: str,
-    pub history: bleet.history.History, self_path: str, pub started: u64,
+    pub history: bleet.history.History, self_path: str, crowded: bool, changed: bool, pub started: u64,
 }
 
 fn token(slot: u64, gen: u64) -> u64 { 256 + slot + (gen & 0xff_ffff) * (1 << 32) }
@@ -81,7 +81,7 @@ pub fn run() needs { std.sys.Host, bleet.sys.C } fails { bleet.sys.Trouble } {
         poller, listener, page, conns: [], peers: [Peer { state: .None, heard: 0, since: now, conn: NONE, dial_at: 0 } for _ in cfg.machines], jobs: [], works: [], web,
         now, wall: std.sys.Clock.wall().ns, sampler: bleet.sample.Sampler.new(), state: bleet.talk.State { name: m.name.clone() },
         groups, others: 0, jobs_us: 0, sampled: 0, boot: bleet.sys.text("/proc/sys/kernel/random/boot_id").trim().clone(),
-        history: bleet.history.History.load("${cfg.dir}/history", names), self_path: std.sys.Process.self_path() ?? "", started: now,
+        history: bleet.history.History.load("${cfg.dir}/history", names), self_path: std.sys.Process.self_path() ?? "", crowded: false, changed: false, started: now,
     }
     s.adopt()
     let readable = std.sys.Interest.of(.Readable)
@@ -106,11 +106,20 @@ pub fn run() needs { std.sys.Host, bleet.sys.C } fails { bleet.sys.Trouble } {
     }
 }
 
-priv fn listen(a: std.sys.SocketAddr) -> i32 needs { std.sys.Net } fails { bleet.sys.Trouble } {
+priv fn listen(a: std.sys.SocketAddr) -> i32 needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { bleet.sys.Trouble } {
     if !bleet.config.is_private(a) { fail bleet.sys.Trouble { why: "$a is a public address" } }
-    let fd = std.sys.Net.listen(a, std.sys.ListenOptions {}) catch { std.sys.IoError { kind, .. } => fail bleet.sys.Trouble { why: "cannot listen on $a: ${kind.message()}" } }
-    let _ = try std.sys.Net.set_nonblocking(fd, true)
-    std.os.into_raw(move fd)
+    // After a start of the machine the private network can come up later than we do.
+    for tries in 0..std.u64.MAX {
+        match move (try std.sys.Net.listen(a, std.sys.ListenOptions {})) {
+            .Ok(fd) => {
+                let _ = try std.sys.Net.set_nonblocking(fd, true)
+                return std.os.into_raw(move fd)
+            },
+            .Err(e) => if tries == 0 { std.sys.Stdio.eprintln("bleet: cannot listen on $a yet: ${e.kind.message()}") },
+        }
+        std.sys.Clock.sleep(std.time.millis(2000))
+    }
+    -1
 }
 
 priv fn take_one(listener: i32) -> i32 needs { std.sys.Net } {
@@ -199,7 +208,8 @@ priv fn Serve.on_conn(mut s: Serve, t: u64) needs { std.sys.Host, bleet.sys.C } 
     if i >= s.conns.len() || (s.conns[i].gen & 0xff_ffff) != t >> 32 || s.conns[i].w.fd < 0 { return }
     let got: Vec<bleet.wire.Message> = []
     s.conns[i].w.pump(s.now, s.known, mut got)
-    for m in got { if !s.conns[i].w.is_dead() || m.kind == bleet.talk.STATE { s.hear(i, m) } }
+    // Also when the other side has hung up: its last word may be to stop a job.
+    for m in got { s.hear(i, m) }
 }
 
 /// What has to happen between two waits.
@@ -207,6 +217,7 @@ priv fn Serve.turn(mut s: Serve) needs { std.sys.Host, bleet.sys.C } {
     if s.now - s.sampled >= EVERY_MS || s.sampled == 0 { s.measure() }
     s.follow_jobs()
     s.offer()
+    if s.changed { s.publish() }
     for i in 0..s.conns.len() {
         if s.conns[i].w.fd < 0 { continue }
         s.follow_log(i)
@@ -248,6 +259,14 @@ priv fn Serve.measure(mut s: Serve) needs { std.sys.Host, bleet.sys.C } {
     s.state.limit_cores = r.limit_cores / 1000
     s.state.limit_mb = r.limit_mb
     s.measure_jobs(ms)
+    s.publish()
+    for p in 0..s.peers.len() { if s.peers[p].heard > 0 && s.now - s.peers[p].heard < SILENT_MS && s.peers[p].state is .Some(x) { s.history.add(p, s.wall, x) } }
+    s.sweep()
+}
+
+/// Tells everyone what runs and waits here.
+priv fn Serve.publish(mut s: Serve) needs { std.sys.Host, bleet.sys.C } {
+    s.changed = false
     s.state.jobs = [s.job_state(j) for j in 0..s.jobs.len() if s.jobs[j].stage != .Held && (s.jobs[j].stage != .Done || s.now - s.jobs[j].since < 600_000)]
     s.state.queue = []
     for c in s.conns { if c.ask is .Some(a) && c.job.is_empty() { s.state.queue.push(bleet.talk.Waiting { from: s.name_of(c.w.who), what: a.what.clone(), cores: a.cores, memory_mb: a.memory_mb, age_ms: s.now - c.asked }) } }
@@ -255,8 +274,6 @@ priv fn Serve.measure(mut s: Serve) needs { std.sys.Host, bleet.sys.C } {
     s.peers[me].state = .Some(s.state.clone())
     s.peers[me].heard = s.now
     s.tell_peers()
-    for p in 0..s.peers.len() { if s.peers[p].heard > 0 && s.now - s.peers[p].heard < SILENT_MS && s.peers[p].state is .Some(x) { s.history.add(p, s.wall, x) } }
-    s.sweep()
 }
 
 priv fn Serve.measure_jobs(mut s: Serve, ms: u64) needs { std.sys.Fs } {
@@ -324,7 +341,7 @@ fn Serve.room(s: Serve) -> bleet.room.Room needs { bleet.sys.C } {
         limit_cores: 1000 * std.num.min(if m.cores > 0 { m.cores } else { std.num.max(cores.saturating_sub(2), 1) }, cores),
         memory: s.state.memory_mb, used: s.state.used_mb, jobs_used: s.state.jobs_mb,
         limit_mb: std.num.min(if m.memory_gb > 0 { m.memory_gb * 1024 } else { s.state.memory_mb * 3 / 4 }, s.state.memory_mb),
-        disk_free: (bleet.sys.disk(s.cfg.dir) ?? (0, 0)).1 >> 20, min_free: m.min_free_gb * 1024, wait_memory: s.state.wait_memory,
+        disk_free: (bleet.sys.disk(s.cfg.dir) ?? (0, 0)).1 >> 20, spare: s.works.any({ w => !w.at.is_empty() && w.busy.is_empty() }), min_free: m.min_free_gb * 1024, wait_memory: s.state.wait_memory,
     }
 }
 
@@ -342,7 +359,7 @@ priv fn Serve.offer(mut s: Serve) needs { std.sys.Host, bleet.sys.C } {
         let verdict: bleet.room.Verdict = if !s.state.takes { .Never { why: if s.state.why_not.is_empty() { "it takes no jobs" } else { s.state.why_not.clone() } } } else { r.judge(ask.cores, ask.memory_mb, ask.bytes >> 20) }
         match verdict {
             .Never { why } => { s.conns[i].ask = .None; s.conns[i].w.send_json(bleet.talk.NO, bleet.talk.Why { why }) },
-            .Later { why } => { held_up = true; if !s.conns[i].told { s.conns[i].told = true; s.conns[i].w.send_json(bleet.talk.WAIT, bleet.talk.Why { why }) } },
+            .Later { why } => { held_up = true; if r.disk_free < r.min_free + (ask.bytes >> 20) { s.crowded = true }; if !s.conns[i].told { s.conns[i].told = true; s.conns[i].w.send_json(bleet.talk.WAIT, bleet.talk.Why { why }) } },
             .Fits => {
                 if held_up { if !s.conns[i].told { s.conns[i].told = true; s.conns[i].w.send_json(bleet.talk.WAIT, bleet.talk.Why { why: "others wait for it already" }) }; continue }
                 let .Ok(raw) = try bleet.sys.random32() else { continue }
@@ -567,6 +584,7 @@ priv fn Serve.start(mut s: Serve, i: u64, j: u64, items: Vec<bleet.files.Item>) 
     if s.jobs[j].pid == 0 { s.refuse(i, "it cannot start another process"); return }
     s.jobs[j].stage = .Running
     s.jobs[j].since = s.now
+    s.changed = true
     s.conns[i].ask = .None
     s.conns[i].attached = true
     s.conns[i].ended = false
@@ -623,7 +641,7 @@ priv fn Serve.look_after(mut s: Serve, j: u64) needs { std.sys.Host, bleet.sys.C
     let (us, _) = s.groups.used(id)
     let end = bleet.talk.End { code: 125, lost: true, why: "it went down while the job ran", ran_ms: s.now - s.jobs[j].since, peak_mb: peak, cpu_ms: us / 1000 }
     if note is .Some(n) {
-        end = bleet.talk.End { code: n.code, signal: n.signal, lost: false, why: if s.groups.ran_out(id) { "ran out of the ${s.jobs[j].spec.memory_mb} MB it asked for" } else if n.cut { "its output was cut: too long, or no room on the disk" } else { "" }, ..end }
+        end = bleet.talk.End { code: n.code, signal: n.signal, lost: false, why: if s.groups.ran_out(id) { "ran out of the ${bleet.room.size(s.jobs[j].spec.memory_mb)} it asked for" } else if n.cut { "printed more than could be kept" } else { "" }, ..end }
     }
     // What it left running goes with it.
     s.groups.kill(id)
@@ -635,6 +653,7 @@ priv fn Serve.look_after(mut s: Serve, j: u64) needs { std.sys.Host, bleet.sys.C
     s.jobs[j].done_wall = s.wall
     s.jobs[j].cpu = 0
     s.jobs[j].free_at = s.now + FETCH_MS
+    s.changed = true
 }
 
 /// Passes on what the job has printed since, and then how it ended.
@@ -756,7 +775,8 @@ priv fn Serve.sweep(mut s: Serve) needs { std.sys.Host, bleet.sys.C } {
     let r = s.room()
     let oldest: u64 = NONE
     for k in 0..s.works.len() { if s.works[k].busy.is_empty() && !s.works[k].at.is_empty() && (oldest == NONE || s.works[k].used < s.works[oldest].used) { oldest = k } }
-    if oldest != NONE && ((s.wall - s.works[oldest].used) / 1_000_000_000 > KEEP_WORK_S.to_i64() || r.disk_free < r.min_free) {
+    if oldest != NONE && ((s.wall - s.works[oldest].used) / 1_000_000_000 > KEEP_WORK_S.to_i64() || r.disk_free < r.min_free || s.crowded) {
+        s.crowded = false
         away.push(s.works[oldest].at.clone())
         // Its place in the table stays empty, because jobs know folders by number.
         s.works[oldest] = Work { name: "", at: "", memory: bleet.files.Memory.new(), busy: "", used: 0 }

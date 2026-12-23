@@ -3,7 +3,7 @@ namespace bleet
 
 const HELP: str = """
 bleet run [options] -- <command>   run a command on a machine with room
-bleet ps                           jobs on all machines
+bleet ps [--all]                   jobs on all machines; --all with the ones that ended lately
 bleet logs <job>                   what a job has printed, and prints
 bleet stop <job>                   end a job
 bleet serve                        the agent, one per machine
@@ -53,7 +53,7 @@ priv fn go(args: Vec<str>) -> u8 needs { std.sys.Host, bleet.sys.C, std.sys.Proc
     let verb = if args.is_empty() { "--help" } else { args[0].clone() }
     let rest = if args.len() > 1 { args.slice(1, args.len()) } else { [] }
     if verb == "run" { return bleet.run.run(options(rest)?)? }
-    if verb == "ps" { return bleet.fleet.ps()? }
+    if verb == "ps" { return bleet.fleet.ps(rest.contains("--all"))? }
     if verb == "logs" || verb == "stop" {
         if rest.len() != 1 { fail usage("$verb takes one job") }
         return if verb == "logs" { bleet.fleet.logs(rest[0])? } else { bleet.fleet.stop(rest[0])? }

@@ -1,2 +1,431 @@
+/// The page. One file with no outside requests; its data comes from `/api/state`, `/api/events` and
+/// `/api/history`. The look and the rules are bloodapi's.
 namespace bleet.ui
-pub fn page() -> str { "soon" }
+
+/// What `/` answers, without a key. It holds no data.
+pub fn page() -> str { PAGE.clone() }
+
+const PAGE: str = r###"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'">
+<title>bleet</title>
+<link rel="icon" href="data:,">
+<style>
+:root {
+  color-scheme: light;
+  --page: #f4f4f4; --panel: #fff; --up: #fff; --soft: #efefef; --track: #e6e6e6; --line: #ebebeb; --grid: #f0f0f0;
+  --ink: #111; --ink2: #6a6a6a; --ink3: #7a7a7a; --bad: #c42b2a; --low: #96640a; --shadow: 0 12px 40px #0002;
+  --cpu: #257de0; --job: #e4611c; --mem: #00a383; --disk: #6a4ce2;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --page: #000; --panel: #101010; --up: #2b2b2b; --soft: #1b1b1b; --track: #292929; --line: #1e1e1e; --grid: #191919;
+    --ink: #fff; --ink2: #9b9b9b; --ink3: #858585; --bad: #f0706c; --low: #e6b758; --shadow: 0 12px 40px #000c;
+    --cpu: #338ced; --job: #f07a3a; --mem: #00a888; --disk: #9887ef;
+  }
+}
+* { box-sizing: border-box; margin: 0; }
+[hidden] { display: none !important; }
+html { -webkit-text-size-adjust: 100%; }
+body { background: var(--page); color: var(--ink); font: 15px/1.42 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif; -webkit-font-smoothing: antialiased; }
+main { max-width: 1152px; margin: 0 auto; padding: 22px 24px 72px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; }
+h1 { font-size: 18px; font-weight: 600; letter-spacing: -.015em; }
+h2 { font-size: 17.5px; font-weight: 600; letter-spacing: -.012em; }
+button, input { font: inherit; color: inherit; }
+button { border: 0; background: none; cursor: pointer; border-radius: 8px; padding: 0; }
+:focus-visible { outline: 2px solid var(--cpu); outline-offset: 2px; }
+.btn { background: var(--ink); color: var(--panel); padding: 11px; font-weight: 500; }
+.two { color: var(--ink2); }
+.num { font-variant-numeric: tabular-nums; }
+.bad { color: var(--bad); }
+.low { color: var(--low); }
+.panel { background: var(--panel); border-radius: 11px; padding: 22px 26px; min-width: 0; }
+header { display: flex; align-items: center; gap: 12px; min-height: 36px; }
+.seg { display: flex; background: var(--panel); border-radius: 9px; padding: 3px; margin-left: auto; }
+.seg button { padding: 5px 13px; color: var(--ink2); border-radius: 7px; }
+.seg button:hover { color: var(--ink); }
+.seg button[aria-pressed=true] { background: var(--soft); color: var(--ink); font-weight: 500; }
+#down:empty, #warnings:empty { display: none; }
+#down { display: grid; gap: 12px; }
+.down { background: #b3211f; color: #fff; border-radius: 11px; padding: 24px 28px; }
+.down b { display: block; font-size: 44px; line-height: 1.1; font-weight: 600; letter-spacing: -.035em; overflow-wrap: anywhere; }
+.down p { margin-top: 8px; font-size: 16px; }
+#warnings { padding-top: 10px; padding-bottom: 10px; }
+
+#machines { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
+.top { display: flex; align-items: baseline; gap: 10px; min-height: 55px; }
+.top h2 { font-size: 17.5px; }
+.top .two { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.top .big { margin-left: auto; font-size: 44px; line-height: 1.1; font-weight: 600; letter-spacing: -.035em; white-space: nowrap; }
+.top .big.word { font-size: 30px; line-height: 1.6; }
+.graph { position: relative; margin: 10px 0 18px; }
+.graph svg { display: block; width: 100%; height: 190px; overflow: visible; touch-action: pan-y; cursor: crosshair; }
+.graph text { fill: var(--ink3); font-size: 13px; }
+.tip { position: absolute; top: 0; pointer-events: none; background: var(--panel); border-radius: 10px; box-shadow: var(--shadow), 0 0 0 1px var(--track); padding: 10px 13px; min-width: 150px; z-index: 2; white-space: nowrap; }
+.tip div { display: flex; align-items: center; gap: 8px; line-height: 1.6; }
+.tip div span:last-child { margin-left: auto; padding-left: 14px; }
+.key { width: 14px; height: 2px; flex: none; }
+.bars { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 26px; }
+.bar div { display: flex; justify-content: space-between; gap: 10px; white-space: nowrap; }
+.bar div span:first-child { color: var(--ink2); }
+.track { height: 6px; border-radius: 3px; background: var(--track); overflow: hidden; margin-top: 7px; }
+.track i { display: block; height: 100%; border-radius: 3px; transition: width .6s cubic-bezier(.2,.8,.2,1); }
+table { border-collapse: collapse; width: 100%; margin-top: 18px; }
+td { text-align: right; padding: 5px 0 5px 12px; white-space: nowrap; border-top: 1px solid var(--line); }
+td:first-child { text-align: left; padding-left: 0; }
+.off .graph, .off .bars, .off table { opacity: .35; }
+
+.pair { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr); gap: 20px; align-items: start; }
+.panel > h2 { margin-bottom: 8px; display: flex; gap: 9px; }
+.panel > h2 span { font-weight: 400; color: var(--ink2); }
+.item { display: flex; justify-content: space-between; gap: 16px; padding: 10px 0; border-top: 1px solid var(--line); }
+.item:first-child, h2 + .item { border-top: 0; }
+.item > :first-child { min-width: 0; }
+.item > :last-child { text-align: right; }
+.item > .num:last-child { white-space: nowrap; }
+.item b { font-weight: 500; font-size: 16px; }
+.sub { color: var(--ink2); }
+.veil { display: block; max-width: 100%; padding: 2px 6px; margin: 1px -6px 0; border-radius: 6px; line-height: 1.4; text-align: left; color: var(--ink2); overflow-wrap: anywhere; white-space: pre-wrap; }
+.veil:hover { background: var(--soft); }
+.veil i { font-style: normal; white-space: nowrap; filter: blur(5px); user-select: none; -webkit-user-select: none; pointer-events: none; }
+.none { color: var(--ink2); padding: 6px 0; }
+input { width: 100%; padding: 10px 13px; border-radius: 9px; border: 1px solid var(--track); background: var(--page); font-size: 16px; }
+.door { max-width: 340px; margin: 22vh auto 0; padding: 0 24px; display: grid; gap: 12px; }
+.door h1 { font-size: 24px; margin-bottom: 6px; }
+
+@media (max-width: 900px) { #machines, .pair { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 760px) {
+  body { font-size: 14.5px; }
+  main { padding: 14px 12px 40px; gap: 14px; }
+  #machines, .pair { gap: 14px; }
+  header { padding: 0 6px; }
+  .panel { padding: 18px; }
+  .down { padding: 20px 18px; }
+  .down b { font-size: 36px; }
+  .graph svg { height: 160px; }
+  .bars { gap: 14px 18px; }
+}
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script>
+"use strict";
+const MIN = 60e3, HOUR = 60 * MIN, DAY = 24 * HOUR;
+const app = document.getElementById("app");
+let token = localStorage.getItem("bleet") || "", inside = true, range = localStorage.getItem("bleet-range") || "hour";
+/** The header tells bleet that its own page asks: no other site can send it. */
+const proof = () => ({ "X-Bleet": "page", ...(token ? { Authorization: "Bearer " + token } : {}) });
+let state = null, past = null, pastAt = 0, shown = {}, widths = {}, skew = 0, stream = null, lostAt = 0;
+
+const esc = s => String(s).replace(/[&<>"']/g, c => "&#" + c.charCodeAt(0) + ";");
+const now = () => Date.now() + skew;
+const $ = (s, el = document) => el.querySelector(s);
+function span(ms) {
+  const s = Math.max(0, Math.floor(ms / 1e3));
+  if (s < 60) return s + "s";
+  if (ms < HOUR) return Math.floor(s / 60) + "m " + String(s % 60).padStart(2, "0") + "s";
+  if (ms < DAY) return Math.floor(ms / HOUR) + "h " + Math.floor(ms % HOUR / MIN) + "m";
+  return Math.floor(ms / DAY) + "d " + Math.floor(ms % DAY / HOUR) + "h";
+}
+const tick = at => `<time class="num" data-at="${at}">${span(now() - at)}</time>`;
+const clock = at => new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+const pct = x => Math.round(x / 10) + "%";
+const gb = mb => mb >= 1048576 ? (mb / 1048576).toFixed(1) + " TB" : mb >= 10240 ? Math.round(mb / 1024) + " GB" : mb >= 1024 ? +(mb / 1024).toFixed(1) + " GB" : mb + " MB";
+/** `1.2 of 16 GB`: one unit for both. */
+const part = (a, b) => { const x = gb(b).split(" "), v = a / (x[1] === "TB" ? 1048576 : x[1] === "GB" ? 1024 : 1); return `${v < 9.95 ? +v.toFixed(1) : Math.round(v)} of ${x.join(" ")}`; };
+const cores = n => n >= 1000 ? +(n / 1000).toFixed(1) + (n === 1000 ? " core" : " cores") : Math.round(n / 10) + "%";
+
+// Private text. The page never holds it: a click fetches one piece, and hiding it drops it again.
+
+const COVER = '<i aria-hidden="true">some command</i>';
+const veil = (path, what) => `<button class="veil" data-do="veil" data-path="${esc(path)}" data-what="${esc(what)}" aria-label="${esc(what)}, hidden. Press to show it." title="Show">${COVER}</button>`;
+let bare = null;
+function cover() {
+  if (!bare) return;
+  const { button, timer, ask } = bare;
+  bare = null;
+  clearTimeout(timer);
+  ask.abort();
+  button.innerHTML = COVER;
+  button.setAttribute("aria-label", button.dataset.what + ", hidden. Press to show it.");
+  button.title = "Show";
+}
+async function uncover(button) {
+  const again = bare && bare.button === button;
+  cover();
+  if (again) return;
+  const mine = bare = { button, ask: new AbortController(), timer: setTimeout(cover, 15e3) };
+  try {
+    const got = await call(button.dataset.path, { signal: mine.ask.signal });
+    if (bare !== mine) return;
+    if (document.hidden || !document.hasFocus()) return cover();
+    button.textContent = got.text;
+    button.removeAttribute("aria-label");
+    button.title = "Hide";
+  } catch (e) { if (bare === mine) cover(); }
+}
+addEventListener("blur", cover);
+addEventListener("pagehide", cover);
+document.addEventListener("visibilitychange", () => { if (document.hidden) cover(); });
+
+async function call(path, options = {}) {
+  const r = await fetch(path, { ...options, cache: "no-store", headers: proof() });
+  if (r.status === 401 && path !== "/api/sign-in") { door(); throw new Error("Signed out"); }
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(body.why || "bleet answered " + r.status);
+  return body;
+}
+
+// Each piece is redrawn only when its own markup changed, so a hover or a shown command survives.
+
+function draw(id, html) {
+  if (shown[id] === html) return;
+  shown[id] = html;
+  const el = document.getElementById(id);
+  const kept = bare && el.contains(bare.button) ? bare.button : null;
+  el.innerHTML = html;
+  if (kept) {
+    const place = [...el.querySelectorAll(".veil")].find(b => b.dataset.path === kept.dataset.path);
+    if (place) place.replaceWith(kept); else cover();
+  }
+  for (const i of el.querySelectorAll("[data-w]")) {
+    const key = i.dataset.k, to = i.dataset.w + "%";
+    if (widths[key] !== undefined && widths[key] !== to) { i.style.width = widths[key]; i.offsetWidth; }
+    i.style.width = widths[key] = to;
+  }
+}
+
+const isDown = m => m.down && !m.sleeps;
+const running = m => m.jobs.filter(j => j.state === "running" || j.state === "sending");
+
+function downs() {
+  const out = state.machines.filter(isDown).map(m => {
+    const n = running(m).length;
+    return `<section class="down" role="alert"><b>${esc(m.name)} is down</b><p>${m.known ? `Nothing heard for ${tick(m.heard_at)}` : `Not heard since this page's machine started, ${tick(m.heard_at)} ago`}${n ? `, ${n} job${n > 1 ? "s" : ""} ran there` : ""}</p></section>`;
+  });
+  if (lostAt && Date.now() - lostAt > 6e3) out.unshift(`<section class="down" role="alert"><b>${esc(state.me)} does not answer</b><p>Everything below is from ${clock(state.at)}</p></section>`);
+  return out.join("");
+}
+
+function warnings() {
+  const by = new Map();
+  for (const w of state.warnings) if (w.kind !== "down") by.set(w.text, [...new Set([...(by.get(w.text) || []), w.machine])]);
+  return [...by].map(([text, on]) => `<div class="item"><b>${esc(text)}</b><span class="two">${esc(on.join(", "))}</span></div>`).join("");
+}
+
+const bar = (key, color, name, value, share) => `<div class="bar"><div><span>${esc(name)}</span><span class="num">${value}</span></div><div class="track"><i data-k="${esc(key)}" data-w="${Math.max(0, Math.min(100, share * 100)).toFixed(1)}" style="background:var(--${color})"></i></div></div>`;
+
+function machine(m, i) {
+  const el = document.getElementById("m" + i);
+  el.classList.toggle("off", m.down || !m.known);
+  draw(`t${i}`, `<h2>${esc(m.name)}</h2><span class="two num">${m.known ? `${m.cores} cores${m.heat ? `, ${m.heat}\u00b0` : ""}` : ""}</span>` + (m.down ? `<span class="big word ${m.sleeps ? "two" : "bad"}">${m.sleeps ? "Asleep" : "Down"}</span>` : `<span class="big num">${m.known ? pct(m.cpu) : ""}</span>`));
+  if (!m.known) { draw(`b${i}`, ""); draw(`e${i}`, ""); return; }
+  const disks = m.disks.map((d, k) => bar(`d${i}${k}`, "disk", m.disks.length > 1 ? "Disk " + d.at : "Disk", `${gb(d.free_mb)} free`, 1 - d.free_mb / d.total_mb)).join("");
+  const lid = m.takes ? bar(`j${i}`, "job", "Given to jobs", `${running(m).reduce((n, j) => n + j.cores, 0)} of ${m.limit_cores} cores`, running(m).reduce((n, j) => n + j.cores, 0) / Math.max(1, m.limit_cores)) : "";
+  draw(`b${i}`, bar(`r${i}`, "mem", "Memory", part(m.used_mb, m.memory_mb), m.used_mb / m.memory_mb) + disks + (m.swap_used_mb > 256 ? bar(`s${i}`, "mem", "Swap", part(m.swap_used_mb, m.swap_mb), m.swap_used_mb / m.swap_mb) : "") + lid);
+  draw(`e${i}`, m.eaters.length ? `<table>${m.eaters.slice(0, 5).map(e => `<tr><td>${esc(e.name)}${e.n > 1 ? ` <span class="two num">${e.n}</span>` : ""}</td><td class="num">${e.cpu >= 10 ? cores(e.cpu) : ""}</td><td class="num two">${gb(e.mb)}</td></tr>`).join("")}</table>` : "");
+}
+
+const STEP = { hour: [HOUR, 15 * MIN], day: [DAY, 4 * HOUR], week: [7 * DAY, DAY] };
+function graph(m, i) {
+  const box = document.getElementById("g" + i), svg = $("svg", box), tip = $(".tip", box), W = svg.clientWidth, H = svg.clientHeight;
+  if (!W || !past) return;
+  const line = past.machines.find(x => x.name === m.name);
+  if (!line) return;
+  const L = 42, R = W - 2, T = 8, B = H - 24, to = now(), from = to - STEP[range][0], first = past.to - (past.points - 1) * past.step;
+  const x = at => L + (at - from) / (to - from) * (R - L), y = v => B - v / 1000 * (B - T);
+  // Runs of points with nothing missing between them.
+  const runs = pick => {
+    const out = [];
+    let run = null;
+    pick.forEach((v, k) => {
+      const at = first + k * past.step;
+      if (v === null) { run = null; return; }
+      if (at < from) return;
+      if (!run) out.push(run = []);
+      run.push([at, v]);
+    });
+    const last = out[out.length - 1];
+    if (!m.down && m.known) { const v = pick === line.cpu ? m.cpu : m.cpu_jobs; if (last && to - last[last.length - 1][0] < past.step * 3) last.push([to, v]); else out.push([[to, v]]); }
+    return out;
+  };
+  const path = r => "M" + r.map(p => x(p[0]).toFixed(1) + " " + y(p[1]).toFixed(1)).join("L");
+  const area = r => path(r) + `L${x(r[r.length - 1][0]).toFixed(1)} ${B}L${x(r[0][0]).toFixed(1)} ${B}z`;
+  const all = runs(line.cpu), jobs = runs(line.jobs);
+  let out = `<defs><linearGradient id="f${i}" x1="0" x2="0" y1="${T}" y2="${B}" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="var(--cpu)" stop-opacity=".36"/><stop offset="1" stop-color="var(--cpu)" stop-opacity="0"/></linearGradient></defs>`;
+  for (const v of [0, 500, 1000]) out += `<path d="M${L} ${Math.round(y(v)) + .5}H${R}" stroke="var(--${v ? "grid" : "track"})"/><text x="${L - 10}" y="${y(v) + 4.5}" text-anchor="end">${v / 10}%</text>`;
+  const gap = STEP[range][1], zone = new Date().getTimezoneOffset() * MIN;
+  for (let at = Math.ceil((from - zone) / gap) * gap + zone; at < to; at += gap) {
+    const X = x(at);
+    if (X < L + 14 || X > R - 18) continue;
+    out += `<text x="${X}" y="${H - 4}" text-anchor="middle">${range === "week" ? new Date(at).toLocaleDateString([], { weekday: "short" }) : clock(at)}</text>`;
+  }
+  const edges = [[from, from], ...all.map(r => [r[0][0], r[r.length - 1][0]]), [to, to]];
+  for (let k = 1; k < edges.length; k++) { const a = x(edges[k - 1][1]), b = x(edges[k][0]); if (b - a > 110) out += `<text x="${(a + b) / 2}" y="${(T + B) / 2 + 4}" text-anchor="middle">Nothing heard</text>`; }
+  for (const r of all) out += r.length > 1 ? `<path d="${area(r)}" fill="url(#f${i})"/><path d="${path(r)}" fill="none" stroke="var(--cpu)" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>` : `<circle cx="${x(r[0][0])}" cy="${y(r[0][1])}" r="2" fill="var(--cpu)"/>`;
+  for (const r of jobs) if (r.length > 1 && r.some(p => p[1] > 5)) out += `<path d="${path(r)}" fill="none" stroke="var(--job)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
+  out += `<path class="cross" d="M0 ${T}V${B}" stroke="var(--ink3)" visibility="hidden"/>`;
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  svg.innerHTML = out;
+  const cross = $(".cross", svg);
+  svg.onpointerleave = () => { tip.hidden = true; cross.setAttribute("visibility", "hidden"); };
+  svg.onpointermove = svg.onpointerdown = e => {
+    const px = Math.max(L, Math.min(R, e.clientX - svg.getBoundingClientRect().left)), at = from + (px - L) / (R - L) * (to - from), k = Math.round((at - first) / past.step);
+    const one = (color, name, v) => `<div><i class="key" style="background:var(--${color})"></i><span>${name}</span><span class="num">${pct(v)}</span></div>`;
+    tip.innerHTML = `<span class="two num">${range === "week" ? new Date(at).toLocaleDateString([], { weekday: "long" }) + ", " : ""}${clock(at)}</span>` + (k >= 0 && k < past.points && line.cpu[k] !== null ? one("cpu", "Processor", line.cpu[k]) + (line.jobs[k] > 5 ? one("job", "Jobs", line.jobs[k]) : "") + one("mem", "Memory", line.memory[k]) + one("disk", "Disk", line.disk[k]) : `<div>Nothing heard</div>`);
+    tip.hidden = false;
+    cross.setAttribute("visibility", "visible");
+    cross.setAttribute("transform", `translate(${px} 0)`);
+    const w = tip.offsetWidth;
+    tip.style.left = Math.max(0, Math.min(W - w, px > W / 2 ? px - w - 14 : px + 14)) + "px";
+  };
+}
+const graphs = () => state && state.machines.forEach((m, i) => { if ($(".tip", document.getElementById("g" + i)).hidden) graph(m, i); });
+
+function jobs() {
+  const all = state.machines.flatMap(m => m.jobs.map(j => ({ ...j, on: m.name, lost: m.down })));
+  const live = all.filter(j => j.state === "running" || j.state === "sending").sort((a, b) => a.since - b.since), old = all.filter(j => !live.includes(j)).sort((a, b) => b.since - a.since).slice(0, 4);
+  // One job waits at every machine it asked. It is one line here.
+  const queue = new Map();
+  for (const m of state.machines) if (!m.down) for (const q of m.queue) { const k = [q.from, q.what, q.cores, q.memory_mb].join(); const had = queue.get(k); if (!had || q.since < had.since) queue.set(k, q); }
+  const way = j => esc([j.from, j.on].filter(Boolean).join(" to ")), size = j => `${j.cores} core${j.cores > 1 ? "s" : ""}, ${gb(j.memory_mb)}`;
+  const row = (j, right, sub) => `<div class="item"><div><b>${esc(j.what)}</b><div class="sub num">${sub}</div>${j.id ? veil("/api/job?id=" + j.id, "Command") : ""}</div><div class="num">${right}</div></div>`;
+  return `<h2>Jobs <span class="num">${live.length || ""}</span></h2>`
+    + live.map(j => row(j, `${j.lost ? '<span class="bad">Unknown</span>' : tick(j.since)}<div class="sub">${j.lost ? "" : j.state === "sending" ? "Sending files" : `${cores(j.cpu)}, ${gb(j.mb)}`}</div>`, `${way(j)}, ${size(j)}`)).join("")
+    + [...queue.values()].map(q => row(q, `<span class="low">Waiting</span><div class="sub">${tick(q.since)}</div>`, `${esc(q.from)}, ${size(q)}`)).join("")
+    + old.map(j => row(j, `${j.state === "done" ? '<span class="two">Done</span>' : `<span class="bad">${j.state === "lost" ? "Lost" : "Exit " + j.code}</span>`}<div class="sub">${tick(j.since)} ago</div>`, way(j) + (j.why ? `, ${esc(j.why)}` : ""))).join("")
+    + (live.length || queue.size || old.length ? "" : `<p class="none">None lately.</p>`);
+}
+
+function others() {
+  const agents = state.machines.filter(m => !m.down).flatMap(m => m.agents.filter(a => a.n).map(a => ({ ...a, on: m.name })));
+  const services = state.machines.filter(m => !m.down && m.services_known);
+  return `<h2>Agents <span class="num">${agents.reduce((n, a) => n + a.n, 0) || ""}</span></h2>`
+    + (agents.map(a => `<div class="item"><div><b>${esc(a.name)}</b> <span class="two num">${a.n > 1 ? a.n : ""}</span><div class="sub">${esc(a.on)}</div></div><div class="num">${cores(a.cpu)}<div class="sub">${gb(a.mb)}</div></div></div>`).join("") || `<p class="none">None at work.</p>`)
+    + `<h2 style="margin:22px 0 8px">Services</h2>` + (state.machines.filter(m => !m.down && m.known).map(m => { const bad = m.services.length; return `<div class="item"><b>${esc(m.name)}</b><span class="num ${bad ? "bad" : "two"}">${!m.services_known ? "Not reported" : bad ? `${bad} failed` : `${m.services_running} running`}</span></div>`; }).join(""));
+}
+
+// Page
+
+function frame() {
+  shown = {}; widths = {};
+  app.innerHTML = `<main><header><h1>bleet</h1><div class="seg" role="group" aria-label="Time range">${[["hour", "Hour"], ["day", "Day"], ["week", "Week"]].map(([k, t]) => `<button data-do="range" data-v="${k}" aria-pressed="${k === range}">${t}</button>`).join("")}</div></header>
+    <div id="down"></div><section class="panel" id="warnings"></section>
+    <div id="machines">${state.machines.map((m, i) => `<section class="panel" id="m${i}"><div class="top" id="t${i}"></div><div class="graph" id="g${i}"><svg role="img" aria-label="Processor over time on ${esc(m.name)}"></svg><div class="tip" hidden></div></div><div class="bars" id="b${i}"></div><div id="e${i}"></div></section>`).join("")}</div>
+    <div class="pair"><section class="panel" id="jobs"></section><section class="panel" id="others"></section></div></main>`;
+}
+const ICON = bad => `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">${bad ? '<rect width="16" height="16" rx="4" fill="#d3302d"/><path d="M8 3.5v5.5M8 12v.01" stroke="#fff" stroke-width="2.2" stroke-linecap="round"/>' : '<path d="M3.5 13V9M8 13V3M12.5 13V6.500" stroke="#338ced" stroke-width="2.600" stroke-linecap="round"/>'}</svg>`)}`;
+let names = "", icon = null;
+function show(next) {
+  state = next;
+  skew = state.at - Date.now();
+  const all = state.machines.map(m => m.name).join();
+  if (all !== names || !$("main")) { names = all; frame(); }
+  head();
+  draw("warnings", warnings());
+  state.machines.forEach(machine);
+  graphs();
+  draw("jobs", jobs());
+  draw("others", others());
+}
+/** What is down goes into the tab too, for whoever looks at something else. */
+function head() {
+  draw("down", downs());
+  const down = state.machines.filter(isDown).map(m => m.name), lost = lostAt && Date.now() - lostAt > 6e3;
+  document.title = lost ? `${state.me} does not answer` : down.length ? `${down.join(", ")} ${down.length > 1 ? "are" : "is"} down` : "bleet";
+  const bad = lost || down.length > 0;
+  if (icon !== bad) { icon = bad; $("link[rel=icon]").href = ICON(bad); }
+}
+setInterval(() => {
+  for (const t of document.querySelectorAll("time[data-at]")) { const text = span(now() - t.dataset.at); if (t.textContent !== text) t.textContent = text; }
+  if (state && $("main")) head();
+  if (state && inside && Date.now() - pastAt > 60e3) loadPast();
+}, 1e3);
+let resized;
+addEventListener("resize", () => { clearTimeout(resized); resized = setTimeout(graphs, 80); });
+
+async function loadPast() {
+  pastAt = Date.now();
+  const asked = range;
+  try { const got = await call("/api/history?range=" + asked); if (asked === range) { past = got; graphs(); } } catch (e) { /* The next turn asks again. */ }
+}
+
+/** Reads `/api/events`. EventSource cannot send our header, so this reads the stream itself. */
+async function listen() {
+  let wait = 500;
+  while (inside) {
+    const mine = stream = new AbortController();
+    let quiet = setTimeout(() => mine.abort(), 10e3);
+    try {
+      const r = await fetch("/api/events", { headers: proof(), signal: mine.signal, cache: "no-store" });
+      if (r.status === 401) { clearTimeout(quiet); return door(); }
+      if (!r.ok) throw new Error(r.status);
+      const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
+      let text = "";
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        clearTimeout(quiet);
+        quiet = setTimeout(() => mine.abort(), 10e3);
+        text += value;
+        const parts = text.split("\n\n");
+        text = parts.pop();
+        const last = parts.filter(p => p.startsWith("data: ")).pop();
+        if (last) { lostAt = 0; show(JSON.parse(last.slice(6))); wait = 500; }
+      }
+    } catch (e) { /* Falls through to the retry. */ }
+    clearTimeout(quiet);
+    if (!inside) return;
+    if (!lostAt) lostAt = Date.now();
+    await new Promise(done => setTimeout(done, wait));
+    wait = Math.min(wait * 2, 5e3);
+  }
+}
+document.addEventListener("visibilitychange", () => { if (!document.hidden && stream && state) { stream.abort(); loadPast(); } });
+
+async function start() {
+  try { show(await call("/api/state")); loadPast(); } catch (e) { if (!inside) return; }
+  listen();
+}
+
+function door() {
+  cover();
+  token = ""; inside = false; state = past = null; names = "";
+  localStorage.removeItem("bleet");
+  if (stream) stream.abort();
+  app.innerHTML = `<form class="door"><h1>bleet</h1><input name="username" value="bleet" autocomplete="username" hidden><input type="password" name="key" aria-label="Key" placeholder="Key" autocomplete="current-password" required autofocus><button class="btn">Sign in</button><p class="bad" hidden></p></form>`;
+  $("form").onsubmit = async e => {
+    e.preventDefault();
+    const err = $("p.bad");
+    try {
+      const got = await call("/api/sign-in", { method: "POST", body: JSON.stringify({ key: $("[name=key]").value.trim() }) });
+      localStorage.setItem("bleet", token = got.token);
+      inside = true;
+      start();
+    } catch (x) { err.textContent = x.message; err.hidden = false; }
+  };
+}
+
+document.addEventListener("click", e => {
+  const b = e.target.closest("[data-do]");
+  if (!b) return;
+  if (b.dataset.do === "veil") uncover(b);
+  if (b.dataset.do === "range") {
+    localStorage.setItem("bleet-range", range = b.dataset.v);
+    document.querySelectorAll("[data-do=range]").forEach(x => x.setAttribute("aria-pressed", x === b));
+    loadPast();
+  }
+});
+
+start();
+</script>
+</body>
+</html>
+"###

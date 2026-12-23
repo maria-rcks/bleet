@@ -1,0 +1,17 @@
+# ~/.config/systemd/user/bleet.service, for a user with lingering on.
+[Unit]
+Description=bleet
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=%h/bin/bleet serve
+Restart=always
+RestartSec=2
+# The agent makes control groups for its jobs below its own.
+Delegate=yes
+DelegateSubgroup=agent
+# Jobs go on while the agent restarts.
+KillMode=process
+
+[Install]
+WantedBy=default.target

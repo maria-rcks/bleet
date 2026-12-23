@@ -29,7 +29,7 @@ fn is_id(s: str) -> bool { s.len() == 10 && std.bytes.of_str(s).view_of().all({ 
 
 /// Only the reasons the agent itself writes.
 fn reason(s: str) -> str {
-    for start in ["ran out of the ", "its output was cut", "it went down while the job ran"] { if s.starts_with(start) { return s.clone() } }
+    for start in ["ran out of the ", "printed more than could be kept", "it went down while the job ran"] { if s.starts_with(start) { return s.clone() } }
     ""
 }
 
