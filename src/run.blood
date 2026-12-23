@@ -73,7 +73,7 @@ priv struct Run {
     early: Vec<bleet.wire.Message>,
 }
 
-pub fn run(move o: Options) -> u8 needs { std.sys.Host, bleet.sys.C, mutual.Native } fails { bleet.sys.Trouble } {
+pub fn run(move o: Options) -> u8 needs { std.tasks.Tasks, std.sys.Host, bleet.sys.C, mutual.Native } fails { bleet.sys.Trouble } {
     let cfg = bleet.config.read()?
     let lib = bleet.config.library()?
     let me = bleet.config.me(cfg, lib)?
