@@ -2,7 +2,7 @@
 namespace bleet.run
 
 pub struct Options {
-    pub cores: u64, pub memory_mb: u64, pub on: str, pub with: Vec<str>, pub back: Vec<str>, pub env: Vec<str>,
+    pub cores: u64, pub memory_mb: u64, pub on: str, pub name: str, pub with: Vec<str>, pub back: Vec<str>, pub env: Vec<str>,
     pub stdin: bool, pub again: bool, pub quiet: bool, pub argv: Vec<str>,
 }
 
@@ -65,15 +65,17 @@ priv struct Try { at: u64, w: bleet.wire.Wire, stage: Stage, offer: Option<bleet
 
 /// The whole of one `bleet run`.
 priv struct Run {
-    cfg: bleet.config.Config, me: bleet.config.Self_, o: Options, root: str, at: str, folder: str,
+    cfg: bleet.config.Config, me: bleet.config.Self_, circle: mutual.Circle, o: Options, root: str, at: str, folder: str,
     list: bleet.files.Listing, net: Net, watcher_fd: i32, struck: u64, last_signal: u64, refused: Vec<str>,
     /// What came in one breath with the word that the job started.
     early: Vec<bleet.wire.Message>,
 }
 
-pub fn run(move o: Options) -> u8 needs { std.sys.Host, bleet.sys.C } fails { bleet.sys.Trouble } {
+pub fn run(move o: Options) -> u8 needs { std.sys.Host, bleet.sys.C, mutual.Native } fails { bleet.sys.Trouble } {
     let cfg = bleet.config.read()?
-    let me = bleet.config.me(cfg)?
+    let lib = bleet.config.library()?
+    let me = bleet.config.me(cfg, lib)?
+    let circle = cfg.circle(lib, me.secret)?
     std.sys.Process.ignore_sigpipe()
     let cwd = std.sys.Fs.resolve(".") catch { _ => fail bleet.sys.Trouble { why: "this folder is gone" } }
     let root = bleet.files.root_of(cwd)
@@ -91,7 +93,7 @@ pub fn run(move o: Options) -> u8 needs { std.sys.Host, bleet.sys.C } fails { bl
     let signals = std.sys.Signals.open([.Int, .Term, .Hup]) catch { _ => fail bleet.sys.Trouble { why: "cannot watch for signals" } }
     defer { let _ = try signals.close() }
     let watcher_fd = if std.sys.Signals.poll_fd(signals) is .Some(fd) { fd.raw_fd() } else { -1 }
-    let r = Run { cfg, me, o, root: root.clone(), at: if cwd == root { "" } else { cwd[root.len() + 1..cwd.len()].clone() }, folder, list, net: Net.open()?, watcher_fd, struck: 0, last_signal: 0, refused: [], early: [] }
+    let r = Run { cfg, me, circle, o, root: root.clone(), at: if cwd == root { "" } else { cwd[root.len() + 1..cwd.len()].clone() }, folder, list, net: Net.open()?, watcher_fd, struck: 0, last_signal: 0, refused: [], early: [] }
     for tries in 0..5 {
         let .Some(t) = r.choose(signals)? else { return (128 + r.last_signal).to_u8() }
         let i = t.at
@@ -136,17 +138,17 @@ priv fn Run.reason(r: Run, i: u64, o: bleet.talk.Offer) -> str {
 }
 
 /// Asks everyone, and returns the best machine with room. `.None` when a signal came first.
-priv fn Run.choose(mut r: Run, signals: std.sys.SignalWatcher) -> Option<Try> needs { std.sys.Host, bleet.sys.C } fails { bleet.sys.Trouble } {
+priv fn Run.choose(mut r: Run, signals: std.sys.SignalWatcher) -> Option<Try> needs { std.sys.Host, bleet.sys.C, mutual.Native } fails { bleet.sys.Trouble } {
     let ask = bleet.talk.Ask { cores: r.o.cores, memory_mb: r.o.memory_mb, folder: r.folder.clone(), what: r.what(), bytes: r.list.bytes }
     let all: Vec<Try> = []
     let start = now()
     for i in 0..r.cfg.machines.len() {
         let m = r.cfg.machines[i]
-        if m.address.is_empty() || !r.o.on.is_empty() && r.o.on != m.name || r.refused.contains(m.name) { continue }
-        if m.take == "never" { continue }
-        all.push(Try { at: i, w: bleet.wire.dial(m.address, m.key, r.me.secret, start)?, stage: .Dialing, offer: .None, why: "", since: start })
+        if !r.o.on.is_empty() && r.o.on != m.name || r.refused.contains(m.name) { continue }
+        if !m.from.contains(r.cfg.machines[r.me.at].name) { continue }
+        all.push(Try { at: i, w: bleet.wire.dial(r.circle, m.address, m.name, start)?, stage: .Dialing, offer: .None, why: "", since: start })
     }
-    if all.is_empty() { fail bleet.sys.Trouble { why: if !r.refused.is_empty() { "no other machine can take the job" } else if r.o.on.is_empty() { "no machine takes jobs" } else { "${r.o.on} takes no jobs, or is not in the fleet" } } }
+    if all.is_empty() { fail bleet.sys.Trouble { why: if !r.refused.is_empty() { "no other machine can take the job" } else if r.o.on.is_empty() { "no machine takes jobs from this one" } else { "${r.o.on} takes no jobs from this one, or is not in the fleet" } } }
     let first: u64 = 0
     let told = false
     loop {
@@ -155,11 +157,11 @@ priv fn Run.choose(mut r: Run, signals: std.sys.SignalWatcher) -> Option<Try> ne
         for t in mut all {
             if t.stage == .Out {
                 // A machine that comes back while we wait is asked again.
-                if told && t.w.is_dead() && t0 - t.since > 5_000 { t.w = bleet.wire.dial(r.cfg.machines[t.at].address, r.cfg.machines[t.at].key, r.me.secret, t0)?; t.stage = .Dialing; t.since = t0 }
+                if told && t.w.is_dead() && t0 - t.since > 5_000 { t.w = bleet.wire.dial(r.circle, r.cfg.machines[t.at].address, r.cfg.machines[t.at].name, t0)?; t.stage = .Dialing; t.since = t0 }
                 continue
             }
             let got: Vec<bleet.wire.Message> = []
-            t.w.pump(t0, [], mut got)
+            t.w.pump(t0, r.cfg, mut got)
             if t.stage == .Dialing && t.w.is_open() { t.w.send_json(bleet.talk.ASK, ask); t.stage = .Asked }
             for m in got {
                 if m.kind == bleet.talk.OFFER { if (try std.json.decode_bytes<bleet.talk.Offer>(m.body)) is .Ok(o) { t.offer = .Some(o); t.stage = .Offered; if first == 0 { first = t0 } } }
@@ -207,7 +209,7 @@ priv fn Run.choose(mut r: Run, signals: std.sys.SignalWatcher) -> Option<Try> ne
     .Some(all.swap_remove(best) ?? fail bleet.sys.Trouble { why: "nothing to choose from" })
 }
 
-priv fn Run.what(r: Run) -> str { program(r.o.argv) }
+priv fn Run.what(r: Run) -> str { if r.o.name.is_empty() { program(r.o.argv) } else { r.o.name.clone() } }
 
 /// The program a command starts, for others to see. A line that begins like a script is one.
 fn program(argv: Vec<str>) -> str {
@@ -229,7 +231,7 @@ test "a job is called by its program, and a script is a script" {
 priv enum Handed { Started, Struck, Failed { why: str } }
 
 /// Sends the folder and starts the command.
-priv fn Run.hand_over(mut r: Run, mut w: bleet.wire.Wire, id: str, signals: std.sys.SignalWatcher) -> Handed needs { std.sys.Host, bleet.sys.C } {
+priv fn Run.hand_over(mut r: Run, mut w: bleet.wire.Wire, id: str, signals: std.sys.SignalWatcher) -> Handed needs { std.sys.Host, bleet.sys.C, mutual.Native } {
     let env: Vec<str> = []
     for name in r.o.env { if name.contains("=") { env.push(name.clone()) } else if std.sys.Env.var(name) is .Some(v) { env.push("$name=$v") } }
     w.send_json(bleet.talk.TAKE, bleet.talk.Take { argv: r.o.argv.clone(), at: r.at.clone(), env, stdin: r.o.stdin, place: "${r.root}${if r.at.is_empty() { "" } else { "/${r.at}" }}" })
@@ -241,7 +243,7 @@ priv fn Run.hand_over(mut r: Run, mut w: bleet.wire.Wire, id: str, signals: std.
         if r.check_signals(signals) { break .Struck }
         let t = now()
         let got: Vec<bleet.wire.Message> = []
-        w.pump(t, [], mut got)
+        w.pump(t, r.cfg, mut got)
         let done: Option<Handed> = .None
         for m in got {
             if done is .Some(.Started) { r.early.push(bleet.wire.Message { kind: m.kind, body: m.body.clone() }); continue }
@@ -260,7 +262,7 @@ priv fn Run.hand_over(mut r: Run, mut w: bleet.wire.Wire, id: str, signals: std.
             let taken = std.mem.replace(mut out, .None)
             if move taken is .Some(s) {
                 if !shown && t - began > 1_000 && s.total > 1 << 20 { shown = true; say("sending ${s.total >> 20} MB") }
-                bleet.serve.push_files(mut s, mut w)
+                bleet.hands.push_files(mut s, mut w)
                 w.flush(t)
                 if s.is_done() { s.close() } else { out = .Some(s) }
             }
@@ -273,7 +275,7 @@ priv fn Run.hand_over(mut r: Run, mut w: bleet.wire.Wire, id: str, signals: std.
 }
 
 /// Prints the job's output until it ends, across lost connections. `.None` when the job was lost.
-priv fn Run.follow(mut r: Run, move w: bleet.wire.Wire, i: u64, id: str, signals: std.sys.SignalWatcher) -> Option<u8> needs { std.sys.Host, bleet.sys.C } fails { bleet.sys.Trouble } {
+priv fn Run.follow(mut r: Run, move w: bleet.wire.Wire, i: u64, id: str, signals: std.sys.SignalWatcher) -> Option<u8> needs { std.sys.Host, bleet.sys.C, mutual.Native } fails { bleet.sys.Trouble } {
     let name = r.cfg.machines[i].name.clone()
     r.struck = 0
     let v = View.new(0)
@@ -286,7 +288,7 @@ priv fn Run.follow(mut r: Run, move w: bleet.wire.Wire, i: u64, id: str, signals
         if r.check_signals(signals) {
             owed = r.last_signal
             if r.struck >= 3 {
-                last_word(mut w, bleet.talk.STOP, id, 9)
+                last_word(mut w, r.cfg, bleet.talk.STOP, id, 9)
                 say("stopped $id on $name")
                 return .Some((128 + r.last_signal).to_u8())
             }
@@ -294,7 +296,7 @@ priv fn Run.follow(mut r: Run, move w: bleet.wire.Wire, i: u64, id: str, signals
         if owed > 0 && w.is_open() { w.send_json(bleet.talk.SIGNAL, bleet.talk.Signal { id: id.clone(), number: owed }); owed = 0 }
         let got: Vec<bleet.wire.Message> = std.mem.replace(mut r.early, [])
         let was_open = w.is_open()
-        w.pump(t, [], mut got)
+        w.pump(t, r.cfg, mut got)
         if !was_open && w.is_open() {
             w.send_json(bleet.talk.ATTACH, bleet.talk.Attach { id: id.clone(), at: v.at })
             if told { say("$name is back"); told = false }
@@ -307,7 +309,7 @@ priv fn Run.follow(mut r: Run, move w: bleet.wire.Wire, i: u64, id: str, signals
                 if v.is_ahead(m.body) { w.send_json(bleet.talk.ATTACH, bleet.talk.Attach { id: id.clone(), at: v.at }); break }
                 if !v.take(m.body) {
                     // Nobody reads us any more, as when `head` has seen enough.
-                    last_word(mut w, bleet.talk.SIGNAL, id, 13)
+                    last_word(mut w, r.cfg, bleet.talk.SIGNAL, id, 13)
                     return .Some(141)
                 }
             }
@@ -334,7 +336,7 @@ priv fn Run.follow(mut r: Run, move w: bleet.wire.Wire, i: u64, id: str, signals
             }
             if !told && t - lost_at > 2_000 { told = true; say("lost $name, trying again") }
             std.sys.Clock.sleep(std.time.millis(300))
-            w = bleet.wire.dial(r.cfg.machines[i].address, r.cfg.machines[i].key, r.me.secret, t)?
+            w = bleet.wire.dial(r.circle, r.cfg.machines[i].address, name, t)?
             continue
         }
         if w.is_open() && t - w.sent > ALIVE_MS { w.send(bleet.talk.PING, "") }
@@ -347,13 +349,13 @@ priv fn Run.follow(mut r: Run, move w: bleet.wire.Wire, i: u64, id: str, signals
 
 /// Says one thing more and hangs up. A connection that is closed with something unread in it is cut
 /// at once, and what was said last gets lost, so this waits until the machine has heard it.
-priv fn last_word(mut w: bleet.wire.Wire, kind: u8, id: str, number: u64) needs { std.sys.Host, bleet.sys.C } {
+priv fn last_word(mut w: bleet.wire.Wire, cfg: bleet.config.Config, kind: u8, id: str, number: u64) needs { std.sys.Host, bleet.sys.C, mutual.Native } {
     w.send_json(kind, bleet.talk.Signal { id: id.clone(), number })
     let until = now() + 2_000
     let heard = false
     while !heard && w.is_open() && now() < until {
         let got: Vec<bleet.wire.Message> = []
-        w.pump(now(), [], mut got)
+        w.pump(now(), cfg, mut got)
         for m in got { if m.kind == bleet.talk.OK || m.kind == bleet.talk.NO { heard = true } }
         if !heard { std.sys.Clock.sleep(std.time.millis(2)) }
     }
@@ -361,7 +363,7 @@ priv fn last_word(mut w: bleet.wire.Wire, kind: u8, id: str, number: u64) needs 
 }
 
 /// Reads some of our standard input. False once it has ended.
-priv fn pass_stdin(mut w: bleet.wire.Wire) -> bool needs { bleet.sys.C, std.sys.Poll } {
+priv fn pass_stdin(mut w: bleet.wire.Wire) -> bool needs { bleet.sys.C, std.sys.Poll, mutual.Native } {
     let ready: Vec<std.sys.PollEvent> = []
     let p = std.sys.Poll.open() catch { _ => return true }
     let watched = try std.sys.Poll.register(mut p, 0, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))
@@ -411,7 +413,7 @@ pub fn View.take(mut v: View, body: [u8]) -> bool needs { bleet.sys.C } {
 }
 
 /// Brings results home. Never over a file that changed here meanwhile, and never through a link.
-priv fn Run.fetch(mut r: Run, mut w: bleet.wire.Wire, id: str, signals: std.sys.SignalWatcher) needs { std.sys.Host, bleet.sys.C } fails { bleet.sys.Trouble } {
+priv fn Run.fetch(mut r: Run, mut w: bleet.wire.Wire, id: str, signals: std.sys.SignalWatcher) needs { std.sys.Host, bleet.sys.C, mutual.Native } fails { bleet.sys.Trouble } {
     let paths = [if p == "." { p.clone() } else if r.at.is_empty() { p.clone() } else { "${r.at}/$p" } for p in r.o.back]
     for p in paths { if p != "." && !bleet.files.is_inside(p) { fail bleet.sys.Trouble { why: "--back $p is not a path inside this folder" } } }
     w.send_json(bleet.talk.BACK, bleet.talk.Back { id: id.clone(), paths: paths.clone() })
@@ -426,7 +428,7 @@ priv fn Run.fetch(mut r: Run, mut w: bleet.wire.Wire, id: str, signals: std.sys.
         if r.check_signals(signals) { let _ = try std.sys.Fs.remove_tree(staging); fail bleet.sys.Trouble { why: "stopped before the results were here. They stay on ${id}'s machine for two minutes" } }
         let t = now()
         let got: Vec<bleet.wire.Message> = []
-        w.pump(t, [], mut got)
+        w.pump(t, r.cfg, mut got)
         if !got.is_empty() { heard = t }
         for m in got {
             if m.kind == bleet.talk.NO { fail bleet.sys.Trouble { why: "the results could not be fetched: ${if (try std.json.decode_bytes<bleet.talk.Why>(m.body)) is .Ok(y) { y.why } else { "" }}" } }

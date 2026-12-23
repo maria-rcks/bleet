@@ -5,12 +5,14 @@ namespace bleet.config
 @std.Json(deny_unknown_fields)
 pub struct Machine {
     pub name: str,
-    /// Its public key, as `bleet key` prints it.
+    /// Its certificate, as `bleet key` prints it.
     pub key: str,
-    /// Where its agent listens, `address:port`. Empty for a machine that only calls others.
-    pub address: str = "",
-    /// `jobs` takes work, `never` only gives it away.
-    pub take: str = "jobs",
+    /// The one before, while a new key makes its way to every machine. Remove it to withdraw it.
+    pub old_key: str = "",
+    /// Where its agent listens, `address:port`. Calls that come from another address are not answered.
+    pub address: str,
+    /// The machines that may send it jobs. Empty: nobody, so it only gives work away.
+    pub from: Vec<str> = [],
     /// The most that all jobs together may use. 0 leaves two cores and a quarter of the memory.
     pub cores: u64 = 0,
     pub memory_gb: u64 = 0,
@@ -20,6 +22,23 @@ pub struct Machine {
     pub cost: u64 = 0,
     /// It may be off or asleep without that being a problem, as a laptop is.
     pub sleeps: bool = false,
+    /// Services it is meant to run. One of them that does not run is a warning.
+    pub services: Vec<str> = [],
+    /// A command that tells the owner something; the message is added as its last word.
+    pub alert: Vec<str> = [],
+    /// Cloud machines that this one, which has the login, may start when nobody has room.
+    pub boat: Option<Boat> = .None,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Boat {
+    /// small, default, large or xlarge.
+    pub size: str = "large",
+    /// How many at once.
+    pub most: u64 = 2,
+    /// Minutes without a job after which one is deleted.
+    pub idle_min: u64 = 10,
 }
 
 @derive(std.Json)
@@ -31,11 +50,13 @@ pub struct Config {
     /// Devices that open the page without its key: single addresses, and the names in the address bar.
     pub trusted: Vec<str> = [],
     pub trusted_hosts: Vec<str> = [],
-    /// Where jobs, their folders and the history live. Empty: `~/.local/share/bleet`.
+    /// The user that jobs run as. It must not be able to read what belongs to the agent's user.
+    pub jobs_user: str = "bleet-jobs",
+    /// Where the agent keeps logs and the history. Empty: `~/.local/share/bleet`.
     pub dir: str = "",
 }
 
-pub struct Self_ { pub at: u64, pub secret: [u8; 32], pub public: str }
+pub struct Self_ { pub at: u64, pub secret: [u8; 32], pub key: str }
 
 pub fn home() -> str needs { std.sys.Env } { std.sys.Env.var("HOME") ?? "/" }
 
@@ -45,27 +66,37 @@ pub fn folder() -> str needs { std.sys.Env } { std.sys.Env.var("BLEET_CONFIG") ?
 pub fn read() -> Config needs { std.sys.Env, std.sys.Fs } fails { bleet.sys.Trouble } {
     let path = "${folder()}/bleet.json"
     let raw = std.sys.Fs.read_text(path) catch { _ => fail bleet.sys.Trouble { why: "cannot read $path" } }
-    let c = std.json.decode<Config>(raw) catch { e => fail bleet.sys.Trouble { why: "$path is wrong: $e" } }
+    let c = parse(raw) catch { bleet.sys.Trouble { why } => fail bleet.sys.Trouble { why: "$path: $why" } }
     if c.dir.is_empty() { c.dir = "${home()}/.local/share/bleet" }
-    if c.machines.is_empty() { fail bleet.sys.Trouble { why: "$path lists no machines" } }
-    for i in 0..c.machines.len() {
-        let m = c.machines[i]
-        if !is_name(m.name) { fail bleet.sys.Trouble { why: "a machine's name is 1 to 32 letters, digits and dashes, and this is not: ${m.name}" } }
-        if key_of(m.key) is .None { fail bleet.sys.Trouble { why: "${m.name}'s key is not 64 hex digits" } }
-        if m.take != "jobs" && m.take != "never" { fail bleet.sys.Trouble { why: "${m.name}'s `take` must be jobs or never" } }
-        if !m.address.is_empty() {
-            let a = std.sys.SocketAddr.parse(m.address) catch { _ => fail bleet.sys.Trouble { why: "${m.name}'s address is not address:port" } }
-            if !is_private(a) { fail bleet.sys.Trouble { why: "${m.name}'s address is public. Use its Tailscale address" } }
-        }
-        for j in 0..i { if c.machines[j].name == m.name || c.machines[j].key == m.key { fail bleet.sys.Trouble { why: "${m.name} is listed twice" } } }
-    }
     c
 }
 
-fn is_name(s: str) -> bool {
+pub fn parse(raw: str) -> Config fails { bleet.sys.Trouble } {
+    let c = std.json.decode<Config>(raw) catch { e => fail bleet.sys.Trouble { why: "$e" } }
+    if c.machines.is_empty() { fail bleet.sys.Trouble { why: "it lists no machines" } }
+    if !is_name(c.jobs_user) { fail bleet.sys.Trouble { why: "`jobs_user` is not a user's name" } }
+    let keys: Set<str> = Set.new()
+    let names: Set<str> = Set.new()
+    for m in c.machines {
+        if !is_name(m.name) { fail bleet.sys.Trouble { why: "a machine's name is 1 to 32 letters, digits and dashes, and this is not: ${m.name}" } }
+        if !names.insert(m.name.clone()) { fail bleet.sys.Trouble { why: "${m.name} is listed twice" } }
+        for k in [m.key.clone(), m.old_key.clone()] {
+            if k.is_empty() && k != m.key { continue }
+            if der_of(k) is .None { fail bleet.sys.Trouble { why: "a key of ${m.name} is not what `bleet key` prints" } }
+            if !keys.insert(k.clone()) { fail bleet.sys.Trouble { why: "a key of ${m.name} is listed twice" } }
+        }
+        let a = std.sys.SocketAddr.parse(m.address) catch { _ => fail bleet.sys.Trouble { why: "${m.name}'s address is not address:port" } }
+        if !is_private(a) { fail bleet.sys.Trouble { why: "${m.name}'s address is public. Use its Tailscale address" } }
+        if m.boat is .Some(b) && !(b.size == "small" || b.size == "default" || b.size == "large" || b.size == "xlarge") { fail bleet.sys.Trouble { why: "${m.name}'s boat size is small, default, large or xlarge" } }
+    }
+    for m in c.machines { for f in m.from { if !names.contains(f) { fail bleet.sys.Trouble { why: "${m.name} takes jobs from $f, which is not listed" } } } }
+    c
+}
+
+pub fn is_name(s: str) -> bool {
     if s.is_empty() || s.len() > 32 { return false }
     for b in std.bytes.of_str(s) { if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-') { return false } }
-    true
+    !s.starts_with("-")
 }
 
 /// Nothing of bleet listens on, or dials, an address the internet can reach.
@@ -82,43 +113,93 @@ pub fn is_private(a: std.sys.SocketAddr) -> bool {
     }
 }
 
-pub fn key_of(hex: str) -> Option<[u8; 32]> {
-    let d = std.bytes.of_str(hex)
-    if d.len() != 64 { return .None }
+/// A listed certificate's bytes.
+pub fn der_of(key: str) -> Option<std.bytes.Bytes> {
+    if key.is_empty() || key.len() > 2000 { return .None }
+    let v = std.enc.base64_decode_vec(key, .Standard) catch { _ => return .None }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(v)
+    if out.len() < 100 { .None } else { .Some(out) }
+}
+
+/// The machine that a certificate belongs to.
+pub fn Config.name_of(c: Config, key: str) -> str {
+    if key.is_empty() { return "" }
+    for m in c.machines { if m.key == key || m.old_key == key { return m.name.clone() } }
+    ""
+}
+
+pub fn Config.at(c: Config, name: str) -> Option<u64> {
+    for i in 0..c.machines.len() { if c.machines[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// Every certificate the fleet knows, for a connection's own check.
+pub fn Config.circle(c: Config, lib: mutual.Library, secret: [u8; 32]) -> mutual.Circle needs { mutual.Native } fails { bleet.sys.Trouble } {
+    let list: Vec<std.bytes.Bytes> = []
+    for m in c.machines { for k in [m.key.clone(), m.old_key.clone()] { if der_of(k) is .Some(d) { list.push(d.clone()) } } }
+    mutual.open(lib, secret, list) ?? fail bleet.sys.Trouble { why: "OpenSSL refuses a key in the list" }
+}
+
+priv fn read_secret(path: str) -> Option<[u8; 32]> needs { std.sys.Fs, bleet.sys.C } fails { bleet.sys.Trouble } {
+    let .Some(st) = bleet.sys.look(path) else { return .None }
+    if (st.mode & 0o077) != 0 { fail bleet.sys.Trouble { why: "$path can be read by others. Run chmod 600 on it" } }
+    let d = std.bytes.of_str(bleet.sys.text(path).trim())
     let out: [u8; 32] = [0; 32]
+    if d.len() != 64 { fail bleet.sys.Trouble { why: "$path does not hold a key" } }
     for i: u64 in 0..32 {
-        let .Some(a) = std.enc.hex_nibble(d[2 * i]) else { return .None }
-        let .Some(b) = std.enc.hex_nibble(d[2 * i + 1]) else { return .None }
+        let .Some(a) = std.enc.hex_nibble(d[2 * i]) else { fail bleet.sys.Trouble { why: "$path does not hold a key" } }
+        let .Some(b) = std.enc.hex_nibble(d[2 * i + 1]) else { fail bleet.sys.Trouble { why: "$path does not hold a key" } }
         out[i] = a * 16 + b
     }
     .Some(out)
 }
 
-/// This machine's secret key, made on first use and readable by its owner alone.
-pub fn secret() -> [u8; 32] needs { std.sys.Env, std.sys.Fs, std.sys.Random, bleet.sys.C } fails { bleet.sys.Trouble } {
-    let path = "${folder()}/key"
-    if bleet.sys.look(path) is .Some(st) {
-        if (st.mode & 0o077) != 0 { fail bleet.sys.Trouble { why: "$path can be read by others. Run chmod 600 on it" } }
-        let .Some(k) = key_of(bleet.sys.text(path).trim()) else { fail bleet.sys.Trouble { why: "$path does not hold a key" } }
-        return k
-    }
+priv fn write_secret(path: str) -> [u8; 32] needs { std.sys.Env, std.sys.Fs, std.sys.Random, bleet.sys.C } fails { bleet.sys.Trouble } {
     std.sys.Fs.make_dir_all(folder()) catch { _ => fail bleet.sys.Trouble { why: "cannot make ${folder()}" } }
     let k = bleet.sys.random32()?
-    let fd = bleet.sys.C.open(bleet.sys.cpath(path), std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, 0o600) catch { _ => fail bleet.sys.Trouble { why: "cannot write $path" } }
+    let fd = bleet.sys.C.open(bleet.sys.cpath(path), std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, 0o600) catch { _ => fail bleet.sys.Trouble { why: "cannot write $path, or it is there already" } }
     let done = try bleet.sys.write_all(fd, "${std.enc.hex_str(k)}\n")
     let _ = bleet.sys.C.close(fd)
     if done is .Err(_) { fail bleet.sys.Trouble { why: "cannot write $path" } }
     k
 }
 
-pub fn public(secret: [u8; 32]) -> str { std.enc.hex_str(std.crypto.x25519_public(secret)) }
+pub fn library() -> mutual.Library needs { mutual.Native } fails { bleet.sys.Trouble } { mutual.load() ?? fail bleet.sys.Trouble { why: "there is no OpenSSL 3 on this machine" } }
 
-/// Which of the listed machines this one is.
-pub fn me(c: Config) -> Self_ needs { std.sys.Env, std.sys.Fs, std.sys.Random, bleet.sys.C } fails { bleet.sys.Trouble } {
-    let s = secret()?
-    let p = public(s)
-    for i in 0..c.machines.len() { if c.machines[i].key == p { return Self_ { at: i, secret: s, public: p } } }
-    fail bleet.sys.Trouble { why: "this machine is not in ${folder()}/bleet.json. Its key is $p" }
+pub fn certificate(l: mutual.Library, secret: [u8; 32]) -> str needs { mutual.Native } fails { bleet.sys.Trouble } {
+    let c = mutual.certificate(l, secret) ?? fail bleet.sys.Trouble { why: "OpenSSL cannot make a certificate" }
+    std.enc.base64_str(c, .Standard)
+}
+
+/// `bleet key`: this machine's certificate, with a key made on first use. With `fresh`, a second key
+/// that takes over once every machine lists it.
+pub fn show_key(fresh: bool) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random, bleet.sys.C, mutual.Native } fails { bleet.sys.Trouble } {
+    let path = if fresh { "${folder()}/key.new" } else { "${folder()}/key" }
+    let secret = read_secret(path)? ?? write_secret(path)?
+    certificate(library()?, secret)?
+}
+
+/// Which of the listed machines this one is. A new key is used as soon as the list has it.
+pub fn me(c: Config, l: mutual.Library) -> Self_ needs { std.sys.Env, std.sys.Fs, bleet.sys.C, mutual.Native } fails { bleet.sys.Trouble } {
+    let shown = ""
+    for pass in 0..2 {
+        for file in ["key.new", "key"] {
+            let .Some(secret) = read_secret("${folder()}/$file")? else { continue }
+            let key = certificate(l, secret)?
+            if file == "key" { shown = key.clone() }
+            for i in 0..c.machines.len() { if pass == 0 && c.machines[i].key == key || pass == 1 && c.machines[i].old_key == key { return Self_ { at: i, secret, key } } }
+        }
+    }
+    fail bleet.sys.Trouble { why: if shown.is_empty() { "this machine has no key yet. Run `bleet key`" } else { "this machine is not in ${folder()}/bleet.json. Its key is $shown" } }
+}
+
+/// Once the list has the new key, it is the key.
+pub fn settle_key(c: Config, l: mutual.Library) needs { std.sys.Env, std.sys.Fs, bleet.sys.C, mutual.Native } {
+    let fresh = "${folder()}/key.new"
+    let .Ok(.Some(secret)) = try read_secret(fresh) else { return }
+    let .Ok(key) = try certificate(l, secret) else { return }
+    if c.machines.any({ m => m.key == key }) { let _ = try std.sys.Fs.rename(fresh, "${folder()}/key") }
 }
 
 test "only private addresses pass" {
@@ -126,8 +207,12 @@ test "only private addresses pass" {
     for a in ["0.0.0.0:1", "8.8.8.8:1", "100.128.0.1:1", "100.63.0.1:1", "172.32.0.1:1", "11.0.0.1:1", "[::]:1", "[2a01::1]:1", "[fe80::1]:1"] { assert !is_private(std.sys.SocketAddr.parse(a)?) }
 }
 
-test "a key has one spelling and nothing else passes" {
-    let k: [u8; 32] = [171; 32]
-    assert key_of(std.enc.hex_str(k)) == .Some(k)
-    for bad in ["", "ab", "${std.enc.hex_str(k)}0", "\u{e9}", "zz"] { assert key_of(bad) is .None }
+priv fn fake(n: u8) -> str { let b: [u8; 120] = [n; 120]; std.enc.base64_str(b, .Standard) }
+
+test "a config says who may send jobs, and mistakes are named" {
+    let a = "{\"name\":\"a\",\"key\":\"${fake(1)}\",\"address\":\"100.64.0.1:7117\",\"from\":[\"b\"]}"
+    let b = "{\"name\":\"b\",\"key\":\"${fake(2)}\",\"old_key\":\"${fake(3)}\",\"address\":\"100.64.0.2:7117\"}"
+    let c = parse("{\"machines\":[$a,$b]}")?
+    assert c.machines[0].from == ["b"] && c.machines[1].from.is_empty() && c.name_of(fake(3)) == "b" && c.name_of(fake(4)) == "" && c.name_of("") == ""
+    for bad in ["{\"machines\":[$a]}", "{\"machines\":[$b,$b]}", "{\"machines\":[]}", "{\"machines\":[$b],\"typo\":1}", "{\"machines\":[{\"name\":\"x\",\"key\":\"zz\",\"address\":\"100.64.0.1:1\"}]}", "{\"machines\":[$b],\"jobs_user\":\"-u root\"}"] { assert (try parse(bad)) is .Err(_) }
 }

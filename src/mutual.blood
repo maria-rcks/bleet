@@ -1,0 +1,325 @@
+/// TLS 1.3 between machines that know each other, over the system's OpenSSL 3. Both sides show a
+/// certificate, and OpenSSL itself accepts only those on the list it was given. There is no authority,
+/// no host name and no date: a certificate is on the list or it is not, whatever the clocks say.
+///
+/// This is the server and client-certificate half that goes with `openssl.blood`. It never sees a
+/// socket: `give` it what arrived, and send what `take` returns. So it fits any event loop.
+///
+/// The manifest needs `ffi: Ffi { symbols: ["dlopen", "dlsym", "@indirect"] }`, and `main` provides
+/// `mutual.Native` inside `provide { std.Unsafe }`.
+namespace mutual
+
+priv const NAMES: [std.ffi.CStr; 45] = [
+    c"OPENSSL_init_ssl", c"TLS_method", c"SSL_CTX_new", c"SSL_CTX_free", c"SSL_CTX_ctrl",
+    c"SSL_CTX_set_options", c"SSL_CTX_set_verify", c"SSL_CTX_set_ciphersuites", c"SSL_CTX_set_num_tickets", c"SSL_CTX_get_cert_store",
+    c"SSL_CTX_get0_param", c"X509_VERIFY_PARAM_set_flags", c"SSL_CTX_use_certificate", c"SSL_CTX_use_PrivateKey", c"X509_STORE_add_cert",
+    c"SSL_new", c"SSL_free", c"SSL_set_bio", c"SSL_set_connect_state", c"SSL_set_accept_state",
+    c"SSL_do_handshake", c"SSL_read_ex", c"SSL_write_ex", c"SSL_get_error", c"SSL_get1_peer_certificate",
+    c"BIO_s_mem", c"BIO_new", c"BIO_free", c"BIO_write_ex", c"BIO_read_ex",
+    c"BIO_ctrl_pending", c"ERR_clear_error", c"OpenSSL_version_num", c"EVP_PKEY_new_raw_private_key", c"EVP_PKEY_free",
+    c"X509_new", c"X509_free", c"X509_set_version", c"ASN1_INTEGER_set", c"ASN1_TIME_set_string",
+    c"X509_set_pubkey", c"X509_NAME_add_entry_by_txt", c"X509_sign", c"i2d_X509_bio", c"d2i_X509_bio",
+]
+priv const MORE: [std.ffi.CStr; 6] = [c"X509_get_serialNumber", c"X509_getm_notBefore", c"X509_getm_notAfter", c"X509_get_subject_name", c"X509_set_issuer_name", c"EVP_PKEY_get_raw_public_key"]
+
+/// Everything foreign. A `[u8]` is passed as pointer and length; zero stands for NULL.
+@target(os: "linux", os: "macos")
+pub shareable extern service Native {
+    priv fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
+    priv fn dlsym(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    @indirect priv fn n0(fp: u64) -> u64;
+    @indirect priv fn n1(fp: u64, a: u64) -> u64;
+    @indirect priv fn n2(fp: u64, a: u64, b: u64) -> u64;
+    @indirect priv fn n3(fp: u64, a: u64, b: u64, c: u64) -> u64;
+    @indirect priv fn i1(fp: u64, a: u64) -> i32;
+    @indirect priv fn raw_public(fp: u64, key: u64, @ptr mut into: [u8], mut len: u64) -> i32;
+    @indirect priv fn i2(fp: u64, a: u64, b: u64) -> i32;
+    @indirect priv fn text(fp: u64, a: u64, @ptr s: [u8]) -> i32;
+    @indirect priv fn number(fp: u64, a: u64, v: i64) -> i32;
+    @indirect priv fn verify(fp: u64, ctx: u64, mode: i32, callback: u64);
+    @indirect priv fn ctrl(fp: u64, ctx: u64, cmd: i32, value: i64, p: u64) -> i64;
+    @indirect priv fn error(fp: u64, ssl: u64, result: i32) -> i32;
+    @indirect priv fn read(fp: u64, from: u64, mut into: [u8], mut got: u64) -> i32;
+    @indirect priv fn write(fp: u64, to: u64, from: [u8], mut put: u64) -> i32;
+    @indirect priv fn raw_key(fp: u64, kind: i32, engine: u64, key: [u8]) -> u64;
+    @indirect priv fn entry(fp: u64, name: u64, @ptr field: [u8], kind: i32, @ptr value: [u8], len: i32, at: i32, set: i32) -> i32;
+}
+
+/// The functions of an opened library.
+@derive(Copy)
+pub struct Library { priv f: [u64; 45], priv g: [u64; 6] }
+
+// Numbers from OpenSSL's headers, the same in every 3.x.
+priv const NO_ATEXIT_NO_CONFIG: u64 = 0x0008_0000 | 0x0000_0080
+priv const CTRL_SESSION_CACHE: i32 = 44
+priv const CTRL_MIN_VERSION: i32 = 123
+priv const CTRL_MAX_VERSION: i32 = 124
+priv const TLS_1_3: i64 = 0x0304
+priv const VERIFY_BOTH: i32 = 1 | 2
+/// Trust a listed certificate as it stands, and never look at its dates.
+priv const PARTIAL_CHAIN: u64 = 0x8_0000
+priv const NO_CHECK_TIME: u64 = 0x20_0000
+priv const ED25519: i32 = 1087
+priv const PLAIN_TEXT: i32 = 0x1001
+priv const WANT_READ: i32 = 2
+priv const CIPHERS: str = "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256\0"
+/// The most content of one TLS record.
+priv const RECORD: u64 = 16_384
+
+/// Opens the system's library, or `.None` when there is no OpenSSL 3 with all we need.
+pub fn load() -> Option<Library> needs { Native } {
+    let from: Vec<std.ffi.CStr> = if std.os.target() is .MacOs { [c"/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib", c"/usr/local/opt/openssl@3/lib/libssl.3.dylib"] } else { [c"libssl.so.3"] }
+    let handle: u64 = 0
+    for path in from { if handle == 0 { handle = Native.dlopen(path, 2) } }
+    if handle == 0 { return .None }
+    let l = Library { f: [0; 45], g: [0; 6] }
+    for i in 0..45 { l.f[i] = Native.dlsym(handle, NAMES[i]); if l.f[i] == 0 { return .None } }
+    for i in 0..6 { l.g[i] = Native.dlsym(handle, MORE[i]); if l.g[i] == 0 { return .None } }
+    if Native.n0(l.f[32]) >> 28 != 3 || Native.i2(l.f[0], NO_ATEXIT_NO_CONFIG, 0) != 1 { return .None }
+    .Some(l)
+}
+
+priv fn memory(l: Library) -> u64 needs { Native } { Native.n1(l.f[26], Native.n0(l.f[25])) }
+
+/// All that a memory buffer holds.
+priv fn drain(l: Library, bio: u64, mut out: std.bytes.Bytes) needs { Native } {
+    let n = Native.n1(l.f[30], bio)
+    if n == 0 { return }
+    let at = out.len()
+    out.resize(at + n, 0)
+    let got: u64 = 0
+    let _ = Native.read(l.f[29], bio, mut out.slice_mut(at, at + n), mut got)
+    out.truncate(at + got)
+}
+
+/// A machine's own key with the certificate made from it. Free it with `close`.
+@derive(Copy)
+priv struct Own { key: u64, cert: u64 }
+
+/// The certificate of the Ed25519 key `secret`. The same key always gives the same certificate, so
+/// only the key has to be kept. Its name is the start of the public key: it tells
+/// two certificates apart and says nothing about the machine.
+priv fn own(l: Library, secret: [u8; 32]) -> Option<Own> needs { Native } {
+    let key = Native.raw_key(l.f[33], ED25519, 0, secret)
+    if key == 0 { return .None }
+    let c = Native.n0(l.f[35])
+    let public: [u8; 32] = [0; 32]
+    let len: u64 = 32
+    if Native.raw_public(l.g[5], key, mut public, mut len) != 1 { let _ = Native.n1(l.f[34], key); return .None }
+    let name = std.bytes.of_str(std.enc.hex_str(public[0..16]))
+    name.push(0)
+    let who = Native.n1(l.g[3], c)
+    let ok = c != 0 && Native.number(l.f[37], c, 2) == 1 && Native.number(l.f[38], Native.n1(l.g[0], c), 1) == 1
+        && Native.text(l.f[39], Native.n1(l.g[1], c), b"20000101000000Z\0") == 1 && Native.text(l.f[39], Native.n1(l.g[2], c), b"99991231235959Z\0") == 1
+        && Native.entry(l.f[41], who, b"CN\0", PLAIN_TEXT, name, -1, -1, 0) == 1 && Native.i2(l.g[4], c, who) == 1
+        && Native.i2(l.f[40], c, key) == 1 && Native.n3(l.f[42], c, key, 0) != 0
+    if !ok {
+        if c != 0 { let _ = Native.n1(l.f[36], c) }
+        let _ = Native.n1(l.f[34], key)
+        return .None
+    }
+    .Some(Own { key, cert: c })
+}
+
+priv fn encoded(l: Library, cert: u64) -> std.bytes.Bytes needs { Native } {
+    let out = std.bytes.Bytes.new()
+    let bio = memory(l)
+    if bio == 0 { return out }
+    if Native.i2(l.f[43], bio, cert) == 1 { drain(l, bio, mut out) }
+    let _ = Native.n1(l.f[27], bio)
+    out
+}
+
+/// What the other machines need to know this one by: its certificate, in DER.
+pub fn certificate(l: Library, secret: [u8; 32]) -> Option<std.bytes.Bytes> needs { Native } {
+    let .Some(o) = own(l, secret) else { return .None }
+    let out = encoded(l, o.cert)
+    let _ = Native.n1(l.f[36], o.cert)
+    let _ = Native.n1(l.f[34], o.key)
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+/// One key and the certificates it talks to. Sessions outlive it, but the list they were checked
+/// against does not change: after a withdrawal make a new one and end the sessions of the old.
+@derive(Copy)
+pub struct Circle { priv lib: Library, priv ctx: u64 }
+
+/// `.None` when a certificate on the list cannot be read, so a damaged list never opens half way.
+pub fn open(l: Library, secret: [u8; 32], list: Vec<std.bytes.Bytes>) -> Option<Circle> needs { Native } {
+    let .Some(o) = own(l, secret) else { return .None }
+    let ctx = Native.n1(l.f[2], Native.n0(l.f[1]))
+    let ok = ctx != 0 && Native.ctrl(l.f[4], ctx, CTRL_MIN_VERSION, TLS_1_3, 0) == 1 && Native.ctrl(l.f[4], ctx, CTRL_MAX_VERSION, TLS_1_3, 0) == 1
+        && Native.text(l.f[7], ctx, std.bytes.of_str(CIPHERS)) == 1 && Native.i2(l.f[12], ctx, o.cert) == 1 && Native.i2(l.f[13], ctx, o.key) == 1
+        && Native.i2(l.f[11], Native.n1(l.f[10], ctx), PARTIAL_CHAIN | NO_CHECK_TIME) == 1
+        // No tickets and no cache: every connection proves its key anew, and nothing can be sent early.
+        && Native.i2(l.f[8], ctx, 0) == 1
+    let _ = Native.n1(l.f[36], o.cert)
+    let _ = Native.n1(l.f[34], o.key)
+    if ctx == 0 { return .None }
+    let _ = Native.ctrl(l.f[4], ctx, CTRL_SESSION_CACHE, 0, 0)
+    Native.verify(l.f[6], ctx, VERIFY_BOTH, 0)
+    let store = Native.n1(l.f[9], ctx)
+    let all = ok
+    for der in list {
+        let bio = memory(l)
+        let put: u64 = 0
+        let c: u64 = if bio != 0 && Native.write(l.f[28], bio, der, mut put) == 1 { Native.n2(l.f[44], bio, 0) } else { 0 }
+        if bio != 0 { let _ = Native.n1(l.f[27], bio) }
+        if c == 0 || Native.i2(l.f[14], store, c) != 1 { all = false }
+        if c != 0 { let _ = Native.n1(l.f[36], c) }
+    }
+    Native.n0(l.f[31])
+    if !all { let _ = Native.n1(l.f[3], ctx); return .None }
+    .Some(Circle { lib: l, ctx })
+}
+
+pub fn Circle.close(c: Circle) needs { Native } { let _ = Native.n1(c.lib.f[3], c.ctx) }
+
+/// One connection. It must be freed with `free`, once.
+@derive(Copy)
+pub struct Session { priv lib: Library, priv ssl: u64, priv rx: u64, priv out: u64, pub open: bool }
+
+@derive(Copy, Eq, Show)
+pub enum Step { Open, Waiting, Broken }
+
+/// A session that calls, or with `answer` one that was called.
+pub fn Circle.session(c: Circle, answer: bool) -> Option<Session> needs { Native } {
+    let l = c.lib
+    let ssl = Native.n1(l.f[15], c.ctx)
+    let rx = memory(l)
+    let out = memory(l)
+    if ssl == 0 || rx == 0 || out == 0 {
+        if ssl != 0 { let _ = Native.n1(l.f[16], ssl) }
+        if rx != 0 { let _ = Native.n1(l.f[27], rx) }
+        if out != 0 { let _ = Native.n1(l.f[27], out) }
+        return .None
+    }
+    let _ = Native.n3(l.f[17], ssl, rx, out)
+    let _ = Native.n1(if answer { l.f[19] } else { l.f[18] }, ssl)
+    .Some(Session { lib: l, ssl, rx, out, open: false })
+}
+
+pub fn Session.free(s: Session) needs { Native } { let _ = Native.n1(s.lib.f[16], s.ssl) }
+
+/// Hands over bytes that arrived.
+pub fn Session.give(s: Session, bytes: [u8]) -> bool needs { Native } {
+    let put: u64 = 0
+    bytes.len == 0 || Native.write(s.lib.f[28], s.rx, bytes, mut put) == 1 && put == bytes.len
+}
+
+/// Adds what has to be sent to `tx`.
+pub fn Session.take(s: Session, mut tx: std.bytes.Bytes) needs { Native } { drain(s.lib, s.out, mut tx) }
+
+/// Moves the handshake on with what has arrived. After `Broken` there may still be an alert to `take`.
+pub fn Session.shake(mut s: Session) -> Step needs { Native } {
+    let _ = Native.n0(s.lib.f[31])
+    let r = Native.i1(s.lib.f[20], s.ssl)
+    if r == 1 { s.open = true; return .Open }
+    if Native.error(s.lib.f[23], s.ssl, r) == WANT_READ { .Waiting } else { .Broken }
+}
+
+/// The certificate the other side proved to own, in DER. Empty before the session is open.
+pub fn Session.who(s: Session) -> std.bytes.Bytes needs { Native } {
+    let c = if s.open { Native.n1(s.lib.f[24], s.ssl) } else { 0 }
+    if c == 0 { return std.bytes.Bytes.new() }
+    let out = encoded(s.lib, c)
+    let _ = Native.n1(s.lib.f[36], c)
+    out
+}
+
+/// Adds the content of at most one record. `Open` says there may be more, `Waiting` that there is not.
+pub fn Session.read(s: Session, mut into: std.bytes.Bytes) -> Step needs { Native } {
+    let mark = into.len()
+    into.resize(mark + RECORD, 0)
+    let got: u64 = 0
+    let _ = Native.n0(s.lib.f[31])
+    let r = Native.read(s.lib.f[21], s.ssl, mut into.slice_mut(mark, mark + RECORD), mut got)
+    into.truncate(mark + if r == 1 { got } else { 0 })
+    if r == 1 { return .Open }
+    // Its peer saying goodbye ends a session like a fault does: nothing more can come.
+    if Native.error(s.lib.f[23], s.ssl, r) == WANT_READ { .Waiting } else { .Broken }
+}
+
+/// Encrypts all of `plain`. False when the session is over.
+pub fn Session.write(s: Session, plain: [u8]) -> bool needs { Native } {
+    if plain.len == 0 { return true }
+    let put: u64 = 0
+    let _ = Native.n0(s.lib.f[31])
+    Native.write(s.lib.f[22], s.ssl, plain, mut put) == 1 && put == plain.len
+}
+
+/// Runs both ends in memory until neither has anything to say.
+priv fn meet(a: Circle, b: Circle) -> Option<(Session, Session, Step, Step)> needs { Native } {
+    let .Some(x) = a.session(false) else { return .None }
+    let .Some(y) = b.session(true) else { return .None }
+    let sx: Step = .Waiting
+    let sy: Step = .Waiting
+    for _ in 0..6 {
+        let wire = std.bytes.Bytes.new()
+        if sx == .Waiting { sx = x.shake() }
+        x.take(mut wire)
+        let _ = y.give(wire)
+        wire.clear()
+        if sy == .Waiting { sy = y.shake() }
+        y.take(mut wire)
+        let _ = x.give(wire)
+    }
+    .Some((x, y, sx, sy))
+}
+
+test "two listed machines talk, and each knows who the other is" {
+    provide { std.Unsafe } { provide { Native } {
+        let .Some(l) = load() else { assert false; return }
+        let ka: [u8; 32] = [7; 32]
+        let kb: [u8; 32] = [9; 32]
+        let .Some(ca) = certificate(l, ka) else { assert false; return }
+        let .Some(cb) = certificate(l, kb) else { assert false; return }
+        let .Some(again) = certificate(l, ka) else { assert false; return }
+        assert ca.view_of() == again.view_of() && ca.view_of() != cb.view_of() && ca.len() < 400
+        let .Some(a) = open(l, ka, [cb.clone()]) else { assert false; return }
+        let .Some(b) = open(l, kb, [ca.clone()]) else { assert false; return }
+        let .Some(m) = meet(a, b) else { assert false; return }
+        let (x, y, sx, sy) = m
+        assert sx == .Open && sy == .Open && x.who().view_of() == cb.view_of() && y.who().view_of() == ca.view_of()
+        let long = std.bytes.Bytes.new()
+        for i in 0..100000 { long.push_byte((i % 251).to_u8()) }
+        assert x.write(long)
+        let wire = std.bytes.Bytes.new()
+        x.take(mut wire)
+        assert std.bytes.find(wire, 0, wire.len(), long.view_of()[0..32]) == wire.len() && y.give(wire)
+        let got = std.bytes.Bytes.new()
+        while y.read(mut got) == .Open {}
+        assert got.view_of() == long.view_of()
+        // The same bytes a second time are not the next ones, so they end the session.
+        assert y.give(wire) && y.read(mut got) == .Broken
+        x.free()
+        y.free()
+        a.close()
+        b.close()
+    } }
+}
+
+test "a machine off the list is refused on either side, and a damaged list opens nothing" {
+    provide { std.Unsafe } { provide { Native } {
+        let .Some(l) = load() else { assert false; return }
+        let ka: [u8; 32] = [7; 32]
+        let kb: [u8; 32] = [9; 32]
+        let .Some(ca) = certificate(l, ka) else { assert false; return }
+        let .Some(cb) = certificate(l, kb) else { assert false; return }
+        for case in 0..3 {
+            let .Some(a) = open(l, ka, if case == 1 { [] } else { [cb.clone()] }) else { assert false; return }
+            let .Some(b) = open(l, kb, if case == 0 { [] } else if case == 2 { [cb.clone()] } else { [ca.clone()] }) else { assert false; return }
+            let .Some(m) = meet(a, b) else { assert false; return }
+            let (x, y, _, sy) = m
+            assert sy == .Broken || case == 1 && sy != .Open
+            assert y.who().is_empty()
+            x.free()
+            y.free()
+            a.close()
+            b.close()
+        }
+        let junk = std.bytes.Bytes.new()
+        junk.push_str("not a certificate")
+        assert open(l, ka, [cb.clone(), junk]) is .None
+    } }
+}

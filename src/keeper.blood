@@ -7,6 +7,8 @@ namespace bleet.keeper
 pub struct Spec {
     pub id: str, pub from: str, pub argv: Vec<str>, pub cwd: str, pub env: Vec<str>, pub group: str, pub stdin: bool = false,
     pub cores: u64, pub memory_mb: u64, pub what: str, pub line: str, pub place: str, pub work: str, pub boot: str,
+    /// The user it runs as, and the folder it has.
+    pub user: str, pub at: str = "",
 }
 
 /// The log is a row of records: 1 or 2 for the stream, four bytes of length, the bytes.
@@ -73,11 +75,16 @@ priv fn Log.add(mut l: Log, stream: u8, data: [u8]) needs { bleet.sys.C, std.sys
 priv fn watch(dir: str, spec: Spec, log: i32) -> Note needs { std.sys.Host, bleet.sys.C } {
     let me = std.sys.Process.self_path() catch { _ => return say(log, "cannot find myself") }
     let cmd = std.sys.command(me)
-    for a in ["__enter", spec.group.clone(), spec.cwd.clone()] { std.sys.arg(mut cmd, a) }
-    for a in spec.argv { std.sys.arg(mut cmd, a) }
+    // Only the names of variables go on the command line, where any user of the machine can read them.
+    let names: Vec<str> = ["BLEET_JOB"]
     let env: Vec<str> = ["BLEET_JOB=${spec.id}"]
-    for name in ["HOME", "USER", "LOGNAME", "PATH", "LANG", "TMPDIR", "XDG_RUNTIME_DIR", "SHELL"] { if std.sys.Env.var(name) is .Some(v) { env.push("$name=$v") } }
-    for e in spec.env { env.push(e.clone()) }
+    for name in ["PATH", "LANG"] { if std.sys.Env.var(name) is .Some(v) { env.push("$name=$v") } }
+    for e in spec.env {
+        let name = e[0..std.bytes.find_byte(e, 0, e.len(), '=')].clone()
+        if bleet.config.is_name(name.replace("_", "-")) { names.push(name); env.push(e.clone()) }
+    }
+    for a in ["__enter", spec.group.clone(), spec.user.clone(), std.text.join(names, ","), spec.cwd.clone()] { std.sys.arg(mut cmd, a) }
+    for a in spec.argv { std.sys.arg(mut cmd, a) }
     cmd.env = .Some(move env)
     let options = std.sys.SpawnOptions { stdin: if spec.stdin { .Pipe } else { .Null }, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
     let child = std.sys.spawn_io(cmd, options) catch { std.sys.IoError { .. } => return say(log, "cannot start the command") }
@@ -134,23 +141,50 @@ priv fn feed(dir: str, from: u64, mut child: std.sys.IoChild) -> (u64, bool) nee
     (took, false)
 }
 
-/// `bleet __enter <group> <folder> <command>...`: becomes the command inside its limits.
+/// `bleet __enter <group> <user> <names of variables> <folder> <command>...`: goes inside the job's
+/// limits, and from there becomes the jobs' own user.
 pub fn enter(args: Vec<str>) -> u8 needs { std.sys.Host, bleet.sys.C, std.sys.ProcSys } {
-    if args.len() < 3 { return 125 }
+    if args.len() < 5 { return 125 }
     let fd = bleet.sys.C.open(bleet.sys.cpath("${args[0]}/cgroup.procs"), std.os.O_WRONLY | std.os.O_CLOEXEC, 0) catch { _ => -1 }
     // Outside its limits it does not run at all.
     if fd < 0 || (try bleet.sys.C.write(fd, "0")) is .Err(_) { std.sys.Stdio.eprintln("bleet: cannot enter the job's limits"); return 125 }
     let _ = bleet.sys.C.close(fd)
     let _ = bleet.sys.C.nice(10)
-    if bleet.sys.C.chdir(bleet.sys.cpath(args[1])) != 0 { std.sys.Stdio.eprintln("bleet: the job's folder is gone"); return 125 }
-    // A login shell sets up the owner's PATH. One word with spaces is a line for the shell itself.
+    let me = std.sys.Process.self_path() ?? ""
+    let argv: Vec<str> = ["sudo", "-n", "-H", "-u", args[1].clone(), "--preserve-env=${args[2]}", me, "__as"]
+    for i in 3..args.len() { argv.push(args[i].clone()) }
+    let env = std.sys.EnvMap.from_entries_in(.Exact, std.sys.Env.vars_bytes()) ?? std.sys.EnvMap.empty()
+    let _ = try std.sys.exec_replace(sudo(), argv, env)
+    std.sys.Stdio.eprintln("bleet: there is no sudo")
+    125
+}
+
+/// NixOS keeps programs with rights of their own in one place, the others in another.
+pub fn sudo() -> str needs { std.sys.Fs } { if std.sys.Fs.exists("/run/wrappers/bin/sudo") ?? false { "/run/wrappers/bin/sudo" } else { "/usr/bin/sudo" } }
+
+/// `bleet __as <folder> <command>...`, already as the jobs' user: becomes the command.
+pub fn become(args: Vec<str>) -> u8 needs { std.sys.Host, bleet.sys.C, std.sys.ProcSys } {
+    if args.len() < 2 { return 125 }
+    let _ = try std.sys.Fs.make_dir_all(args[0])
+    if bleet.sys.C.chdir(bleet.sys.cpath(args[0])) != 0 { std.sys.Stdio.eprintln("bleet: the job's folder is gone"); return 125 }
+    // A login shell sets up the user's PATH. One word with spaces is a line for the shell itself.
     let argv: Vec<str> = ["sh", "-lc"]
-    if args.len() == 3 && args[2].contains(" ") { argv.push(args[2].clone()) } else {
+    if args.len() == 2 && args[1].contains(" ") { argv.push(args[1].clone()) } else {
         argv.push("exec \"$$@\"")
         argv.push("sh")
-        for i in 2..args.len() { argv.push(args[i].clone()) }
+        for i in 1..args.len() { argv.push(args[i].clone()) }
     }
-    let _ = try std.sys.exec_replace("/bin/sh", argv, std.sys.EnvMap.from_entries_in(.Exact, std.sys.Env.vars_bytes()) ?? std.sys.EnvMap.empty())
+    let env = std.sys.EnvMap.from_entries_in(.Exact, [e.clone() for e in std.sys.Env.vars_bytes() if !std.text.from_utf8_lossy(e.key).starts_with("SUDO_")]) ?? std.sys.EnvMap.empty()
+    let _ = try std.sys.exec_replace("/bin/sh", argv, env)
     std.sys.Stdio.eprintln("bleet: cannot start a shell")
     127
+}
+
+/// `bleet __signal <group of processes> <number>`, as the jobs' user, who alone may signal them.
+pub fn signal(args: Vec<str>) -> u8 needs { bleet.sys.C } {
+    if args.len() != 2 { return 125 }
+    let group = std.num.parse_u64(args[0]) ?? 0
+    let number = std.num.parse_u64(args[1]) ?? 0
+    if group < 2 || group > 1 << 30 || number == 0 || number > 64 { return 125 }
+    if bleet.sys.C.kill(-(group.to_i32()), number.to_i32()) == 0 { 0 } else { 1 }
 }

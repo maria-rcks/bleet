@@ -1,0 +1,450 @@
+/// The agent's jobs: who gets room, how one starts, and how it ends.
+namespace bleet.serve
+
+fn Serve.measure_jobs(mut s: Serve, ms: u64) needs { std.sys.Fs } {
+    for j in 0..s.jobs.len() {
+        if s.jobs[j].stage != .Running { continue }
+        let (us, bytes) = s.groups.used(s.jobs[j].spec.id)
+        if ms > 0 { s.jobs[j].cpu = us.saturating_sub(s.jobs[j].cpu_us) / ms }
+        s.jobs[j].cpu_us = us
+        s.jobs[j].mb = bytes >> 20
+    }
+}
+
+fn Serve.job_state(s: Serve, j: u64) -> bleet.talk.Job {
+    let x = s.jobs[j]
+    let end = x.end ?? bleet.talk.End { code: 0 }
+    bleet.talk.Job {
+        id: x.spec.id.clone(), from: x.spec.from.clone(), what: x.spec.what.clone(), cores: x.spec.cores, memory_mb: x.spec.memory_mb,
+        state: match x.stage { .Held | .Sending => "sending", .Running => "running", .Done => if end.lost { "lost" } else if end.code == 0 { "done" } else { "failed" } },
+        age_ms: s.now - x.since, cpu: x.cpu, mb: x.mb, code: end.code, why: end.why, line: x.spec.line.clone(), place: x.spec.place.clone(),
+    }
+}
+
+fn Serve.find(s: Serve, id: str) -> Option<u64> {
+    if id.is_empty() { return .None }
+    for i in 0..s.jobs.len() { if s.jobs[i].spec.id == id { return .Some(i) } }
+    .None
+}
+
+/// Whether `who` may look at a job or stop it: who sent it, and who may send jobs here at all.
+priv fn Serve.may_touch(s: Serve, who: str, j: u64) -> bool { s.may_send(who) || s.jobs[j].spec.from == who }
+
+/// Takes a job that never started off the table.
+fn Serve.forget(mut s: Serve, j: u64) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    let h = s.jobs[j].hands
+    let _ = s.groups.remove(s.jobs[j].spec.id)
+    let _ = s.jobs.remove(j) ?? return
+    if h != NONE { s.drop_conn(h) }
+}
+
+fn Serve.room(s: Serve) -> bleet.room.Room needs { bleet.sys.C, std.sys.Fs } {
+    let m = s.mine()
+    let cores = s.state.cores
+    let given: u64 = 0
+    let mb: u64 = 0
+    for j in s.jobs { if j.stage != .Done { given += j.spec.cores; mb += j.spec.memory_mb } }
+    let home = bleet.sys.home_of(s.cfg.jobs_user)
+    bleet.room.Room {
+        cores: cores * 1000, others: s.others, steal: s.steal, given_cores: given * 1000, given_mb: mb,
+        limit_cores: 1000 * std.num.min(if m.cores > 0 { m.cores } else { std.num.max(cores.saturating_sub(2), 1) }, cores),
+        memory: s.state.memory_mb, used: s.state.used_mb, jobs_used: s.state.jobs_mb,
+        limit_mb: std.num.min(if m.memory_gb > 0 { m.memory_gb * 1024 } else { s.state.memory_mb * 3 / 4 }, s.state.memory_mb),
+        disk_free: (bleet.sys.disk(if home.is_empty() { s.cfg.dir } else { home }) ?? (0, 0)).1 >> 20, spare: s.kept.len() > s.busy_places().len(), min_free: m.min_free_gb * 1024, wait_memory: s.state.wait_memory,
+    }
+}
+
+/// Folders that jobs have now.
+priv fn Serve.busy_places(s: Serve) -> Vec<str> { [j.spec.at.clone() for j in s.jobs if !j.spec.at.is_empty() && (j.stage != .Done || j.free_at > 0)] }
+
+/// Gives room to whoever waits, in the order they asked.
+fn Serve.offer(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    let line: Vec<(u64, u64)> = []
+    for i in 0..s.conns.len() { if s.conns[i].ask is .Some(_) && s.conns[i].job.is_empty() && s.conns[i].w.is_open() { line.push((s.conns[i].asked, i)) } }
+    if line.is_empty() { return }
+    line.sort_by { a, b => a.0.cmp(b.0) }
+    let r = s.room()
+    let held_up = false
+    for q in line {
+        let i = q.1
+        let .Some(ask) = s.conns[i].ask.clone() else { continue }
+        let who = s.conns[i].w.who.clone()
+        let verdict: bleet.room.Verdict = if !s.state.takes { .Never { why: s.state.why_not.clone() } } else if !s.may_send(who) { .Never { why: "it takes no jobs from $who" } } else { r.judge(ask.cores, ask.memory_mb, ask.bytes >> 20) }
+        match verdict {
+            .Never { why } => { s.conns[i].ask = .None; s.conns[i].w.send_json(bleet.talk.NO, bleet.talk.Why { why }) },
+            .Later { why } => { held_up = true; if r.disk_free < r.min_free + (ask.bytes >> 20) { s.crowded = true }; s.keep_waiting(i, why) },
+            .Fits => {
+                if held_up { s.keep_waiting(i, "others wait for it already"); continue }
+                s.hold(i, ask, r)
+                // The next one is judged with this room gone.
+                r = s.room()
+            },
+        }
+    }
+}
+
+priv fn Serve.keep_waiting(mut s: Serve, i: u64, why: str) needs { mutual.Native } {
+    if s.conns[i].told { return }
+    s.conns[i].told = true
+    s.conns[i].w.send_json(bleet.talk.WAIT, bleet.talk.Why { why: why.clone() })
+}
+
+priv fn Serve.hold(mut s: Serve, i: u64, ask: bleet.talk.Ask, r: bleet.room.Room) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    let .Ok(raw) = try bleet.sys.random32() else { return }
+    let id = std.enc.hex_str(raw[0..5])
+    let from = s.conns[i].w.who.clone()
+    let work = "$from-${bleet.talk.plain_name(ask.folder)}"
+    let known = s.kept.any({ k => k.starts_with("$work.") })
+    let spec = bleet.keeper.Spec {
+        id: id.clone(), from, argv: [], cwd: "", env: [], group: s.groups.of(id), cores: ask.cores, memory_mb: ask.memory_mb,
+        what: bleet.talk.plain_title(ask.what), line: "", place: "", work, boot: s.boot.clone(), user: s.cfg.jobs_user.clone(),
+    }
+    s.jobs.push(Job { spec, stage: .Held, since: s.now, moved: s.now, end: .None, cpu: 0, mb: 0, cpu_us: 0, pid: 0, hands: NONE, free_at: 0, done_wall: 0 })
+    s.conns[i].job = id.clone()
+    s.conns[i].w.send_json(bleet.talk.OFFER, bleet.talk.Offer { id, known, busy: s.others / std.num.max(s.state.cores, 1), cores_free: r.cores_left() / 1000, memory_free_mb: r.memory_left() })
+}
+
+fn Serve.refuse(mut s: Serve, i: u64, why: str) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    if s.find(s.conns[i].job) is .Some(j) { if s.jobs[j].stage == .Held || s.jobs[j].stage == .Sending { s.forget(j) } }
+    s.conns[i].job = ""
+    s.conns[i].pair = NONE
+    s.conns[i].w.send_json(bleet.talk.NO, bleet.talk.Why { why: why.clone() })
+}
+
+/// The connection of whoever sent a job, or follows it.
+priv fn Serve.caller_of(s: Serve, id: str) -> Option<u64> {
+    for i in 0..s.conns.len() { if s.conns[i].w.fd >= 0 && s.conns[i].role == .Called && s.conns[i].job == id { return .Some(i) } }
+    .None
+}
+
+/// Somebody who had or followed a job hung up.
+fn Serve.caller_gone(mut s: Serve, id: str, ended: bool) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    let .Some(j) = s.find(id) else { return }
+    if s.jobs[j].stage == .Held || s.jobs[j].stage == .Sending { s.forget(j) } else if ended && s.jobs[j].stage == .Done { s.jobs[j].free_at = s.now }
+}
+
+/// Starts the process that alone touches a job's files.
+priv fn Serve.start_hands(mut s: Serve, role: Role) -> Option<u64> needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    let argv: Vec<str> = [bleet.keeper.sudo(), "-n", "-H", "-u", s.cfg.jobs_user.clone(), s.self_path.clone(), "__hands"]
+    let .Some(started) = bleet.sys.start_talking(argv) else { return .None }
+    let w = bleet.wire.plain(started.1, "hands", s.now)
+    .Some(s.add(move w, role))
+}
+
+/// Gives a job its helper, and the helper its folder.
+priv fn Serve.need_hands(mut s: Serve, j: u64) -> Option<u64> needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    if s.jobs[j].hands != NONE { return .Some(s.jobs[j].hands) }
+    let .Some(h) = s.start_hands(.Hands) else { return .None }
+    s.conns[h].job = s.jobs[j].spec.id.clone()
+    s.jobs[j].hands = h
+    let at = s.jobs[j].spec.at.clone()
+    let busy = if at.is_empty() { s.busy_places() } else { [] }
+    s.conns[h].w.send_json(bleet.talk.WORK, bleet.hands.Work { name: s.jobs[j].spec.work.clone(), busy, at })
+    .Some(h)
+}
+
+/// A job's helper is gone, asked for or not.
+fn Serve.hands_gone(mut s: Serve, id: str) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    let .Some(j) = s.find(id) else { return }
+    s.jobs[j].hands = NONE
+    if s.jobs[j].stage == .Sending { if s.caller_of(id) is .Some(i) { s.refuse(i, "the user ${s.cfg.jobs_user} cannot work there") } else { s.forget(j) } }
+}
+
+fn Serve.hear_caller(mut s: Serve, i: u64, m: bleet.wire.Message) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    let body = m.body.view_of()
+    if m.kind == bleet.talk.ASK { s.hear_ask(i, body) }
+    else if m.kind == bleet.talk.TAKE { s.hear_take(i, body) }
+    else if m.kind == bleet.talk.FILES || m.kind == bleet.talk.DATA || m.kind == bleet.talk.ZDATA || m.kind == bleet.talk.WANT { s.pass_on(i, m) }
+    else if m.kind == bleet.talk.BACK { s.hear_back(i, m) }
+    else if m.kind == bleet.talk.STDIN || m.kind == bleet.talk.STDIN_END { s.hear_stdin(i, body, m.kind == bleet.talk.STDIN_END) }
+    else if m.kind == bleet.talk.ATTACH { s.hear_attach(i, body) }
+    else if m.kind == bleet.talk.SIGNAL { s.hear_signal(i, body) }
+    else if m.kind == bleet.talk.STOP { s.hear_stop(i, body) }
+}
+
+/// Files go straight to the helper. The agent does not look into them.
+priv fn Serve.pass_on(mut s: Serve, i: u64, m: bleet.wire.Message) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    let .Some(j) = s.find(s.conns[i].job) else { return }
+    let h = s.jobs[j].hands
+    // Files may only come before the command starts, and requests for results only after it ended.
+    let right = if m.kind == bleet.talk.WANT { s.jobs[j].stage == .Done } else { s.jobs[j].stage == .Sending }
+    if h == NONE || !right { return }
+    s.jobs[j].moved = s.now
+    if s.jobs[j].free_at > 0 { s.jobs[j].free_at = s.now + FETCH_MS }
+    s.conns[h].w.send(m.kind, m.body)
+    s.conns[h].w.flush(s.now)
+}
+
+priv fn Serve.hear_ask(mut s: Serve, i: u64, body: [u8]) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    let .Ok(ask) = try std.json.decode_bytes<bleet.talk.Ask>(body) else { return }
+    if !s.conns[i].job.is_empty() || s.conns[i].ask is .Some(_) { return }
+    s.conns[i].ask = .Some(ask)
+    s.conns[i].asked = s.now
+    s.conns[i].told = false
+}
+
+priv fn Serve.hear_take(mut s: Serve, i: u64, body: [u8]) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    let .Ok(t) = try std.json.decode_bytes<bleet.talk.Take>(body) else { return }
+    let .Some(j) = s.find(s.conns[i].job) else { return }
+    if s.jobs[j].stage != .Held { return }
+    if t.argv.is_empty() || !t.at.is_empty() && !bleet.files.is_inside(t.at) { s.refuse(i, "a broken request"); return }
+    s.jobs[j].stage = .Sending
+    s.jobs[j].moved = s.now
+    s.jobs[j].spec.argv = t.argv.clone()
+    s.jobs[j].spec.cwd = t.at.clone()
+    s.jobs[j].spec.env = [e.clone() for e in t.env if e.contains("=") && !e.starts_with("=")]
+    s.jobs[j].spec.stdin = t.stdin
+    s.jobs[j].spec.line = std.text.join(t.argv, " ")
+    s.jobs[j].spec.place = t.place.clone()
+    let .Some(h) = s.need_hands(j) else { s.refuse(i, "the user ${s.cfg.jobs_user} is not set up"); return }
+    s.join(i, h)
+}
+
+fn Serve.hear_hands(mut s: Serve, h: u64, m: bleet.wire.Message) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    let id = s.conns[h].job.clone()
+    let .Some(j) = s.find(id) else { return }
+    s.jobs[j].moved = s.now
+    if m.kind == bleet.talk.WORK {
+        if (try std.json.decode_bytes<bleet.hands.Place>(m.body)) is .Ok(p) { s.jobs[j].spec.at = p.at.clone() }
+        return
+    }
+    let caller = s.caller_of(id)
+    if m.kind == bleet.talk.READY {
+        if s.jobs[j].stage != .Sending { return }
+        let .Ok(p) = try std.json.decode_bytes<bleet.hands.Place>(m.body) else { return }
+        if caller is .Some(i) { s.start(i, j, p.at) }
+        return
+    }
+    let .Some(i) = caller else { return }
+    if m.kind == bleet.talk.NO && s.jobs[j].stage == .Sending {
+        let why = if (try std.json.decode_bytes<bleet.talk.Why>(m.body)) is .Ok(y) { y.why } else { "" }
+        s.refuse(i, why)
+        return
+    }
+    if m.kind == bleet.talk.WANT || m.kind == bleet.talk.FILES || m.kind == bleet.talk.DATA || m.kind == bleet.talk.ZDATA || m.kind == bleet.talk.NO {
+        if s.jobs[j].free_at > 0 { s.jobs[j].free_at = s.now + FETCH_MS }
+        s.conns[i].w.send(m.kind, m.body)
+        s.conns[i].w.flush(s.now)
+    }
+}
+
+priv fn Serve.hear_stdin(mut s: Serve, i: u64, body: [u8], last: bool) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    let .Some(j) = s.find(s.conns[i].job) else { return }
+    if !s.jobs[j].spec.stdin || s.jobs[j].stage != .Running { return }
+    let at = "${s.job_dir(j)}/stdin"
+    if last { at.push(".end") }
+    let fd = bleet.sys.C.open(bleet.sys.cpath(at), std.os.O_WRONLY | std.os.O_CREAT | std.os.O_APPEND | std.os.O_CLOEXEC, 0o600) catch { _ => return }
+    let _ = try bleet.sys.write_all(fd, body)
+    let _ = bleet.sys.C.close(fd)
+}
+
+priv fn Serve.hear_attach(mut s: Serve, i: u64, body: [u8]) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    let .Ok(a) = try std.json.decode_bytes<bleet.talk.Attach>(body) else { return }
+    let who = s.conns[i].w.who.clone()
+    if s.find(a.id) is .Some(j) && s.may_touch(who, j) && (s.jobs[j].stage == .Running || s.jobs[j].stage == .Done) {
+        s.conns[i].job = a.id.clone()
+        s.conns[i].attached = true
+        s.conns[i].ended = false
+        s.conns[i].log_at = a.at
+        if s.jobs[j].hands != NONE { s.join(i, s.jobs[j].hands) }
+    } else { s.conns[i].w.send_json(bleet.talk.END, bleet.talk.End { code: 125, lost: true, why: "it knows no such job" }) }
+}
+
+/// The files a job changed, or the ones it was asked for by name.
+priv fn Serve.hear_back(mut s: Serve, i: u64, m: bleet.wire.Message) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    let .Ok(b) = try std.json.decode_bytes<bleet.talk.Back>(m.body) else { return }
+    let who = s.conns[i].w.who.clone()
+    let j = s.find(b.id) ?? NONE
+    if j == NONE || !s.may_touch(who, j) || s.jobs[j].stage != .Done || s.jobs[j].spec.at.is_empty() || s.jobs[j].free_at == 0 { s.conns[i].w.send_json(bleet.talk.NO, bleet.talk.Why { why: "that job's folder is gone" }); return }
+    s.conns[i].job = b.id.clone()
+    s.jobs[j].free_at = s.now + FETCH_MS
+    let .Some(h) = s.need_hands(j) else { return }
+    s.join(i, h)
+    s.conns[h].w.send(m.kind, m.body)
+}
+
+priv fn Serve.hear_signal(mut s: Serve, i: u64, body: [u8]) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    let .Ok(a) = try std.json.decode_bytes<bleet.talk.Signal>(body) else { return }
+    if s.find(a.id) is .Some(j) && s.may_touch(s.conns[i].w.who, j) && a.number > 0 && a.number < 65 { s.signal(j, a.number) }
+    s.conns[i].w.send(bleet.talk.OK, "")
+}
+
+priv fn Serve.hear_stop(mut s: Serve, i: u64, body: [u8]) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    let .Ok(a) = try std.json.decode_bytes<bleet.talk.Signal>(body) else { return }
+    if s.find(a.id) is .Some(j) && s.may_touch(s.conns[i].w.who, j) && s.jobs[j].stage == .Running { s.groups.kill(a.id); s.conns[i].w.send(bleet.talk.OK, "") } else { s.conns[i].w.send_json(bleet.talk.NO, bleet.talk.Why { why: "that job is not running" }) }
+}
+
+priv fn Serve.job_dir(s: Serve, j: u64) -> str { "${s.cfg.dir}/jobs/${s.jobs[j].spec.id}" }
+
+/// Signals the command and what it started in its own process group. Only the jobs' user may.
+priv fn Serve.signal(mut s: Serve, j: u64, number: u64) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    if s.jobs[j].stage != .Running { return }
+    let id = s.jobs[j].spec.id.clone()
+    let pid = std.num.parse_u64(bleet.sys.text("${s.job_dir(j)}/pid").trim()) ?? 0
+    // The number may belong to someone else by now, unless its group still says so.
+    if pid < 2 || !bleet.sys.text("/proc/$pid/cgroup").contains("/jobs/$id") { return }
+    let cmd = std.sys.command(bleet.keeper.sudo())
+    for a in ["-n", "-u", s.cfg.jobs_user.clone(), s.self_path.clone(), "__signal", "$pid", "$number"] { std.sys.arg(mut cmd, a) }
+    let _ = start_alone(cmd)
+}
+
+/// The files are there: starts the command inside its limits.
+priv fn Serve.start(mut s: Serve, i: u64, j: u64, root: str) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    let spec = s.jobs[j].spec.clone()
+    spec.cwd = if spec.cwd.is_empty() { root.clone() } else { "$root/${spec.cwd}" }
+    s.jobs[j].spec = spec.clone()
+    let name = spec.at.split("/")
+    let last = name[name.len() - 1].clone()
+    if !s.kept.contains(last) { s.kept.push(last) }
+    let dir = s.job_dir(j)
+    let made = try { std.sys.Fs.make_dir_all(dir)?; bleet.sys.replace("$dir/spec.json", std.json.encode(spec))? }
+    if made is .Err(_) { s.refuse(i, "its disk is full"); return }
+    if !s.groups.make(spec.id, spec.cores, spec.memory_mb) { s.refuse(i, "it cannot set the job's limits"); return }
+    let cmd = std.sys.command(s.self_path)
+    std.sys.arg(mut cmd, "__keep")
+    std.sys.arg(mut cmd, dir)
+    s.jobs[j].pid = start_alone(cmd)
+    if s.jobs[j].pid == 0 { s.refuse(i, "it cannot start another process"); return }
+    s.jobs[j].stage = .Running
+    s.jobs[j].since = s.now
+    s.changed = true
+    s.conns[i].ask = .None
+    s.conns[i].attached = true
+    s.conns[i].ended = false
+    s.conns[i].log_at = 0
+    s.conns[i].w.send_json(bleet.talk.STARTED, bleet.talk.Why { why: spec.id })
+}
+
+/// Starts a process that outlives this one. 0 when it did not start.
+pub fn start_alone(cmd: std.sys.Command) -> i32 needs { std.sys.Process } {
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+    let child = std.sys.spawn_io(cmd, options) catch { std.sys.IoError { .. } => return 0 }
+    match move (move child).detach() {
+        .Ok(pid) => pid.to_i32(),
+        .Err(e) => {
+            let std.sys.IoDetachError { child: still, .. } = move e
+            std.sys.IoChild.abort(move still)
+            0
+        },
+    }
+}
+
+/// Notices jobs that ended, and offers nobody took.
+fn Serve.follow_jobs(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    // Whatever we started and nobody waits for by number.
+    let j: u64 = 0
+    while j < s.jobs.len() {
+        match s.jobs[j].stage {
+            .Held | .Sending => if s.now - s.jobs[j].moved > HOLD_MS {
+                if s.caller_of(s.jobs[j].spec.id) is .Some(i) { s.refuse(i, "nothing came for ${HOLD_MS / 1000} seconds") } else { s.forget(j) }
+                continue
+            },
+            .Running => s.look_after(j),
+            .Done => if s.jobs[j].free_at > 0 && s.now >= s.jobs[j].free_at {
+                s.jobs[j].free_at = 0
+                let h = s.jobs[j].hands
+                if h != NONE { s.drop_conn(h) }
+            },
+        }
+        j += 1
+    }
+}
+
+priv fn Serve.look_after(mut s: Serve, j: u64) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    let dir = s.job_dir(j)
+    let id = s.jobs[j].spec.id.clone()
+    if s.jobs[j].pid > 0 {
+        let status: i32 = 0
+        if bleet.sys.C.waitpid(s.jobs[j].pid, mut status, 1) != 0 { s.jobs[j].pid = 0 }
+    }
+    let note = bleet.keeper.read_note(dir)
+    if note is .None {
+        // A keeper that is gone without a note was killed, or the machine went down.
+        if s.jobs[j].pid != 0 || s.now - s.jobs[j].since < 3_000 || s.groups.is_busy(id) { return }
+        note = bleet.keeper.read_note(dir)
+    }
+    let peak = s.groups.peak(id) >> 20
+    let (us, _) = s.groups.used(id)
+    let end = bleet.talk.End { code: 125, lost: true, why: "it went down while the job ran", ran_ms: s.now - s.jobs[j].since, peak_mb: peak, cpu_ms: us / 1000 }
+    if note is .Some(n) {
+        end = bleet.talk.End { code: n.code, signal: n.signal, lost: false, why: if s.groups.ran_out(id) { "ran out of the ${bleet.room.size(s.jobs[j].spec.memory_mb)} it asked for" } else if n.cut { "printed more than could be kept" } else { "" }, ..end }
+    }
+    // What it left running goes with it.
+    s.groups.kill(id)
+    let _ = s.groups.remove(id)
+    let _ = try bleet.sys.replace("$dir/result.json", std.json.encode(end))
+    s.jobs[j].end = .Some(end)
+    s.jobs[j].stage = .Done
+    s.jobs[j].since = s.now
+    s.jobs[j].done_wall = s.wall
+    s.jobs[j].cpu = 0
+    s.jobs[j].free_at = s.now + FETCH_MS
+    s.changed = true
+}
+
+/// Passes on what the job has printed since, and then how it ended.
+fn Serve.follow_log(mut s: Serve, i: u64) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    if !s.conns[i].attached || s.conns[i].ended || s.conns[i].w.waiting() > BLOCK { return }
+    let .Some(j) = s.find(s.conns[i].job) else { return }
+    let done = s.jobs[j].stage == .Done
+    let from = s.conns[i].log_at
+    let fd = bleet.sys.C.open(bleet.sys.cpath("${s.job_dir(j)}/log"), std.os.O_RDONLY | std.os.O_CLOEXEC, 0) ?? -1
+    if fd >= 0 {
+        let b = std.bytes.Bytes.new()
+        let n = 0i64
+        if bleet.sys.size_of(fd) > from {
+            b.push_u64_le(from)
+            b.resize(8 + 262144, 0)
+            n = bleet.sys.C.pread(fd, mut b.slice_mut(8, 8 + 262144), from.to_i64()) ?? 0
+        }
+        let _ = bleet.sys.C.close(fd)
+        if n > 0 {
+            s.conns[i].w.send(bleet.talk.LOG, b.view_of()[0..8 + n.to_u64()])
+            s.conns[i].log_at = from + n.to_u64()
+            return
+        }
+    }
+    if done {
+        s.conns[i].w.send_json(bleet.talk.END, s.jobs[j].end ?? bleet.talk.End { code: 125, lost: true })
+        s.conns[i].ended = true
+    } else if s.now - s.conns[i].w.sent > 5_000 { s.conns[i].w.send(bleet.talk.PING, "") }
+}
+
+/// After a restart: jobs that went on without the agent, and the ones the machine took with it.
+fn Serve.adopt(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    for e in std.sys.Fs.list("${s.cfg.dir}/jobs") ?? [] {
+        let dir = "${s.cfg.dir}/jobs/${e.name}"
+        let .Ok(spec) = try std.json.decode<bleet.keeper.Spec>(bleet.sys.text("$dir/spec.json")) else { continue }
+        let job = Job { spec, stage: .Running, since: s.now, moved: s.now, end: .None, cpu: 0, mb: 0, cpu_us: 0, pid: 0, hands: NONE, free_at: 0, done_wall: s.wall }
+        if (try std.json.decode<bleet.talk.End>(bleet.sys.text("$dir/result.json"))) is .Ok(end) {
+            job.end = .Some(end)
+            job.stage = .Done
+            if bleet.sys.look("$dir/result.json") is .Some(st) { job.done_wall = st.modified.ns }
+            job.since = s.now.saturating_sub(std.num.max((s.wall - job.done_wall) / 1_000_000, 0).to_u64())
+        } else if job.spec.boot != s.boot { job.since = s.now.saturating_sub(10_000) }
+        s.jobs.push(move job)
+    }
+}
+
+/// Old records go, and once an hour, or when the disk fills up, old folders do.
+fn Serve.sweep(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    let j: u64 = 0
+    while j < s.jobs.len() {
+        let old = s.jobs[j].stage == .Done && s.jobs[j].free_at == 0 && (s.wall - s.jobs[j].done_wall) / 1_000_000_000 > KEEP_JOBS_S.to_i64()
+        if !old { j += 1; continue }
+        let _ = try std.sys.Fs.remove_tree(s.job_dir(j))
+        let _ = s.jobs.remove(j) ?? break
+    }
+    if s.mine().from.is_empty() || !s.groups.ok() { return }
+    if s.swept > 0 && s.now - s.swept < SWEEP_MS && !(s.crowded && s.now - s.swept > 10_000) { return }
+    s.swept = s.now
+    let .Some(h) = s.start_hands(.Sweeper) else { return }
+    s.conns[h].w.send_json(bleet.talk.SWEEP, bleet.hands.Sweep { busy: s.busy_places(), older_s: KEEP_WORK_S, oldest: s.crowded })
+    s.crowded = false
+}
+
+fn Serve.hear_sweeper(mut s: Serve, h: u64, m: bleet.wire.Message) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    if m.kind != bleet.talk.SWEEP { return }
+    if (try std.json.decode_bytes<bleet.hands.Kept>(m.body)) is .Ok(k) { s.kept = k.names; s.user_ok = true }
+    s.drop_conn(h)
+}

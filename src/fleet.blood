@@ -4,33 +4,38 @@ namespace bleet.fleet
 priv fn now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
 
 /// Waits until `w` is open and one of `kinds` has come.
-priv fn wait_for(mut w: bleet.wire.Wire, kind: u8, ms: u64) -> Option<bleet.wire.Message> needs { std.sys.Host, bleet.sys.C } {
+priv fn wait_for(mut w: bleet.wire.Wire, cfg: bleet.config.Config, kind: u8, ms: u64) -> Option<bleet.wire.Message> needs { std.sys.Host, bleet.sys.C, mutual.Native } {
     let end = now() + ms
     loop {
         let got: Vec<bleet.wire.Message> = []
-        w.pump(now(), [], mut got)
+        w.pump(now(), cfg, mut got)
         for m in got { if m.kind == kind || m.kind == bleet.talk.NO { return .Some(bleet.wire.Message { kind: m.kind, body: m.body.clone() }) } }
         if w.is_dead() || now() > end || kind == 0 && w.is_open() { return .None }
         std.sys.Clock.sleep(std.time.millis(2))
     }
 }
 
-priv fn open(cfg: bleet.config.Config, me: bleet.config.Self_, i: u64) -> Option<bleet.wire.Wire> needs { std.sys.Host, bleet.sys.C } {
+priv fn open(cfg: bleet.config.Config, circle: mutual.Circle, i: u64) -> Option<bleet.wire.Wire> needs { std.sys.Host, bleet.sys.C, mutual.Native } {
     let m = cfg.machines[i]
-    if m.address.is_empty() { return .None }
-    let w = bleet.wire.dial(m.address, m.key, me.secret, now()) catch { _ => return .None }
-    let _ = wait_for(mut w, 0, 2_000)
+    let w = bleet.wire.dial(circle, m.address, m.name, now()) catch { _ => return .None }
+    let _ = wait_for(mut w, cfg, 0, 2_000)
     if w.is_open() { .Some(w) } else { w.close(); .None }
 }
 
+priv fn own(cfg: bleet.config.Config) -> (u64, mutual.Circle) needs { std.sys.Host, bleet.sys.C, mutual.Native } fails { bleet.sys.Trouble } {
+    let lib = bleet.config.library()?
+    let me = bleet.config.me(cfg, lib)?
+    (me.at, cfg.circle(lib, me.secret)?)
+}
+
 /// What the fleet looks like to the first agent that answers, this machine's own before the others.
-pub fn look(cfg: bleet.config.Config, me: bleet.config.Self_) -> Vec<bleet.talk.Seen> needs { std.sys.Host, bleet.sys.C } fails { bleet.sys.Trouble } {
-    let order: Vec<u64> = [me.at]
-    for i in 0..cfg.machines.len() { if i != me.at { order.push(i) } }
+pub fn look(cfg: bleet.config.Config, me: u64, circle: mutual.Circle) -> Vec<bleet.talk.Seen> needs { std.sys.Host, bleet.sys.C, mutual.Native } fails { bleet.sys.Trouble } {
+    let order: Vec<u64> = [me]
+    for i in 0..cfg.machines.len() { if i != me { order.push(i) } }
     for i in order {
-        let .Some(w) = open(cfg, me, i) else { continue }
+        let .Some(w) = open(cfg, circle, i) else { continue }
         w.send(bleet.talk.ALL, "")
-        let got = wait_for(mut w, bleet.talk.ALL, 3_000)
+        let got = wait_for(mut w, cfg, bleet.talk.ALL, 3_000)
         w.close()
         if got is .Some(m) { if (try std.json.decode_bytes<Vec<bleet.talk.Seen>>(m.body)) is .Ok(all) { return all } }
     }
@@ -59,15 +64,15 @@ priv fn short(s: str) -> str {
 }
 
 /// Jobs that run or wait; with `all`, also the ones that ended in the last ten minutes.
-pub fn ps(all_jobs: bool) -> u8 needs { std.sys.Host, bleet.sys.C } fails { bleet.sys.Trouble } {
+pub fn ps(all_jobs: bool) -> u8 needs { std.sys.Host, bleet.sys.C, mutual.Native } fails { bleet.sys.Trouble } {
     let cfg = bleet.config.read()?
-    let me = bleet.config.me(cfg)?
-    let all = look(cfg, me)?
+    let (me, circle) = own(cfg)?
+    let all = look(cfg, me, circle)?
     let out = ""
     for x in all { if x.down && !x.sleeps { out.push("${x.name} IS DOWN, silent for ${span(x.silent_ms)}\n") } }
     for x in all {
         let .Some(s) = x.state else { continue }
-        for j in s.jobs { if all_jobs || j.state == "running" || j.state == "sending" { out.push("${pad(j.id, 12)}${pad(x.name, 12)}${pad(if x.down { "unknown" } else { j.state }, 10)}${pad(cores(j.cores), 10)}${pad(bleet.room.size(j.memory_mb), 8)}${pad(span(j.age_ms), 10)}${pad(j.from, 12)}${short(j.line)}\n") } }
+        for j in s.jobs { if all_jobs || j.state == "running" || j.state == "sending" { out.push("${pad(j.id, 12)}${pad(x.name, 12)}${pad(if x.down { "unknown" } else { j.state }, 10)}${pad(cores(j.cores), 10)}${pad(bleet.room.size(j.memory_mb), 8)}${pad(span(j.age_ms), 10)}${pad(j.from, 12)}${j.what}${if j.line.is_empty() { "" } else { ": ${short(j.line)}" }}\n") } }
         for q in s.queue { out.push("${pad("", 12)}${pad(x.name, 12)}${pad("waiting", 10)}${pad(cores(q.cores), 10)}${pad(bleet.room.size(q.memory_mb), 8)}${pad(span(q.age_ms), 10)}${pad(q.from, 12)}${q.what}\n") }
     }
     let _ = try std.sys.Stdio.write_out(if out.is_empty() { "no jobs\n" } else { out })
@@ -75,35 +80,36 @@ pub fn ps(all_jobs: bool) -> u8 needs { std.sys.Host, bleet.sys.C } fails { blee
 }
 
 /// The machine that has a job, and an open connection to it.
-priv fn owner(id: str) -> bleet.wire.Wire needs { std.sys.Host, bleet.sys.C } fails { bleet.sys.Trouble } {
-    let cfg = bleet.config.read()?
-    let me = bleet.config.me(cfg)?
-    for x in look(cfg, me)? {
+priv fn owner(cfg: bleet.config.Config, id: str) -> bleet.wire.Wire needs { std.sys.Host, bleet.sys.C, mutual.Native } fails { bleet.sys.Trouble } {
+    let (me, circle) = own(cfg)?
+    for x in look(cfg, me, circle)? {
         let .Some(s) = x.state else { continue }
         if !s.jobs.any({ j => j.id == id }) { continue }
-        for i in 0..cfg.machines.len() { if cfg.machines[i].name == x.name { return open(cfg, me, i) ?? fail bleet.sys.Trouble { why: "${x.name} is down" } } }
+        for i in 0..cfg.machines.len() { if cfg.machines[i].name == x.name { return open(cfg, circle, i) ?? fail bleet.sys.Trouble { why: "${x.name} is down" } } }
     }
     fail bleet.sys.Trouble { why: "no machine knows a job $id" }
 }
 
-pub fn stop(id: str) -> u8 needs { std.sys.Host, bleet.sys.C } fails { bleet.sys.Trouble } {
-    let w = owner(id)?
+pub fn stop(id: str) -> u8 needs { std.sys.Host, bleet.sys.C, mutual.Native } fails { bleet.sys.Trouble } {
+    let cfg = bleet.config.read()?
+    let w = owner(cfg, id)?
     w.send_json(bleet.talk.STOP, bleet.talk.Signal { id: id.clone(), number: 9 })
-    let got = wait_for(mut w, bleet.talk.OK, 5_000)
+    let got = wait_for(mut w, cfg, bleet.talk.OK, 5_000)
     w.close()
     let .Some(m) = got else { fail bleet.sys.Trouble { why: "its machine did not answer" } }
     if m.kind == bleet.talk.NO { fail bleet.sys.Trouble { why: "$id is not running" } }
     0
 }
 
-pub fn logs(id: str) -> u8 needs { std.sys.Host, bleet.sys.C } fails { bleet.sys.Trouble } {
-    let w = owner(id)?
+pub fn logs(id: str) -> u8 needs { std.sys.Host, bleet.sys.C, mutual.Native } fails { bleet.sys.Trouble } {
+    let cfg = bleet.config.read()?
+    let w = owner(cfg, id)?
     std.sys.Process.ignore_sigpipe()
     w.send_json(bleet.talk.ATTACH, bleet.talk.Attach { id: id.clone(), at: 0 })
     let v = bleet.run.View.new(0)
     loop {
         let got: Vec<bleet.wire.Message> = []
-        w.pump(now(), [], mut got)
+        w.pump(now(), cfg, mut got)
         for m in got {
             if m.kind == bleet.talk.LOG && !v.take(m.body) { w.close(); return 0 }
             if m.kind == bleet.talk.END { w.close(); return 0 }

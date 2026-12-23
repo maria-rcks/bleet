@@ -2,10 +2,10 @@
 namespace bleet.sample
 
 pub struct Sampler {
-    priv busy: u64, priv total: u64, priv procs_at: u64,
+    priv busy: u64, priv total: u64, priv steal: u64, priv procs_at: u64,
     priv procs: Map<u64, u64>,
     priv eaters: Vec<bleet.talk.Eater>, priv agents: Vec<bleet.talk.Eater>,
-    priv services: Vec<bleet.talk.Service>, priv running: u64, priv known: bool, priv services_at: u64,
+    priv services: Vec<bleet.talk.Service>, priv others: Vec<bleet.talk.Service>, priv running: u64, priv known: bool, priv services_at: u64,
     priv disks: Vec<str>, priv heat_at: str,
 }
 
@@ -16,7 +16,7 @@ const TICK: u64 = 100
 const AGENTS: [str; 11] = ["claude", "codex", "opencode", "gemini", "cursor-agent", "agy", "pi", "grok", "amp", "aider", "goose"]
 
 pub fn Sampler.new() -> Sampler needs { std.sys.Fs } {
-    Sampler { busy: 0, total: 0, procs_at: 0, procs: Map.new(), eaters: [], agents: [], services: [], running: 0, known: false, services_at: 0, disks: mounts(bleet.sys.text("/proc/self/mounts")), heat_at: heat_file() }
+    Sampler { busy: 0, total: 0, steal: 0, procs_at: 0, procs: Map.new(), eaters: [], agents: [], services: [], others: [], running: 0, known: false, services_at: 0, disks: mounts(bleet.sys.text("/proc/self/mounts")), heat_at: heat_file() }
 }
 
 /// The words of a line, however many spaces lie between them.
@@ -34,15 +34,17 @@ pub fn field(text: str, key: str) -> u64 {
     0
 }
 
-/// Busy and all ticks since the start, from the first line of `/proc/stat`.
-fn ticks(stat: str) -> (u64, u64) {
+/// Ticks since the start from the first line of `/proc/stat`: busy ones, all, and those that the
+/// provider gave to somebody else while this machine wanted to run.
+fn ticks(stat: str) -> (u64, u64, u64) {
     let lines = stat.lines()
-    if lines.is_empty() { return (0, 0) }
+    if lines.is_empty() { return (0, 0, 0) }
     let w = words(lines[0])
-    if w.len() < 9 || w[0] != "cpu" { return (0, 0) }
+    if w.len() < 9 || w[0] != "cpu" { return (0, 0, 0) }
     let all: u64 = 0
     for i in 1..9 { all = all.saturating_add(num(w[i])) }
-    (all.saturating_sub(num(w[4])).saturating_sub(num(w[5])), all)
+    let steal = num(w[8])
+    (all.saturating_sub(num(w[4])).saturating_sub(num(w[5])).saturating_sub(steal), all, steal)
 }
 
 /// `avg10` of the `some` line, in thousandths.
@@ -152,25 +154,32 @@ priv fn add(mut to: Map<str, bleet.talk.Eater>, name: str, n: u64, cpu: u64, pag
 @derive(std.Json)
 priv struct Unit { unit: str, load: str = "", active: str = "", sub: str = "" }
 
-/// Services that failed or are starting, and how many run. The system manager judges, not we.
-fn read_units(text: str) -> Option<(Vec<bleet.talk.Service>, u64)> {
+/// What the system manager says about services.
+struct Units { meant: Vec<bleet.talk.Service>, failed: Vec<bleet.talk.Service>, seen: Vec<str>, running: u64 }
+
+/// Reads its list. `meant` names the services this machine is there for: one of those that does not
+/// run matters. The system manager judges, not we.
+fn read_units(text: str, meant: Vec<str>) -> Option<Units> {
     let units = std.json.decode<Vec<Unit>>(text) catch { _ => return .None }
-    let out: Vec<bleet.talk.Service> = []
-    let running: u64 = 0
+    let out = Units { meant: [], failed: [], seen: [], running: 0 }
     for u in units {
-        if u.active == "active" && u.sub == "running" { running += 1 }
-        if u.active != "failed" && u.sub != "auto-restart" { continue }
+        if u.active == "active" && u.sub == "running" { out.running += 1 }
+        let whole = u.unit.replace(".service", "")
+        let named = meant.contains(whole)
+        if named { out.seen.push(whole.clone()) }
+        let state = if u.active == "failed" { "failed" } else if u.sub == "auto-restart" { "restarting" } else if named && u.active != "active" && u.active != "reloading" { "stopped" } else { "" }
+        if state.is_empty() { continue }
         // What follows `@` can be an account or a path.
-        out.push(bleet.talk.Service { name: bleet.talk.plain_name(u.unit.replace(".service", "")), state: if u.active == "failed" { "failed" } else { "restarting" } })
+        let it = bleet.talk.Service { name: bleet.talk.plain_name(whole), state: state.clone() }
+        if named { out.meant.push(it) } else if state != "stopped" { out.failed.push(it) }
     }
-    .Some((out, running))
+    .Some(out)
 }
 
-priv fn Sampler.units(mut s: Sampler, now: u64) needs { std.sys.Process } {
+priv fn Sampler.units(mut s: Sampler, now: u64, meant: Vec<str>) needs { std.sys.Process } {
     s.services_at = now
-    let all: Vec<bleet.talk.Service> = []
+    let all = Units { meant: [], failed: [], seen: [], running: 0 }
     s.known = false
-    s.running = 0
     for user in [false, true] {
         let cmd = std.sys.command("systemctl")
         if user { std.sys.arg(mut cmd, "--user") }
@@ -178,21 +187,33 @@ priv fn Sampler.units(mut s: Sampler, now: u64) needs { std.sys.Process } {
         cmd.timeout_ns = 3_000_000_000
         let got = std.sys.run_bytes(cmd, 4 << 20) catch { _ => continue }
         if !(got.status is .Code(0)) { continue }
-        if read_units(std.text.from_utf8_lossy(got.stdout)) is .Some(r) { s.known = true; s.running += r.1; all.append_cloned(r.0) }
+        let .Some(r) = read_units(std.text.from_utf8_lossy(got.stdout), meant) else { continue }
+        s.known = true
+        all.running += r.running
+        all.meant.append_cloned(r.meant)
+        all.failed.append_cloned(r.failed)
+        all.seen.append_cloned(r.seen)
     }
-    s.services = move all
+    if s.known { for m in meant { if !all.seen.contains(m) { all.meant.push(bleet.talk.Service { name: bleet.talk.plain_name(m), state: "missing" }) } } }
+    s.running = all.running
+    s.services = all.meant.clone()
+    s.others = all.failed.clone()
 }
 
 /// Fills in everything that is about the machine and not about jobs.
-pub fn Sampler.read(mut s: Sampler, now: u64, mut to: bleet.talk.State) needs { std.sys.Fs, std.sys.Process, bleet.sys.C } {
+pub fn Sampler.read(mut s: Sampler, now: u64, meant: Vec<str>, mut to: bleet.talk.State) needs { std.sys.Fs, std.sys.Process, bleet.sys.C } {
     to.os = if std.os.linux() { "linux" } else { "macos" }
     to.up_s = bleet.sys.boot_s()
     let stat = bleet.sys.text("/proc/stat")
     let cores: u64 = 0
     for line in stat.lines() { if line.starts_with("cpu") && !line.starts_with("cpu ") { cores += 1 } }
     to.cores = std.num.max(cores, 1)
-    let (busy, total) = ticks(stat)
-    if total > s.total && s.total > 0 { to.cpu = std.num.min(busy.saturating_sub(s.busy).saturating_mul(1000) / (total - s.total), 1000) }
+    let (busy, total, steal) = ticks(stat)
+    if total > s.total && s.total > 0 {
+        to.cpu = std.num.min(busy.saturating_sub(s.busy).saturating_mul(1000) / (total - s.total), 1000)
+        to.steal = std.num.min(steal.saturating_sub(s.steal).saturating_mul(1000) / (total - s.total), 1000)
+    }
+    s.steal = steal
     s.busy = busy
     s.total = total
     let mem = bleet.sys.text("/proc/meminfo")
@@ -208,36 +229,39 @@ pub fn Sampler.read(mut s: Sampler, now: u64, mut to: bleet.talk.State) needs { 
     to.disks = []
     for d in s.disks { if bleet.sys.disk(d) is .Some(x) && x.0 >= 1 << 30 { to.disks.push(bleet.talk.Disk { at: place(d), total_mb: x.0 >> 20, free_mb: x.1 >> 20 }) } }
     if s.procs_at == 0 || now - s.procs_at >= PROCS_MS { s.programs(now) }
-    if s.services_at == 0 || now - s.services_at >= SERVICES_MS { s.units(now) }
+    if s.services_at == 0 || now - s.services_at >= SERVICES_MS { s.units(now, meant) }
     to.eaters = s.eaters.clone()
     to.agents = s.agents.clone()
     to.services = s.services.clone()
+    to.others_failed = s.others.clone()
     to.services_running = s.running
     to.services_known = s.known
 }
 
 test "what the kernel writes is read, and damaged text is not fatal" {
-    assert ticks("cpu  10 0 10 70 10 0 0 0 0 0\ncpu0 1") == (20, 100)
+    assert ticks("cpu  10 0 10 70 10 0 0 0 0 0\ncpu0 1") == (20, 100, 0) && ticks("cpu  10 0 10 20 10 0 0 50 0 0") == (20, 100, 50)
     assert pressure("some avg10=12.34 avg60=0.00 avg300=0.00 total=1\nfull avg10=9.00") == 123
     let .Some(p) = process("42 (my (odd) name) S 7 1 1 0 -1 4 1 0 0 0 30 12 0 0 20 0 1 0 5 100 256 1 1") else { assert false; return }
     assert p.0 == "my (odd) name" && p.1 == 7 && p.2 == 42 && p.3 == 256
     assert mounts("/dev/a /data/x ext4\n/dev/a / ext4\n/dev/loop1 /snap s\n/dev/b /home/someone xfs\nproc /proc proc") == ["/", "/home/someone"]
     assert place("/home/someone") == "/home" && field("MemTotal:   12 kB\nMemTotalX: 3", "MemTotal") == 12
-    for bad in ["", "cpu", "cpu 1 2", "some avg10=x", "some avg10=-1", ")(", "1 (a", "1 () S", "\u{e9}"] { let _ = ticks(bad); let _ = pressure(bad); let _ = process(bad); let _ = mounts(bad); let _ = read_units(bad) }
+    for bad in ["", "cpu", "cpu 1 2", "some avg10=x", "some avg10=-1", ")(", "1 (a", "1 () S", "\u{e9}"] { let _ = ticks(bad); let _ = pressure(bad); let _ = process(bad); let _ = mounts(bad); let _ = read_units(bad, []) }
 }
 
-test "a failed service is shown without its instance" {
-    let .Some(r) = read_units("[{\"unit\":\"web.service\",\"active\":\"active\",\"sub\":\"running\",\"x\":1},{\"unit\":\"mail@someone.service\",\"active\":\"failed\",\"sub\":\"failed\"}]") else { assert false; return }
-    assert r.1 == 1 && r.0.len() == 1 && r.0[0].name == "mail" && r.0[0].state == "failed"
+test "a service the machine is meant to run counts, others are only noted, and no instance is shown" {
+    let text = "[{\"unit\":\"web.service\",\"active\":\"active\",\"sub\":\"running\",\"x\":1},{\"unit\":\"mail.service\",\"active\":\"inactive\",\"sub\":\"dead\"},{\"unit\":\"portal@someone.service\",\"active\":\"failed\",\"sub\":\"failed\"},{\"unit\":\"idle.service\",\"active\":\"inactive\",\"sub\":\"dead\"}]"
+    let .Some(r) = read_units(text, ["web", "mail"]) else { assert false; return }
+    assert r.running == 1 && r.meant.len() == 1 && r.meant[0].name == "mail" && r.meant[0].state == "stopped"
+    assert r.failed.len() == 1 && r.failed[0].name == "portal" && r.seen == ["web", "mail"]
 }
 
 test "this machine can be read" {
     provide { std.sys.Host, bleet.sys.C } {
         let s = Sampler.new()
         let st = bleet.talk.State { name: "x" }
-        s.read(1000, mut st)
+        s.read(1000, [], mut st)
         std.sys.Clock.sleep(std.time.millis(120))
-        s.read(12000, mut st)
+        s.read(12000, [], mut st)
         assert st.cores > 0 && st.memory_mb > 100 && st.cpu <= 1000 && !st.disks.is_empty() && !st.eaters.is_empty()
     }
 }

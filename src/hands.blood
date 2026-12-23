@@ -1,0 +1,215 @@
+/// The only part that touches a job's files. It runs as the jobs' own user, which can read neither the
+/// owner's files nor the machine's key, and the agent only passes messages between it and the machine
+/// that sent the job. `bleet __hands` speaks over its standard input, a socket.
+namespace bleet.hands
+
+/// A folder to work in. `busy` are the ones other jobs use, `at` one that a job already has.
+@derive(std.Json)
+pub struct Work { pub name: str, pub busy: Vec<str>, pub at: str = "" }
+
+@derive(std.Json)
+pub struct Place { pub at: str }
+
+/// Folders kept for the next job, and what to delete.
+@derive(std.Json)
+pub struct Sweep { pub busy: Vec<str>, pub older_s: u64, pub oldest: bool }
+
+@derive(std.Json)
+pub struct Kept { pub names: Vec<str> }
+
+const BLOCK: u64 = 1 << 20
+const BACKLOG: u64 = 4 << 20
+
+priv struct Hands {
+    w: bleet.wire.Wire, base: str, at: str, lock: i32, memory: bleet.files.Memory,
+    recv: Option<bleet.files.Receiver>, send: Option<bleet.files.Sender>, back: Vec<bleet.files.Item>,
+}
+
+priv fn now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+pub fn run() -> u8 needs { std.sys.Host, bleet.sys.C, mutual.Native } {
+    std.sys.Process.ignore_sigpipe()
+    let base = "${bleet.config.home()}/bleet-work"
+    let _ = try std.sys.Fs.make_dir_all(base)
+    let h = Hands { w: bleet.wire.plain(0, "agent", now()), base, at: "", lock: -1, memory: bleet.files.Memory.new(), recv: .None, send: .None, back: [] }
+    let poller = std.sys.Poll.open() catch { _ => return 1 }
+    let watching = std.sys.Interest.of(.Readable)
+    if (try std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 0 }, watching)) is .Err(_) { return 1 }
+    let nobody = bleet.config.Config { machines: [] }
+    let ready: Vec<std.sys.PollEvent> = []
+    loop {
+        let got: Vec<bleet.wire.Message> = []
+        h.w.pump(now(), nobody, mut got)
+        for m in got { h.hear(m) }
+        h.push()
+        h.w.flush(now())
+        if h.w.is_dead() { return 0 }
+        let want = h.w.interest(false)
+        if want != watching && (try std.sys.Poll.modify(mut poller, 0, std.sys.Token { raw: 0 }, want)).is_ok() { watching = want }
+        ready.clear()
+        if (try std.sys.Poll.wait(mut poller, mut ready, .None)) is .Err(_) { return 1 }
+    }
+}
+
+priv fn Hands.refuse(mut h: Hands, why: str) needs { bleet.sys.C, mutual.Native } {
+    if h.recv is .Some(_) { let r = std.mem.replace(mut h.recv, .None); if move r is .Some(x) { x.close() } }
+    h.w.send_json(bleet.talk.NO, bleet.talk.Why { why: why.clone() })
+}
+
+priv fn Hands.hear(mut h: Hands, m: bleet.wire.Message) needs { std.sys.Host, bleet.sys.C, mutual.Native } {
+    if m.kind == bleet.talk.WORK { h.settle(m.body) }
+    else if m.kind == bleet.talk.FILES { h.expect(m.body) }
+    else if m.kind == bleet.talk.DATA { h.store(m.body) }
+    else if m.kind == bleet.talk.ZDATA { h.unpack(m.body) }
+    else if m.kind == bleet.talk.BACK { h.list(m.body) }
+    else if m.kind == bleet.talk.WANT {
+        let want: Vec<u32> = []
+        let r = std.bytes.Reader.new(m.body)
+        while r.u32_le() is .Some(n) { want.push(n) }
+        h.send = .Some(bleet.files.Sender.new("${h.at}/files", h.back, want))
+    } else if m.kind == bleet.talk.SWEEP { h.sweep(m.body) }
+}
+
+/// Takes a folder for itself. False when somebody has it.
+priv fn Hands.take(mut h: Hands, at: str) -> bool needs { std.sys.Fs, bleet.sys.C } {
+    if (try std.sys.Fs.make_dir_all("$at/files")) is .Err(_) { return false }
+    let fd = bleet.sys.C.open(bleet.sys.cpath("$at/lock"), std.os.O_WRONLY | std.os.O_CREAT | std.os.O_CLOEXEC, 0o600) ?? -1
+    if fd < 0 { return false }
+    // LOCK_EX | LOCK_NB
+    if bleet.sys.C.flock(fd, 6) != 0 { let _ = bleet.sys.C.close(fd); return false }
+    h.lock = fd
+    h.at = at.clone()
+    h.memory = bleet.files.Memory.load("$at/index")
+    true
+}
+
+priv fn Hands.settle(mut h: Hands, body: [u8]) needs { std.sys.Host, bleet.sys.C, mutual.Native } {
+    let .Ok(w) = try std.json.decode_bytes<Work>(body) else { h.refuse("a broken request"); return }
+    if !h.at.is_empty() { return }
+    if !w.at.is_empty() {
+        if !w.at.starts_with("${h.base}/") || !h.take(w.at) { h.refuse("that job's folder is in use again") } else { h.w.send_json(bleet.talk.WORK, Place { at: h.at.clone() }) }
+        return
+    }
+    if !bleet.files.is_inside(w.name) || w.name.contains("/") { h.refuse("a broken request"); return }
+    // A second job from the same folder gets a copy of its own.
+    for slot in 0..64 {
+        let at = "${h.base}/${w.name}.$slot"
+        if !w.busy.contains(at) && h.take(at) { h.w.send_json(bleet.talk.WORK, Place { at }); return }
+    }
+    h.refuse("it cannot make a folder; its disk may be full")
+}
+
+/// The list of what the folder should hold: finds what is missing and asks for it.
+priv fn Hands.expect(mut h: Hands, body: [u8]) needs { std.sys.Host, bleet.sys.C, mutual.Native } {
+    let .Some(items) = bleet.files.unpack(body) else { h.refuse("a broken list of files"); return }
+    if h.at.is_empty() || h.recv is .Some(_) { h.refuse("a broken request"); return }
+    let root = "${h.at}/files"
+    let want: Vec<u32> = []
+    let list = std.bytes.Bytes.new()
+    for k in 0..items.len() {
+        if bleet.files.is_reached_plainly(root, items[k].path) && bleet.files.is_there(root, items[k], h.memory) { continue }
+        want.push(k.to_u32())
+        list.push_u32_le(k.to_u32())
+    }
+    h.w.send(bleet.talk.WANT, list)
+    h.recv = .Some(bleet.files.Receiver.new(root, items, want))
+    h.store("")
+}
+
+priv fn Hands.unpack(mut h: Hands, body: [u8]) needs { std.sys.Host, bleet.sys.C, mutual.Native } {
+    let plain = std.compress.zstd.decompress(body, BLOCK) catch { _ => { h.refuse("broken data"); return } }
+    h.store(plain)
+}
+
+priv fn Hands.store(mut h: Hands, plain: [u8]) needs { std.sys.Host, bleet.sys.C, mutual.Native } {
+    let taken = std.mem.replace(mut h.recv, .None)
+    let .Some(r) = move taken else { return }
+    let wrote = try r.write(plain, mut h.memory)
+    if wrote is .Err(e) { r.close(); h.refuse(e.why); return }
+    if r.got < r.total { h.recv = .Some(move r); return }
+    r.close()
+    h.tidy(r.items)
+}
+
+/// Everything is here: what does not belong goes.
+priv fn Hands.tidy(mut h: Hands, items: Vec<bleet.files.Item>) needs { std.sys.Host, bleet.sys.C, mutual.Native } {
+    let root = "${h.at}/files"
+    let keep: Set<str> = Set.new()
+    for it in items { keep.insert(it.path.clone()) }
+    // What was sent earlier and is gone there goes here too, and so does anything a job left behind
+    // that no ignore file names.
+    for p in h.memory.paths() { if !keep.contains(p) { h.memory.drop(p); if bleet.files.is_reached_plainly(root, p) { let _ = try std.sys.Fs.remove("$root/$p") } } }
+    for p in bleet.files.walked(root, false) { if !keep.contains(p) { let _ = try std.sys.Fs.remove("$root/$p") } }
+    h.memory.save("${h.at}/index")
+    h.w.send_json(bleet.talk.READY, Place { at: root })
+}
+
+/// The files a job changed, or the ones asked for by name.
+priv fn Hands.list(mut h: Hands, body: [u8]) needs { std.sys.Host, bleet.sys.C, mutual.Native } {
+    let .Ok(b) = try std.json.decode_bytes<bleet.talk.Back>(body) else { return }
+    if h.at.is_empty() { h.refuse("it knows no such folder"); return }
+    let root = "${h.at}/files"
+    let names: Vec<str> = []
+    for p in b.paths {
+        if p == "." { for x in bleet.files.walked(root, false) { names.push(x.clone()) }; continue }
+        if !bleet.files.is_inside(p) { continue }
+        if bleet.sys.look("$root/$p") is .Some(st) { if st.kind == .Dir { for x in bleet.files.walked("$root/$p", true) { names.push("$p/$x") } } else { names.push(p.clone()) } }
+    }
+    let items: Vec<bleet.files.Item> = []
+    let seen: Set<str> = Set.new()
+    for p in names {
+        if !seen.insert(p.clone()) { continue }
+        let .Some(st) = bleet.sys.look("$root/$p") else { continue }
+        // Unchanged since it was sent.
+        if h.memory.recall(p, st) is .Some(_) { continue }
+        let fresh = bleet.files.Memory.new()
+        if bleet.files.item(root, p, st, mut fresh) is .Some(it) { items.push(it) }
+    }
+    h.w.send(bleet.talk.FILES, bleet.files.pack(items))
+    h.back = items
+}
+
+priv fn Hands.push(mut h: Hands) needs { bleet.sys.C, mutual.Native } {
+    let taken = std.mem.replace(mut h.send, .None)
+    let .Some(out) = move taken else { return }
+    push_files(mut out, mut h.w)
+    if out.is_done() { out.close() } else { h.send = .Some(move out) }
+}
+
+/// Fills a connection with file contents. When earlier bytes still wait for the network, the
+/// processor has time to make the next ones smaller.
+pub fn push_files(mut out: bleet.files.Sender, mut w: bleet.wire.Wire) needs { bleet.sys.C, mutual.Native } {
+    while !out.is_done() && w.waiting() < BACKLOG {
+        let b = std.bytes.Bytes.new()
+        out.read(BLOCK, mut b)
+        if w.waiting() > BLOCK {
+            let small = std.compress.zstd.compress(b)
+            if small.len() < b.len() * 9 / 10 { w.send(bleet.talk.ZDATA, small); continue }
+        }
+        w.send(bleet.talk.DATA, b)
+    }
+}
+
+/// Deletes folders nobody used for long, and with `oldest` the oldest one in any case.
+priv fn Hands.sweep(mut h: Hands, body: [u8]) needs { std.sys.Host, bleet.sys.C, mutual.Native } {
+    let .Ok(s) = try std.json.decode_bytes<Sweep>(body) else { return }
+    let names: Vec<str> = []
+    let all: Vec<(i64, str)> = []
+    for e in std.sys.Fs.list(h.base) ?? [] {
+        let at = "${h.base}/${e.name}"
+        let used = if bleet.sys.look("$at/index") is .Some(st) { st.modified.ns } else { 0 }
+        if e.name.starts_with("old-") { let _ = try std.sys.Fs.remove_tree(at); continue }
+        names.push(e.name.clone())
+        if !s.busy.contains(at) { all.push((used, e.name.clone())) }
+    }
+    all.sort_by { a, b => a.0.cmp(b.0) }
+    let wall = std.sys.Clock.wall().ns
+    for i in 0..all.len() {
+        if !(s.oldest && i == 0) && (wall - all[i].0) / 1_000_000_000 < s.older_s.to_i64() { continue }
+        let at = "${h.base}/${all[i].1}"
+        // Out of the way at once, so that no job takes it while it is being deleted.
+        if h.take(at) && (try std.sys.Fs.rename(at, "${h.base}/old-${all[i].1}")).is_ok() { let _ = try std.sys.Fs.remove_tree("${h.base}/old-${all[i].1}"); names = [n.clone() for n in names if n != all[i].1] }
+        if h.lock >= 0 { let _ = bleet.sys.C.close(h.lock); h.lock = -1; h.at = "" }
+    }
+    h.w.send_json(bleet.talk.SWEEP, Kept { names })
+}

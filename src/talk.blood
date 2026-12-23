@@ -21,6 +21,10 @@ pub const SIGNAL: u8 = 14
 pub const ATTACH: u8 = 15
 pub const BACK: u8 = 16
 pub const STOP: u8 = 17
+// Between the agent and its helper.
+pub const WORK: u8 = 30
+pub const READY: u8 = 31
+pub const SWEEP: u8 = 32
 // And from it.
 pub const OFFER: u8 = 20
 pub const WAIT: u8 = 21
@@ -30,12 +34,15 @@ pub const STARTED: u8 = 23
 pub const LOG: u8 = 24
 pub const END: u8 = 25
 pub const OK: u8 = 26
+/// Something for the person who waits, such as that a cloud machine is starting.
+pub const NOTE: u8 = 27
 
 @derive(std.Json)
 pub struct Ask {
     pub cores: u64, pub memory_mb: u64,
     /// The folder's name for the machine that asks, so that the next job finds its files again.
     pub folder: str,
+    /// The job's name, as the agent gave it.
     pub what: str,
     /// Bytes in the folder, to judge how long sending takes.
     pub bytes: u64 = 0,
@@ -53,7 +60,11 @@ pub struct Take {
 }
 
 @derive(std.Json)
-pub struct Offer { pub id: str, pub known: bool, pub busy: u64, pub cores_free: u64, pub memory_free_mb: u64 }
+pub struct Offer {
+    pub id: str, pub known: bool, pub busy: u64, pub cores_free: u64, pub memory_free_mb: u64,
+    /// The cloud machine behind this offer, and how long until it runs.
+    pub boat: str = "", pub starts_s: u64 = 0,
+}
 
 @derive(std.Json)
 pub struct Why { pub why: str }
@@ -77,6 +88,8 @@ pub struct State {
     pub name: str, pub os: str = "", pub up_s: u64 = 0, pub cores: u64 = 0,
     /// Thousandths of the whole machine.
     pub cpu: u64 = 0, pub cpu_jobs: u64 = 0,
+    /// What the machine wanted and its provider gave to others.
+    pub steal: u64 = 0,
     pub memory_mb: u64 = 0, pub used_mb: u64 = 0, pub jobs_mb: u64 = 0, pub swap_mb: u64 = 0, pub swap_used_mb: u64 = 0,
     /// Thousandths of the last ten seconds in which something had to wait.
     pub wait_cpu: u64 = 0, pub wait_memory: u64 = 0, pub wait_io: u64 = 0,
@@ -84,7 +97,13 @@ pub struct State {
     pub heat: u64 = 0,
     pub disks: Vec<Disk> = [], pub eaters: Vec<Eater> = [], pub agents: Vec<Eater> = [],
     pub jobs: Vec<Job> = [], pub queue: Vec<Waiting> = [],
-    pub services: Vec<Service> = [], pub services_running: u64 = 0, pub services_known: bool = false,
+    /// `services` are the ones this machine is meant to run and that do not, `others_failed` the rest.
+    pub services: Vec<Service> = [], pub others_failed: Vec<Service> = [], pub services_running: u64 = 0, pub services_known: bool = false,
+    /// This machine's own clock, in seconds since 1970.
+    pub wall_s: i64 = 0,
+    /// What the owner has been told already, so that only one machine tells it.
+    pub told: Vec<str> = [], pub tells: bool = false,
+    pub boats: Vec<Boat> = [], pub boat_today_cents: u64 = 0, pub boat_known: bool = false,
     /// What jobs may use at most, and right now.
     pub takes: bool = false, pub limit_cores: u64 = 0, pub limit_mb: u64 = 0, pub cap_cores: u64 = 0, pub why_not: str = "",
 }
@@ -92,9 +111,16 @@ pub struct State {
 @derive(std.Json)
 pub struct Disk { pub at: str, pub total_mb: u64, pub free_mb: u64 }
 
+/// A cloud machine. `mine` was started by bleet, and only those are ever deleted.
+@derive(std.Json)
+pub struct Boat {
+    pub name: str, pub size: str = "", pub state: str = "", pub mine: bool = false, pub age_ms: u64 = 0, pub cents_today: u64 = 0,
+    pub cores: u64 = 0, pub cpu: u64 = 0, pub given: u64 = 0,
+}
+
 /// One machine as another one sees it. `silent_ms` counts from the last word heard.
 @derive(std.Json)
-pub struct Seen { pub name: str, pub state: Option<State> = .None, pub silent_ms: u64 = 0, pub down: bool = false, pub sleeps: bool = false }
+pub struct Seen { pub name: str, pub state: Option<State> = .None, pub silent_ms: u64 = 0, pub down: bool = false, pub sleeps: bool = false, pub clock_off_s: i64 = 0 }
 
 /// Programs of one name together. `cpu` is thousandths of one core.
 @derive(std.Json)
@@ -114,6 +140,21 @@ pub struct Waiting { pub from: str, pub what: str, pub cores: u64, pub memory_mb
 @derive(std.Json)
 pub struct Service { pub name: str, pub state: str }
 
+/// A job's name as an agent wrote it. It is shown to anyone who sees the page, so what could be an
+/// address or a path goes.
+pub fn plain_title(s: str) -> str {
+    let out = ""
+    for word in s.replace("\n", " ").replace("\t", " ").split(" ") {
+        if word.is_empty() || word.contains("@") || word.starts_with("/") || word.starts_with("~") || word.contains("=") { continue }
+        let fine = true
+        for b in std.bytes.of_str(word) { if b < 32 || b == 127 || b == '<' || b == '>' || b == '\\' { fine = false } }
+        if !fine || out.len() + word.len() > 60 { continue }
+        if !out.is_empty() { out.push(" ") }
+        out.push(word)
+    }
+    if out.is_empty() { "script" } else { out }
+}
+
 /// A program's name as it may be shown: a few plain characters, never a path or an argument.
 pub fn plain_name(s: str) -> str {
     let b = std.bytes.of_str(s)
@@ -131,6 +172,11 @@ pub fn plain_name(s: str) -> str {
 test "a shown name never carries a path, an address or an argument" {
     assert plain_name("/home/someone/bin/cargo") == "cargo" && plain_name("node --token=x") == "node" && plain_name("a@example.test") == "a"
     assert plain_name("") == "program" && plain_name("\u{e9}") == "program" && plain_name("/x/") == "program"
+}
+
+test "a job's name keeps its words and loses addresses and paths" {
+    assert plain_title("t3code tests, web") == "t3code tests, web" && plain_title("build for a@example.test in /home/x now") == "build for in now"
+    assert plain_title("") == "script" && plain_title("KEY=1") == "script" && plain_title("caf\u{e9}") == "caf\u{e9}"
 }
 
 test "a state from a newer machine is still read" {

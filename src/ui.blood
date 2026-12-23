@@ -19,14 +19,14 @@ const PAGE: str = r###"<!doctype html>
   color-scheme: light;
   --page: #f4f4f4; --panel: #fff; --up: #fff; --soft: #efefef; --track: #e6e6e6; --line: #ebebeb; --grid: #f0f0f0;
   --ink: #111; --ink2: #6a6a6a; --ink3: #7a7a7a; --bad: #c42b2a; --low: #96640a; --shadow: 0 12px 40px #0002;
-  --cpu: #257de0; --job: #e4611c; --mem: #00a383; --disk: #6a4ce2;
+  --cpu: #257de0; --job: #e4611c; --mem: #00a383; --disk: #6a4ce2; --steal: #d8447f;
 }
 @media (prefers-color-scheme: dark) {
   :root {
     color-scheme: dark;
     --page: #000; --panel: #101010; --up: #2b2b2b; --soft: #1b1b1b; --track: #292929; --line: #1e1e1e; --grid: #191919;
     --ink: #fff; --ink2: #9b9b9b; --ink3: #858585; --bad: #f0706c; --low: #e6b758; --shadow: 0 12px 40px #000c;
-    --cpu: #338ced; --job: #f07a3a; --mem: #00a888; --disk: #9887ef;
+    --cpu: #338ced; --job: #f07a3a; --mem: #00a888; --disk: #9887ef; --steal: #ee7fac;
   }
 }
 * { box-sizing: border-box; margin: 0; }
@@ -63,6 +63,7 @@ header { display: flex; align-items: center; gap: 12px; min-height: 36px; }
 .top .two { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .top .big { margin-left: auto; font-size: 44px; line-height: 1.1; font-weight: 600; letter-spacing: -.035em; white-space: nowrap; }
 .top .big.word { font-size: 30px; line-height: 1.6; }
+.top .big small { font-size: 15px; font-weight: 400; letter-spacing: 0; color: var(--ink2); margin-left: 7px; }
 .graph { position: relative; margin: 10px 0 18px; }
 .graph svg { display: block; width: 100%; height: 190px; overflow: visible; touch-action: pan-y; cursor: crosshair; }
 .graph text { fill: var(--ink3); font-size: 13px; }
@@ -225,11 +226,12 @@ const bar = (key, color, name, value, share) => `<div class="bar"><div><span>${e
 function machine(m, i) {
   const el = document.getElementById("m" + i);
   el.classList.toggle("off", m.down || !m.known);
-  draw(`t${i}`, `<h2>${esc(m.name)}</h2><span class="two num">${m.known ? `${m.cores} cores${m.heat ? `, ${m.heat}\u00b0` : ""}` : ""}</span>` + (m.down ? `<span class="big word ${m.sleeps ? "two" : "bad"}">${m.sleeps ? "Asleep" : "Down"}</span>` : `<span class="big num">${m.known ? pct(m.cpu) : ""}</span>`));
+  draw(`t${i}`, `<h2>${esc(m.name)}</h2><span class="two num">${m.known ? `${m.cores} cores${m.heat ? `, ${m.heat}\u00b0` : ""}` : ""}</span>` + (m.down ? `<span class="big word ${m.sleeps ? "two" : "bad"}">${m.sleeps ? "Asleep" : "Down"}</span>` : `<span class="big num">${m.known ? `${pct(m.cpu)}<small>processor</small>` : ""}</span>`));
   if (!m.known) { draw(`b${i}`, ""); draw(`e${i}`, ""); return; }
   const disks = m.disks.map((d, k) => bar(`d${i}${k}`, "disk", m.disks.length > 1 ? "Disk " + d.at : "Disk", `${gb(d.free_mb)} free`, 1 - d.free_mb / d.total_mb)).join("");
   const lid = m.takes ? bar(`j${i}`, "job", "Given to jobs", `${running(m).reduce((n, j) => n + j.cores, 0)} of ${m.limit_cores} cores`, running(m).reduce((n, j) => n + j.cores, 0) / Math.max(1, m.limit_cores)) : "";
-  draw(`b${i}`, bar(`r${i}`, "mem", "Memory", part(m.used_mb, m.memory_mb), m.used_mb / m.memory_mb) + disks + (m.swap_used_mb > 256 ? bar(`s${i}`, "mem", "Swap", part(m.swap_used_mb, m.swap_mb), m.swap_used_mb / m.swap_mb) : "") + lid);
+  const taken = m.steal >= 20 ? bar(`p${i}`, "steal", "Taken by provider", `${+(m.steal * m.cores / 1000).toFixed(1)} of ${m.cores} cores`, m.steal / 1000) : "";
+  draw(`b${i}`, bar(`r${i}`, "mem", "Memory", part(m.used_mb, m.memory_mb), m.used_mb / m.memory_mb) + disks + (m.swap_used_mb > 256 ? bar(`s${i}`, "mem", "Swap", part(m.swap_used_mb, m.swap_mb), m.swap_used_mb / m.swap_mb) : "") + lid + taken);
   draw(`e${i}`, m.eaters.length ? `<table>${m.eaters.slice(0, 5).map(e => `<tr><td>${esc(e.name)}${e.n > 1 ? ` <span class="two num">${e.n}</span>` : ""}</td><td class="num">${e.cpu >= 10 ? cores(e.cpu) : ""}</td><td class="num two">${gb(e.mb)}</td></tr>`).join("")}</table>` : "");
 }
 
@@ -253,12 +255,12 @@ function graph(m, i) {
       run.push([at, v]);
     });
     const last = out[out.length - 1];
-    if (!m.down && m.known) { const v = pick === line.cpu ? m.cpu : m.cpu_jobs; if (last && to - last[last.length - 1][0] < past.step * 3) last.push([to, v]); else out.push([[to, v]]); }
+    if (!m.down && m.known) { const v = pick === line.cpu ? m.cpu : pick === line.jobs ? m.cpu_jobs : m.steal; if (last && to - last[last.length - 1][0] < past.step * 3) last.push([to, v]); else out.push([[to, v]]); }
     return out;
   };
   const path = r => "M" + r.map(p => x(p[0]).toFixed(1) + " " + y(p[1]).toFixed(1)).join("L");
   const area = r => path(r) + `L${x(r[r.length - 1][0]).toFixed(1)} ${B}L${x(r[0][0]).toFixed(1)} ${B}z`;
-  const all = runs(line.cpu), jobs = runs(line.jobs);
+  const all = runs(line.cpu), jobs = runs(line.jobs), steal = runs(line.steal);
   let out = `<defs><linearGradient id="f${i}" x1="0" x2="0" y1="${T}" y2="${B}" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="var(--cpu)" stop-opacity=".36"/><stop offset="1" stop-color="var(--cpu)" stop-opacity="0"/></linearGradient></defs>`;
   for (const v of [0, 500, 1000]) out += `<path d="M${L} ${Math.round(y(v)) + .5}H${R}" stroke="var(--${v ? "grid" : "track"})"/><text x="${L - 10}" y="${y(v) + 4.5}" text-anchor="end">${v / 10}%</text>`;
   const gap = STEP[range][1], zone = new Date().getTimezoneOffset() * MIN;
@@ -267,9 +269,11 @@ function graph(m, i) {
     if (X < L + 14 || X > R - 18) continue;
     out += `<text x="${X}" y="${H - 4}" text-anchor="middle">${range === "week" ? new Date(at).toLocaleDateString([], { weekday: "short" }) : clock(at)}</text>`;
   }
-  const edges = [[from, from], ...all.map(r => [r[0][0], r[r.length - 1][0]]), [to, to]];
+  // Before its first word there is nothing to miss. After it, a hole is a hole.
+  const edges = [...all.map(r => [r[0][0], r[r.length - 1][0]]), [to, to]];
   for (let k = 1; k < edges.length; k++) { const a = x(edges[k - 1][1]), b = x(edges[k][0]); if (b - a > 110) out += `<text x="${(a + b) / 2}" y="${(T + B) / 2 + 4}" text-anchor="middle">Nothing heard</text>`; }
   for (const r of all) out += r.length > 1 ? `<path d="${area(r)}" fill="url(#f${i})"/><path d="${path(r)}" fill="none" stroke="var(--cpu)" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>` : `<circle cx="${x(r[0][0])}" cy="${y(r[0][1])}" r="2" fill="var(--cpu)"/>`;
+  for (const r of steal) if (r.length > 1 && r.some(p => p[1] >= 20)) out += `<path d="${path(r)}" fill="none" stroke="var(--steal)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
   for (const r of jobs) if (r.length > 1 && r.some(p => p[1] > 5)) out += `<path d="${path(r)}" fill="none" stroke="var(--job)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
   out += `<path class="cross" d="M0 ${T}V${B}" stroke="var(--ink3)" visibility="hidden"/>`;
   svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
@@ -279,7 +283,7 @@ function graph(m, i) {
   svg.onpointermove = svg.onpointerdown = e => {
     const px = Math.max(L, Math.min(R, e.clientX - svg.getBoundingClientRect().left)), at = from + (px - L) / (R - L) * (to - from), k = Math.round((at - first) / past.step);
     const one = (color, name, v) => `<div><i class="key" style="background:var(--${color})"></i><span>${name}</span><span class="num">${pct(v)}</span></div>`;
-    tip.innerHTML = `<span class="two num">${range === "week" ? new Date(at).toLocaleDateString([], { weekday: "long" }) + ", " : ""}${clock(at)}</span>` + (k >= 0 && k < past.points && line.cpu[k] !== null ? one("cpu", "Processor", line.cpu[k]) + (line.jobs[k] > 5 ? one("job", "Jobs", line.jobs[k]) : "") + one("mem", "Memory", line.memory[k]) + one("disk", "Disk", line.disk[k]) : `<div>Nothing heard</div>`);
+    tip.innerHTML = `<span class="two num">${range === "week" ? new Date(at).toLocaleDateString([], { weekday: "long" }) + ", " : ""}${clock(at)}</span>` + (k >= 0 && k < past.points && line.cpu[k] !== null ? one("cpu", "Processor", line.cpu[k]) + (line.jobs[k] > 5 ? one("job", "Jobs", line.jobs[k]) : "") + (line.steal[k] >= 20 ? one("steal", "Taken by provider", line.steal[k]) : "") + one("mem", "Memory", line.memory[k]) + one("disk", "Disk", line.disk[k]) : `<div>Nothing heard</div>`);
     tip.hidden = false;
     cross.setAttribute("visibility", "visible");
     cross.setAttribute("transform", `translate(${px} 0)`);
@@ -309,7 +313,7 @@ function others() {
   const services = state.machines.filter(m => !m.down && m.services_known);
   return `<h2>Agents <span class="num">${agents.reduce((n, a) => n + a.n, 0) || ""}</span></h2>`
     + (agents.map(a => `<div class="item"><div><b>${esc(a.name)}</b> <span class="two num">${a.n > 1 ? a.n : ""}</span><div class="sub">${esc(a.on)}</div></div><div class="num">${cores(a.cpu)}<div class="sub">${gb(a.mb)}</div></div></div>`).join("") || `<p class="none">None at work.</p>`)
-    + `<h2 style="margin:22px 0 8px">Services</h2>` + (state.machines.filter(m => !m.down && m.known).map(m => { const bad = m.services.length; return `<div class="item"><b>${esc(m.name)}</b><span class="num ${bad ? "bad" : "two"}">${!m.services_known ? "Not reported" : bad ? `${bad} failed` : `${m.services_running} running`}</span></div>`; }).join(""));
+    + `<h2 style="margin:22px 0 8px">Services</h2>` + state.machines.filter(m => !m.down && m.known).map(m => { const bad = m.services, odd = m.others_failed.length; return `<div class="item"><div><b>${esc(m.name)}</b>${bad.map(v => `<div class="bad">${esc(v.name)} ${v.state === "failed" ? "failed" : v.state === "restarting" ? "keeps restarting" : "does not run"}</div>`).join("")}</div><div class="num two">${m.services_known ? `${m.services_running} running` : "Not reported"}${odd ? `<div title="${esc(m.others_failed.join(", "))}">${odd} other${odd > 1 ? "s" : ""} failed</div>` : ""}</div></div>`; }).join("");
 }
 
 // Page

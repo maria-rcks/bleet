@@ -23,6 +23,8 @@ pub shareable extern service C {
     fn symlink(@ptr target: [u8], @ptr path: [u8]) -> i32 = "symlink";
     fn rmdir(@ptr path: [u8]) -> i32 = "rmdir";
     fn pwrite(fd: i32, buf: [u8], at: i64) -> i64 fails { std.os.Errno } = "pwrite";
+    fn flock(fd: i32, how: i32) -> i32 = "flock";
+    fn socketpair(family: i32, kind: i32, protocol: i32, mut fds: std.sys.PipePair) -> i32 = "socketpair";
     fn waitpid(pid: i32, mut status: i32, flags: i32) -> i32 = "waitpid";
 }
 
@@ -54,6 +56,35 @@ pub fn disk(path: str) -> Option<(u64, u64)> needs { C } {
     // Linux: f_bsize, f_frsize, f_blocks, f_bfree, f_bavail as words. macOS: the counts are 32 bits.
     if std.os.linux() { return .Some((b[2].saturating_mul(b[1]), b[4].saturating_mul(b[1]))) }
     .Some(((b[2] & 0xffff_ffff).saturating_mul(b[1]), (b[3] & 0xffff_ffff).saturating_mul(b[1])))
+}
+
+/// Starts a program with one end of a socket pair as its standard input and output, in a process group
+/// of its own. Gives its number and our end, or `.None`.
+pub fn start_talking(argv: Vec<str>) -> Option<(i32, i32)> needs { C, std.sys.ProcSys, std.sys.Env } {
+    let fds = std.sys.PipePair { read: -1, write: -1 }
+    // AF_UNIX, SOCK_STREAM, both ends closed in other programs.
+    let stream: i32 = if std.os.linux() { 1 | 0x80000 } else { 1 }
+    if C.socketpair(1, stream, 0, mut fds) != 0 { return .None }
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    let pid = std.sys.SpawnPid { value: 0 }
+    let _ = std.sys.ProcSys.actions_init(mut actions)
+    let _ = std.sys.ProcSys.actions_dup(mut actions, fds.write, 0)
+    let _ = std.sys.ProcSys.actions_dup(mut actions, fds.write, 1)
+    let _ = std.sys.ProcSys.attrs_init(mut attrs)
+    let _ = std.sys.ProcSys.attrs_flags(mut attrs, std.sys.SPAWN_SETPGROUP)
+    let rc = std.sys.ProcSys.spawn_attrs(mut pid, argv[0], .Some(actions), .Some(attrs), argv, std.sys.inherited_env()) catch { _ => -1 }
+    let _ = std.sys.ProcSys.actions_destroy(mut actions)
+    let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
+    let _ = C.close(fds.write)
+    if rc != 0 || pid.value <= 0 { let _ = C.close(fds.read); return .None }
+    .Some((pid.value, fds.read))
+}
+
+/// The home of a user, from the system's list of users.
+pub fn home_of(user: str) -> str needs { std.sys.Fs } {
+    for line in text("/etc/passwd").lines() { let f = line.split(":"); if f.len() >= 7 && f[0] == user { return f[5].clone() } }
+    ""
 }
 
 /// How a file looks without following a link, or `.None` when nothing is there.

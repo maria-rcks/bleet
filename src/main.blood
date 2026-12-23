@@ -7,11 +7,12 @@ bleet ps [--all]                   jobs on all machines; --all with the ones tha
 bleet logs <job>                   what a job has printed, and prints
 bleet stop <job>                   end a job
 bleet serve                        the agent, one per machine
-bleet key                          this machine's public key
+bleet key [--new]                  this machine's certificate; --new makes the next one
 
 run:
   --cores <n>      cores it may use (default 2)
   --memory <size>  memory it may use, such as 8g (default 4g)
+  --name <words>   what to call the job; everyone who opens the page can read it
   --on <machine>   only there
   --with <path>    send this too, though it is ignored or looks secret
   --back <path>    bring this back afterwards; . is every changed file
@@ -24,7 +25,7 @@ run:
 priv fn usage(why: str) -> bleet.sys.Trouble { bleet.sys.Trouble { why: "$why. See bleet --help" } }
 
 priv fn options(args: Vec<str>) -> bleet.run.Options fails { bleet.sys.Trouble } {
-    let o = bleet.run.Options { cores: 2, memory_mb: 4096, on: "", with: [], back: [], env: [], stdin: false, again: false, quiet: false, argv: [] }
+    let o = bleet.run.Options { cores: 2, memory_mb: 4096, on: "", name: "", with: [], back: [], env: [], stdin: false, again: false, quiet: false, argv: [] }
     let i: u64 = 0
     while i < args.len() {
         let a = args[i].clone()
@@ -40,6 +41,7 @@ priv fn options(args: Vec<str>) -> bleet.run.Options fails { bleet.sys.Trouble }
         if name == "--cores" { o.cores = std.num.parse_u64(value) ?? 0; if o.cores == 0 || o.cores > 1024 { fail usage("--cores is a number of cores") } }
         else if name == "--memory" { o.memory_mb = bleet.run.parse_memory(value) ?? fail usage("--memory is a size such as 8g") }
         else if name == "--on" { o.on = value }
+        else if name == "--name" { o.name = value }
         else if name == "--with" { o.with.push(value) }
         else if name == "--back" { o.back.push(value) }
         else if name == "--env" { o.env.push(value) }
@@ -49,7 +51,7 @@ priv fn options(args: Vec<str>) -> bleet.run.Options fails { bleet.sys.Trouble }
     o
 }
 
-priv fn go(args: Vec<str>) -> u8 needs { std.sys.Host, bleet.sys.C, std.sys.ProcSys } fails { bleet.sys.Trouble } {
+priv fn go(args: Vec<str>) -> u8 needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } fails { bleet.sys.Trouble } {
     let verb = if args.is_empty() { "--help" } else { args[0].clone() }
     let rest = if args.len() > 1 { args.slice(1, args.len()) } else { [] }
     if verb == "run" { return bleet.run.run(options(rest)?)? }
@@ -59,17 +61,20 @@ priv fn go(args: Vec<str>) -> u8 needs { std.sys.Host, bleet.sys.C, std.sys.Proc
         return if verb == "logs" { bleet.fleet.logs(rest[0])? } else { bleet.fleet.stop(rest[0])? }
     }
     if verb == "serve" { bleet.serve.run()?; return 0 }
-    if verb == "key" { let _ = try std.sys.Stdio.write_out("${bleet.config.public(bleet.config.secret()?)}\n"); return 0 }
+    if verb == "key" { let _ = try std.sys.Stdio.write_out("${bleet.config.show_key(rest.contains("--new"))?}\n"); return 0 }
     if verb == "__keep" && rest.len() == 1 { return bleet.keeper.keep(rest[0]) }
     if verb == "__enter" { return bleet.keeper.enter(rest) }
+    if verb == "__as" { return bleet.keeper.become(rest) }
+    if verb == "__signal" { return bleet.keeper.signal(rest) }
+    if verb == "__hands" { return bleet.hands.run() }
     if verb == "--help" || verb == "help" || verb == "-h" { let _ = try std.sys.Stdio.write_out(HELP); return 0 }
     fail usage("there is no command $verb")
 }
 
 pub fn main() -> u8 needs { std.sys.Host } {
-    provide { bleet.sys.C, std.sys.ProcSys } {
+    provide { bleet.sys.C, std.sys.ProcSys, std.Unsafe } { provide { mutual.Native } {
         try { go(std.os.args())? } catch { bleet.sys.Trouble { why } => { std.sys.Stdio.eprintln("bleet: $why"); bleet.run.FAILED } }
-    }
+    } }
 }
 
 test "options are read, and mistakes are named" {

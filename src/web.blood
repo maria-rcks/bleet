@@ -18,12 +18,11 @@ const NEWS_MS: u64 = 2_000
 const MOST: u64 = 64
 
 pub fn Web.empty() -> Web { Web { all: [], told: 0 } }
-pub fn Web.new(_cfg: bleet.config.Config) -> Web { Web.empty() }
 
 priv fn token(slot: u64, gen: u64) -> u64 { (1 << 31) + slot + (gen & 0xff_ffff) * (1 << 32) }
 
 /// The address at the other end, or empty when the kernel does not tell.
-priv fn peer_of(fd: i32) -> str needs { bleet.sys.C } {
+pub fn peer_of(fd: i32) -> str needs { bleet.sys.C } {
     let b: [u8; 128] = [0; 128]
     let n: u32 = 128
     if bleet.sys.C.getpeername(fd, mut b, mut n) != 0 { return "" }
@@ -34,6 +33,8 @@ priv fn peer_of(fd: i32) -> str needs { bleet.sys.C } {
     let o: [u8; 16] = [0; 16]
     for i in 0..16 { o[i] = b[8 + i] }
     if o[0] == 0xfe { return "" }
+    // An IPv4 address that came through an IPv6 socket is that IPv4 address.
+    if o[10] == 255 && o[11] == 255 && o[0] == 0 { return std.sys.Ipv4Addr.from_octets([o[12], o[13], o[14], o[15]]).text() }
     std.sys.Ipv6Addr.from_octets(o).text()
 }
 

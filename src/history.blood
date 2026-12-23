@@ -2,7 +2,7 @@
 namespace bleet.history
 
 @derive(Copy)
-pub struct Minute { pub at: u64, pub cpu: u64, pub jobs: u64, pub memory: u64, pub disk: u64, pub wait: u64, pub heat: u64 }
+pub struct Minute { pub at: u64, pub cpu: u64, pub jobs: u64, pub memory: u64, pub disk: u64, pub steal: u64, pub heat: u64 }
 
 const SIZE: u64 = 16
 const KEEP: u64 = 31 * 1440
@@ -10,7 +10,7 @@ const KEEP: u64 = 31 * 1440
 pub struct Line { priv path: str, pub all: Vec<Minute>, priv sum: Minute, priv n: u64 }
 pub struct History { pub lines: Vec<Line> }
 
-priv fn blank(at: u64) -> Minute { Minute { at, cpu: 0, jobs: 0, memory: 0, disk: 0, wait: 0, heat: 0 } }
+priv fn blank(at: u64) -> Minute { Minute { at, cpu: 0, jobs: 0, memory: 0, disk: 0, steal: 0, heat: 0 } }
 
 fn unpack(d: [u8]) -> Vec<Minute> {
     let out: Vec<Minute> = []
@@ -21,7 +21,7 @@ fn unpack(d: [u8]) -> Vec<Minute> {
         m.jobs = (r.u16_le() ?? 0).to_u64()
         m.memory = (r.u16_le() ?? 0).to_u64()
         m.disk = (r.u16_le() ?? 0).to_u64()
-        m.wait = (r.u16_le() ?? 0).to_u64()
+        m.steal = (r.u16_le() ?? 0).to_u64()
         m.heat = (r.u16_le() ?? 0).to_u64()
         // A clock that was set back leaves older minutes behind newer ones. The later word counts.
         while out.len() > 0 && out[out.len() - 1].at >= m.at { let _ = out.pop() ?? break }
@@ -34,7 +34,7 @@ fn pack(all: [Minute]) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.new()
     for m in all {
         b.push_u32_le(m.at.to_u32())
-        for v in [m.cpu, m.jobs, m.memory, m.disk, m.wait, m.heat] { b.push_u16_le(std.num.min(v, 65535).to_u16()) }
+        for v in [m.cpu, m.jobs, m.memory, m.disk, m.steal, m.heat] { b.push_u16_le(std.num.min(v, 65535).to_u16()) }
     }
     b
 }
@@ -64,7 +64,7 @@ fn moment(at: u64, s: bleet.talk.State) -> Minute {
     m.jobs = s.cpu_jobs
     m.memory = s.used_mb.saturating_mul(1000) / std.num.max(s.memory_mb, 1)
     for d in s.disks { m.disk = std.num.max(m.disk, 1000u64.saturating_sub(d.free_mb.saturating_mul(1000) / std.num.max(d.total_mb, 1))) }
-    m.wait = std.num.max(s.wait_memory, s.wait_io)
+    m.steal = s.steal
     m.heat = s.heat
     m
 }
@@ -74,14 +74,14 @@ pub fn History.add(mut h: History, i: u64, wall_ns: i64, s: bleet.talk.State) ne
     if h.lines[i].n > 0 && h.lines[i].sum.at != at { h.lines[i].close() }
     let m = moment(at, s)
     let was = h.lines[i].sum
-    h.lines[i].sum = Minute { at, cpu: was.cpu + m.cpu, jobs: was.jobs + m.jobs, memory: was.memory + m.memory, disk: was.disk + m.disk, wait: was.wait + m.wait, heat: was.heat + m.heat }
+    h.lines[i].sum = Minute { at, cpu: was.cpu + m.cpu, jobs: was.jobs + m.jobs, memory: was.memory + m.memory, disk: was.disk + m.disk, steal: was.steal + m.steal, heat: was.heat + m.heat }
     h.lines[i].n += 1
 }
 
 priv fn Line.close(mut l: Line) needs { bleet.sys.C } {
     let n = l.n
     let t = l.sum
-    let m = Minute { at: t.at, cpu: t.cpu / n, jobs: t.jobs / n, memory: t.memory / n, disk: t.disk / n, wait: t.wait / n, heat: t.heat / n }
+    let m = Minute { at: t.at, cpu: t.cpu / n, jobs: t.jobs / n, memory: t.memory / n, disk: t.disk / n, steal: t.steal / n, heat: t.heat / n }
     l.n = 0
     l.sum = blank(0)
     while l.all.len() > 0 && l.all[l.all.len() - 1].at >= m.at { let _ = l.all.pop() ?? break }
@@ -92,6 +92,9 @@ priv fn Line.close(mut l: Line) needs { bleet.sys.C } {
 }
 
 pub fn History.save(mut h: History) needs { bleet.sys.C } { for i in 0..h.lines.len() { if h.lines[i].n > 0 { h.lines[i].close() } } }
+
+/// When this machine was last heard, in nanoseconds since 1970, or 0.
+pub fn Line.last(l: Line) -> i64 { if l.all.is_empty() { 0 } else { l.all[l.all.len() - 1].at.to_i64() * 60_000_000_000 } }
 
 /// The last `points` steps of `step` minutes up to `to`, averaged. `.None` where nothing was heard.
 pub fn Line.over(l: Line, to: u64, step: u64, points: u64) -> Vec<Option<Minute>> {
@@ -106,20 +109,20 @@ pub fn Line.over(l: Line, to: u64, step: u64, points: u64) -> Vec<Option<Minute>
         if m.at > to { continue }
         let i = (m.at - from - 1) / step
         let s = sums[i]
-        sums[i] = Minute { at: 0, cpu: s.cpu + m.cpu, jobs: s.jobs + m.jobs, memory: s.memory + m.memory, disk: s.disk + m.disk, wait: s.wait + m.wait, heat: s.heat + m.heat }
+        sums[i] = Minute { at: 0, cpu: s.cpu + m.cpu, jobs: s.jobs + m.jobs, memory: s.memory + m.memory, disk: s.disk + m.disk, steal: s.steal + m.steal, heat: s.heat + m.heat }
         counts[i] += 1
     }
     let out: Vec<Option<Minute>> = []
     for i in 0..points {
         let n = counts[i]
         let s = sums[i]
-        out.push(if n == 0 { .None } else { .Some(Minute { at: from + (i + 1) * step, cpu: s.cpu / n, jobs: s.jobs / n, memory: s.memory / n, disk: s.disk / n, wait: s.wait / n, heat: s.heat / n }) })
+        out.push(if n == 0 { .None } else { .Some(Minute { at: from + (i + 1) * step, cpu: s.cpu / n, jobs: s.jobs / n, memory: s.memory / n, disk: s.disk / n, steal: s.steal / n, heat: s.heat / n }) })
     }
     out
 }
 
 test "minutes come back from disk, a gap stays a gap, and a clock set back does not break the line" {
-    let one = Minute { at: 100, cpu: 500, jobs: 1, memory: 2, disk: 3, wait: 4, heat: 5 }
+    let one = Minute { at: 100, cpu: 500, jobs: 1, memory: 2, disk: 3, steal: 4, heat: 5 }
     let all = [one, Minute { at: 101, cpu: 700, ..one }, Minute { at: 104, ..one }]
     let back = unpack(pack(all))
     assert back.len() == 3 && back[1].cpu == 700 && back[2].at == 104

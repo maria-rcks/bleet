@@ -1,0 +1,146 @@
+/// Tells the owner outside the page. Every agent sees the same trouble, so the first machine in the
+/// list that is up and has a command for it does the telling, and the others see that it was told.
+namespace bleet.alert
+
+/// Something that is wrong now, and for how long.
+pub struct Trouble { pub key: str, pub text: str, pub back: str, pub age_ms: u64, pub after_ms: u64 }
+
+@derive(std.Json)
+pub struct Told { key: str, back: str, at_s: i64 }
+
+pub struct Teller { priv path: str, pub told: Vec<Told>, priv pid: i32, priv saying: Vec<Told>, priv clearing: str, priv next: u64, pub broken: bool, priv fails: u64 }
+
+/// A machine that is silent this long is worth a message. Restarts are shorter.
+const SILENT_MS: u64 = 60_000
+const FULL_MS: u64 = 300_000
+const AGAIN_MS: u64 = 60_000
+
+pub fn Teller.load(path: str) -> Teller needs { std.sys.Fs } {
+    let told = try { std.json.decode<Vec<Told>>(std.sys.Fs.read_text(path)?)? } catch { _ => [] }
+    Teller { path: path.clone(), told, pid: 0, saying: [], clearing: "", next: 0, broken: false, fails: 0 }
+}
+
+/// `14:02` where this machine is.
+priv fn clock(ns: i64) -> str needs { std.sys.Clock } {
+    let zone = std.sys.Clock.zone_offset(std.time.Timestamp { ns }) ?? 0
+    let m = (ns / 1_000_000_000 + zone) / 60
+    let two = ((m / 60 % 24) * 100 + m % 60 + 10000).to_u64()
+    let t = "$two"
+    "${t[1..3]}:${t[3..5]}"
+}
+
+/// What is wrong in the fleet, as this machine sees it.
+pub fn troubles(all: Vec<bleet.talk.Seen>, me: str, wall: i64) -> Vec<Trouble> needs { std.sys.Clock } {
+    let out: Vec<Trouble> = []
+    for x in all {
+        let age = bleet.fleet.span(x.silent_ms)
+        if x.down {
+            if !x.sleeps && x.name != me { out.push(Trouble { key: "down ${x.name}", text: "${x.name} has not answered since ${clock(wall - x.silent_ms.to_i64() * 1_000_000)}, for $age", back: "${x.name} answers again", age_ms: x.silent_ms, after_ms: SILENT_MS }) }
+            continue
+        }
+        let .Some(s) = x.state else { continue }
+        for d in s.disks { if is_full(d) { out.push(Trouble { key: "disk ${x.name} ${d.at}", text: "${x.name} has ${d.free_mb / 1024} GB left on ${bleet.page.disk_name(d.at)}", back: "", age_ms: 0, after_ms: FULL_MS }) } }
+        for v in s.services { let n = bleet.talk.plain_name(v.name); out.push(Trouble { key: "service ${x.name} $n", text: "$n does not run on ${x.name}", back: "$n runs again on ${x.name}", age_ms: 0, after_ms: SILENT_MS }) }
+        let off = if x.clock_off_s < 0 { -x.clock_off_s } else { x.clock_off_s }
+        if off > 120 { out.push(Trouble { key: "clock ${x.name}", text: "The clock of ${x.name} is ${bleet.fleet.span(off.to_u64() * 1000)} ${if x.clock_off_s < 0 { "behind" } else { "ahead" }}", back: "", age_ms: 0, after_ms: SILENT_MS }) }
+    }
+    out
+}
+
+pub fn is_full(d: bleet.talk.Disk) -> bool { d.free_mb.saturating_mul(100) < d.total_mb.saturating_mul(7) }
+
+/// Whether this machine is the one to speak: the first in the list that is up and can. A machine that
+/// hears nobody at all is more likely cut off itself, and keeps quiet until it hears someone.
+pub fn is_teller(cfg: bleet.config.Config, all: Vec<bleet.talk.Seen>, me: u64, broken: bool) -> bool {
+    if cfg.machines[me].alert.is_empty() || broken { return false }
+    if all.len() > 1 && !all.any({ x => !x.down && x.name != cfg.machines[me].name }) { return false }
+    for i in 0..me { if i < all.len() && !all[i].down && all[i].state is .Some(s) && s.tells { return false } }
+    true
+}
+
+/// When each trouble began, for those that say no age themselves.
+pub struct Began { priv at: Map<str, u64> }
+pub fn Began.new() -> Began { Began { at: Map.new() } }
+
+/// Fills in ages, and forgets what is over.
+pub fn Began.age(mut b: Began, mut all: Vec<Trouble>, now: u64) {
+    let next: Map<str, u64> = Map.new()
+    for t in mut all {
+        let since = b.at.get_cloned(t.key) ?? now
+        next.insert(t.key.clone(), since)
+        if t.age_ms == 0 { t.age_ms = now - since }
+    }
+    b.at = move next
+}
+
+pub fn Teller.keys(t: Teller) -> Vec<str> { [x.key.clone() for x in t.told] }
+
+priv fn Teller.save(t: Teller) needs { std.sys.Fs } { let _ = try bleet.sys.replace(t.path, std.json.encode(t.told)) }
+
+/// Says one thing at a time. `elsewhere` holds what another machine has told already.
+pub fn Teller.step(mut t: Teller, now: u64, wall: i64, troubles: Vec<Trouble>, elsewhere: Vec<str>, speaks: bool, command: Vec<str>) needs { std.sys.Process, std.sys.Fs, bleet.sys.C } {
+    if t.pid > 0 {
+        let status: i32 = 0
+        let r = bleet.sys.C.waitpid(t.pid, mut status, 1)
+        if r == 0 { if now < t.next { return }; let _ = bleet.sys.C.kill(-t.pid, 9); return }
+        t.pid = 0
+        if status == 0 {
+            t.fails = 0
+            t.broken = false
+            for x in t.saying { t.told.push(x.clone()) }
+            let gone = t.clearing.clone()
+            t.told = [x.clone() for x in t.told if x.key != gone]
+            t.save()
+            t.next = now
+        } else {
+            // Another machine may do better. This one tries again after a while.
+            t.fails += 1
+            t.broken = t.fails >= 2
+            t.next = now + AGAIN_MS
+            if t.fails == 1 { t.next = now + 5_000 }
+        }
+        t.saying = []
+        t.clearing = ""
+    }
+    if now < t.next { return }
+    if t.broken && now >= t.next { t.broken = false; t.fails = 1 }
+    if !speaks || command.is_empty() { return }
+    for x in troubles {
+        if x.age_ms < x.after_ms || elsewhere.contains(x.key) || t.told.any({ y => y.key == x.key }) { continue }
+        t.saying = [Told { key: x.key.clone(), back: x.back.clone(), at_s: wall / 1_000_000_000 }]
+        t.say(now, command, x.text)
+        return
+    }
+    for y in t.told {
+        if troubles.any({ x => x.key == y.key }) { continue }
+        let key = y.key.clone()
+        if y.back.is_empty() { t.told = [z.clone() for z in t.told if z.key != key]; t.save(); return }
+        let text = y.back.clone()
+        t.clearing = key
+        t.say(now, command, text)
+        return
+    }
+}
+
+priv fn Teller.say(mut t: Teller, now: u64, command: Vec<str>, text: str) needs { std.sys.Process } {
+    let cmd = std.sys.command(command[0])
+    for i in 1..command.len() { std.sys.arg(mut cmd, command[i]) }
+    std.sys.arg(mut cmd, text)
+    t.pid = bleet.serve.start_alone(cmd)
+    t.next = now + 30_000
+    if t.pid == 0 { t.saying = []; t.clearing = ""; t.fails += 1; t.broken = true; t.next = now + AGAIN_MS }
+}
+
+fn seen(name: str, down: bool, tells: bool) -> bleet.talk.Seen { bleet.talk.Seen { name: name.clone(), state: .Some(bleet.talk.State { name: name.clone(), tells }), down, silent_ms: if down { 70_000 } else { 0 } } }
+
+test "one machine speaks, the next one takes over, and one that hears nobody keeps quiet" {
+    let cfg = bleet.config.Config { machines: [bleet.config.Machine { name: "a", key: "", address: "", alert: ["x"] }, bleet.config.Machine { name: "b", key: "", address: "", alert: ["x"] }, bleet.config.Machine { name: "c", key: "", address: "" }] }
+    let up: Vec<bleet.talk.Seen> = [seen("a", false, true), seen("b", false, true), seen("c", false, false)]
+    assert is_teller(cfg, up, 0, false) && !is_teller(cfg, up, 1, false) && !is_teller(cfg, up, 2, false)
+    let a_down: Vec<bleet.talk.Seen> = [seen("a", true, true), seen("b", false, true), seen("c", false, false)]
+    assert is_teller(cfg, a_down, 1, false)
+    let a_mute: Vec<bleet.talk.Seen> = [seen("a", false, false), seen("b", false, true), seen("c", false, false)]
+    assert !is_teller(cfg, a_mute, 0, true) && is_teller(cfg, a_mute, 1, false)
+    let alone: Vec<bleet.talk.Seen> = [seen("a", false, true), seen("b", true, true), seen("c", true, false)]
+    assert !is_teller(cfg, alone, 0, false)
+}
