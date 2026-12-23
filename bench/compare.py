@@ -231,6 +231,16 @@ def far(o):
     far.after = lambda: (subprocess.run("sudo tc qdisc del dev wgc root; ssh worker sudo tc qdisc del dev wgc root", shell=True), inner.after())
     subprocess.run(f"{slow}; ssh worker '{slow}'", shell=True, check=True)
     n = 600 if o.second else 1000
+    # Every tool gets new connections, made on this line. One that lost packets on the fast network before keeps
+    # a small window from then, and is up to four times slower here. A real line does not change under it.
+    subprocess.run(["ssh", "-O", "exit", "worker"], capture_output=True)
+    subprocess.run(["ssh", "-O", "exit", "100.64.8.2"], capture_output=True)
+    subprocess.run([MUTAGEN, "daemon", "stop"], capture_output=True)
+    again = "XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user restart bleet"
+    subprocess.run(again, shell=True), there(again)
+    time.sleep(6)
+    # Once each without counting, so that all of them have one.
+    rows["bleet"](), rows["mutagen"](), far_ssh(n), far_ssh(n, True)
     return {"bleet": rows["bleet"], "ssh": lambda: far_ssh(n), "tar": lambda: far_ssh(n, True), "mutagen": rows["mutagen"]}
 
 
