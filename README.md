@@ -17,6 +17,17 @@ bleet: 3 files came back
 
 `bleet --help` lists every option.
 
+## In numbers
+
+| | |
+|---|---|
+| A small job on another machine, start to finish | 0.33 s |
+| Checking 41,001 files when nothing changed, whole call | 0.55 s |
+| A job on a new cloud machine, when no other has room | 16 s |
+| The agent while idle | 0.08% of one core, 11 to 15 MB |
+
+Measured between virtual machines in different places. bleet hasn't been compared with other job runners yet. [Everything tested](STATUS.md#tested).
+
 ## Set it up
 
 Build it with `blood build bleet.main -o ./bleet` (Blood 0.0.19, clang 16 or newer, lld). It needs OpenSSL 3 where it runs. For a Mac, `docs/build-mac.sh` has the two halves of the build.
