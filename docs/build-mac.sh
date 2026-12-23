@@ -43,7 +43,7 @@ if [ ! -f "$out/libssl.a" ]; then
   cp "$out/openssl/libssl.a" "$out/openssl/libcrypto.a" "$out/"
 fi
 
-rm -rf "$out/ir"
+rm -rf "$out/ir" "$out/parts" && mkdir "$out/parts"
 (cd "$here" && blood build bleet.main --target macos-arm64 --emit ir -o "$out/ir")
 cflags=$(sed -n 's/^cflags: //p' "$out/ir/MANIFEST.txt")
 ls "$out"/ir/*.ll | xargs -P "$(nproc)" -I{} sh -c 'clang --target=arm64-apple-macos15 -c '"$cflags"' "$1" -o "$2/$(basename "$1" .ll).o"' _ {} "$out/parts"
