@@ -54,6 +54,8 @@ pub fn keep(dir: str) -> u8 needs { std.sys.Host, bleet.sys.C } {
     // A command may close its input before all of it is there. That must not end us.
     std.sys.Process.ignore_sigpipe()
     let spec = std.json.decode<Spec>(bleet.sys.text("$dir/spec.json")) catch { _ => return 125 }
+    // A command that has started is never forgotten. Meanwhile its first process is on its way.
+    bleet.sys.make_last(dir, "spec.json")
     let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC | std.os.O_CLOEXEC
     let end = bleet.sys.C.open(bleet.sys.cpath("$dir/end"), flags, 0o600) catch { _ => { drop_pipes(spec.pipes); return 125 } }
     // Held until this process ends. An agent that was restarted meanwhile sees by it that the note comes.
@@ -65,6 +67,7 @@ pub fn keep(dir: str) -> u8 needs { std.sys.Host, bleet.sys.C } {
     let note = watch(dir, spec, log)
     let text = std.json.encode(note)
     let _ = try bleet.sys.C.pwrite(end, text, 0)
+    let _ = bleet.sys.C.fsync(end)
     0
 }
 
@@ -177,7 +180,7 @@ priv fn watch(dir: str, spec: Spec, log: i32) -> Note needs { std.sys.Host, blee
                 typing = spec.stdin
                 if typing { w.bell = bleet.sys.bell(); if bleet.sys.rings_for(w.bell, typed_at(dir)) { let _ = try std.sys.Poll.register(mut w.poller, w.bell, std.sys.Token { raw: BELL }, std.sys.Interest.of(.Readable)) } else { w.bell = -1 } }
             }
-            if line[0] == "runs" { let _ = try std.sys.write_text("$dir/pid", "$n") }
+            if line[0] == "runs" { let _ = bleet.sys.replace_private("$dir/pid", "$n") }
             if line[0] == "ended" && line.len() > 2 && w.ended is .None { w.ended = .Some((n, std.num.parse_u64(line[2]) ?? 0)) }
         }
         // Whoever would have told us how it ended was killed with it.

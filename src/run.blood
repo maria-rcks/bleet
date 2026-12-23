@@ -18,6 +18,10 @@ const DEAD_MS: u64 = 16_000
 /// While files are on their way the other side may have nothing to say for longer.
 const SENDING_MS: u64 = 120_000
 const BACKLOG: u64 = 4 << 20
+/// A machine that takes this long to answer is far away, and what goes there is made smaller from the start.
+const FAR_MS: u64 = 15
+/// For how long a machine is asked again after its connection broke in the middle of the files.
+const LOST_MS: u64 = 60_000
 /// Bytes a second between two machines, until something better is known.
 const SPEED: u64 = 40 << 20
 
@@ -63,12 +67,18 @@ priv fn Net.wait(mut n: Net, wires: Vec<(i32, bool)>, ms: u64) needs { std.sys.P
 @derive(Copy, Eq)
 priv enum Stage { Dialing, Asked, Offered, Waiting, Out }
 
-priv struct Try { at: u64, w: bleet.wire.Wire, stage: Stage, offer: Option<bleet.talk.Offer>, why: str, since: u64 }
+priv struct Try {
+    at: u64, w: bleet.wire.Wire, stage: Stage, offer: Option<bleet.talk.Offer>, why: str, since: u64,
+    /// When it was asked, and how long its answer took.
+    asked: u64 = 0, took: u64 = 0,
+}
 
 /// The whole of one `bleet run`.
 priv struct Run {
     ways: bleet.door.Ways, cfg: bleet.config.Config, o: Options, root: str, at: str, folder: str,
     list: bleet.files.Listing, net: Net, watcher_fd: i32, struck: u64, last_signal: u64, refused: Vec<str>,
+    /// When a connection broke while files were on their way. The machine is asked again for a while.
+    lost: u64 = 0,
     /// What came in one breath with the word that the job started.
     early: Vec<bleet.wire.Message>,
     /// The connection broke when the job may just have started. The machine has to say whether it did.
@@ -125,16 +135,17 @@ pub fn run(move o: Options) -> u8 needs { std.tasks.Tasks, std.sys.Host, bleet.s
         let .Some(offer) = t.offer.clone() else { continue }
         let w = t.w
         if !r.o.quiet { say(r.reason(i, offer)) }
-        match r.hand_over(mut w, offer.id, offer.known || !offer.all, signals) {
+        match r.hand_over(mut w, offer.id, offer.known || !offer.all || r.lost > 0, offer.all && t.took >= FAR_MS, signals) {
             .Started | .Unsure => {
                 r.cloud = !offer.boat.is_empty()
                 r.note_down(cache, r.cfg.machines[i].name, offer.id)
                 if r.follow(move w, i, offer.id, signals)? is .Some(code) { return code }
                 if r.never {
+                    // It says so itself, so it can be asked again.
                     r.never = false
-                    let name = r.cfg.machines[i].name.clone()
-                    say("$name did not start it${if tries < 4 { ". Looking for another" } else { "" }}")
-                    r.refused.push(name)
+                    if r.lost == 0 { r.lost = now() }
+                    say("${r.cfg.machines[i].name} did not start it${if tries < 4 { ", trying again" } else { "" }}")
+                    std.sys.Clock.sleep(std.time.millis(200))
                     continue
                 }
                 // The machine died under the job.
@@ -144,6 +155,13 @@ pub fn run(move o: Options) -> u8 needs { std.tasks.Tasks, std.sys.Host, bleet.s
             },
             // It can have started in this very moment.
             .Struck => { last_word(mut w, r.cfg, bleet.talk.STOP, offer.id, 9); return (128 + r.last_signal).to_u8() },
+            // Nothing can have started without all of its files, and those that are there need not go again.
+            .Lost => {
+                w.close()
+                if r.lost == 0 { r.lost = now() }
+                say("lost ${r.cfg.machines[i].name} while sending${if tries < 4 { ", trying again" } else { "" }}")
+                if tries < 4 { std.sys.Clock.sleep(std.time.millis(200)) }
+            },
             .Failed { why } => {
                 w.close()
                 let name = r.cfg.machines[i].name.clone()
@@ -229,17 +247,18 @@ priv fn Run.choose(mut r: Run, signals: std.sys.SignalWatcher) -> Option<Try> ne
     loop {
         if r.check_signals(signals) { for t in mut all { t.w.close() }; return .None }
         let t0 = now()
+        let patient = r.lost > 0 && t0 - r.lost < LOST_MS
         for t in mut all {
             if t.stage == .Out {
                 // A machine that comes back while we wait is asked again.
-                if told && t.w.is_dead() && t0 - t.since > 5_000 { t.w = r.ways.dial(t.at, t0)?; t.stage = .Dialing; t.since = t0 }
+                if t.w.is_dead() && (told && t0.saturating_sub(t.since) > 5_000 || patient && t0.saturating_sub(t.since) > 500) { t.w = r.ways.dial(t.at, t0)?; t.stage = .Dialing; t.since = t0 }
                 continue
             }
             let got: Vec<bleet.wire.Message> = []
             t.w.pump(t0, r.cfg, mut got)
-            if t.stage == .Dialing && t.w.is_open() { t.w.send_json(bleet.talk.ASK, ask); t.stage = .Asked }
+            if t.stage == .Dialing && t.w.is_open() { t.w.send_json(bleet.talk.ASK, ask); t.stage = .Asked; t.asked = t0 }
             for m in got {
-                if m.kind == bleet.talk.OFFER { if (try std.json.decode_bytes<bleet.talk.Offer>(m.body)) is .Ok(o) { t.offer = .Some(o); t.stage = .Offered; if first == 0 { first = t0 } } }
+                if m.kind == bleet.talk.OFFER { if (try std.json.decode_bytes<bleet.talk.Offer>(m.body)) is .Ok(o) { t.offer = .Some(o); t.stage = .Offered; t.took = t0 - t.asked; if first == 0 { first = t0 } } }
                 if m.kind == bleet.talk.WAIT || m.kind == bleet.talk.NO {
                     t.why = if (try std.json.decode_bytes<bleet.talk.Why>(m.body)) is .Ok(y) { y.why } else { "" }
                     t.stage = if m.kind == bleet.talk.WAIT { .Waiting } else { .Out }
@@ -261,11 +280,13 @@ priv fn Run.choose(mut r: Run, signals: std.sys.SignalWatcher) -> Option<Try> ne
         if offers && (!open || t0 - first >= CHOOSE_MS) { break }
         if !offers { first = 0 }
         if !open && !offers {
-            if !all.any({ t => t.stage == .Waiting }) {
+            // One that said no stays out. One that was there a moment ago may come back.
+            let hope = patient && all.any({ t => t.why == "does not answer" })
+            if !hope && !all.any({ t => t.stage == .Waiting }) {
                 let why = std.text.join([" ${r.cfg.machines[t.at].name}: ${t.why}" for t in all], ",")
                 fail bleet.sys.Trouble { why: "no machine can take this.$why" }
             }
-            if !told { told = true; say("waiting for room.${std.text.join([" ${r.cfg.machines[t.at].name}: ${t.why}" for t in all], ",")}") }
+            if !told && !hope { told = true; say("waiting for room.${std.text.join([" ${r.cfg.machines[t.at].name}: ${t.why}" for t in all], ",")}") }
         }
         let fds: Vec<(i32, bool)> = [(t.w.fd, t.w.waiting() > 0) for t in all if t.w.fd >= 0]
         fds.push((r.watcher_fd, false))
@@ -303,12 +324,18 @@ test "a job is called by its program, and a script is a script" {
     assert program(["for i in 1 2; do x; done"]) == "script" && program(["KEY=secret make"]) == "script" && program(["(cd a && b)"]) == "script" && program([""]) == "program"
 }
 
-priv enum Handed { Started, Unsure, Struck, Failed { why: str } }
+priv enum Handed { Started, Unsure, Struck, Lost, Failed { why: str } }
 
 /// Sends the folder and starts the command.
-priv fn Run.hand_over(mut r: Run, mut w: bleet.wire.Wire, id: str, known: bool, signals: std.sys.SignalWatcher) -> Handed needs { std.sys.Host, bleet.sys.C, mutual.Native } {
-    w.send(if known { bleet.talk.FILES } else { bleet.talk.ALL_FILES }, bleet.files.pack(r.list.items))
-    let out: Option<bleet.files.Sender> = if known { .None } else { .Some(bleet.files.Sender.new(r.root, r.list.items, [k.to_u32() for k in 0..r.list.items.len()])) }
+priv fn Run.hand_over(mut r: Run, mut w: bleet.wire.Wire, id: str, known: bool, far: bool, signals: std.sys.SignalWatcher) -> Handed needs { std.sys.Host, bleet.sys.C, mutual.Native } {
+    let names = bleet.files.pack(r.list.items)
+    w.send(if known { bleet.talk.FILES } else { bleet.talk.ALL_FILES }, if far { bleet.files.squeeze(names) } else { names })
+    let out: Option<bleet.files.Sender> = .None
+    if !known {
+        let s = bleet.files.Sender.new(r.root, r.list.items, [k.to_u32() for k in 0..r.list.items.len()])
+        s.slow = far
+        out = .Some(s)
+    }
     let began = now()
     let shown = r.o.quiet
     let result: Handed = loop {
@@ -323,7 +350,9 @@ priv fn Run.hand_over(mut r: Run, mut w: bleet.wire.Wire, id: str, known: bool, 
                 let want: Vec<u32> = []
                 let b = std.bytes.Reader.new(m.body)
                 while b.u32_le() is .Some(n) { want.push(n) }
-                out = .Some(bleet.files.Sender.new(r.root, r.list.items, want))
+                let s = bleet.files.Sender.new(r.root, r.list.items, want)
+                s.slow = far
+                out = .Some(s)
             }
             if m.kind == bleet.talk.NOTE && !r.o.quiet { if (try std.json.decode_bytes<bleet.talk.Why>(m.body)) is .Ok(y) { say(y.why) } }
             if m.kind == bleet.talk.STARTED { done = .Some(.Started) }
@@ -332,7 +361,7 @@ priv fn Run.hand_over(mut r: Run, mut w: bleet.wire.Wire, id: str, known: bool, 
         if move done is .Some(d) { break d }
         if w.is_dead() || t - w.heard > SENDING_MS && t - w.sent < SENDING_MS / 2 || t - w.heard > SENDING_MS * 2 {
             // Without all of the files it cannot have started. Otherwise nobody here can tell.
-            if out is .Some(_) { break .Failed { why: "the connection was lost" } }
+            if out is .Some(_) { break .Lost }
             r.unsure = true
             break .Unsure
         }

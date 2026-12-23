@@ -264,6 +264,16 @@ pub fn pack(items: Vec<Item>) -> std.bytes.Bytes {
     b
 }
 
+/// The first byte of what zstd makes. No list begins with it.
+priv const SQUEEZED: u8 = 0x28
+
+/// A packed list, smaller. `unpack` reads both.
+pub fn squeeze(list: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    if list.len > 0 { b.push_bytes(std.compress.zstd.compress(list)) }
+    b
+}
+
 priv fn word(mut r: std.bytes.Reader, n: u64) -> Option<str> {
     let .Some(d) = r.take(n) else { return .None }
     let t = std.text.from_utf8_slice(d) catch { _ => return .None }
@@ -272,6 +282,11 @@ priv fn word(mut r: std.bytes.Reader, n: u64) -> Option<str> {
 
 /// Reads a list from another machine. One path that would leave the folder spoils all of it.
 pub fn unpack(d: [u8]) -> Option<Vec<Item>> {
+    if d.len > 0 && d[0] == SQUEEZED {
+        let plain = std.compress.zstd.decompress(d, 1 << 28) catch { _ => return .None }
+        // Once, and not a list in a list in a list.
+        return if plain.len() > 0 && plain[0] == SQUEEZED { .None } else { unpack(plain) }
+    }
     let out: Vec<Item> = []
     let r = std.bytes.Reader.new(d)
     let total: u64 = 0
@@ -577,6 +592,8 @@ test "a list survives its trip, and no cut or changed one stops the reader" {
     let items: Vec<Item> = [Item { path: "a/b", kind: .Program, size: 7, hash: [3; 32] }, Item { path: "l", kind: .Link, size: 0, hash: [4; 32], link: "a/b" }]
     let b = pack(items)
     let .Some(back) = unpack(b) else { assert false; return }
+    // Made smaller for a far line, it says the same, and one inside another is refused.
+    assert pack(unpack(squeeze(b)) ?? []).view_of() == b.view_of() && unpack(squeeze(squeeze(b))) is .None
     assert back.len() == 2 && back[0].path == "a/b" && back[0].kind == .Program && back[0].size == 7 && back[1].link == "a/b"
     for n: u64 in 1..b.len() { let _ = unpack(b.view_of()[0..n]) }
     for i: u64 in 0..b.len() {

@@ -409,8 +409,8 @@ priv fn Serve.start(mut s: Serve, i: u64, j: u64, root: str) needs { std.sys.Hos
     if h == NONE { s.refuse(i, "its helper is gone"); return }
     spec.pipes = bleet.keeper.make_pipes()
     if spec.pipes.is_empty() { s.refuse(i, "it cannot make pipes for the job"); return }
-    let made = try { std.sys.Fs.make_dir_all(if spec.stdin { "$dir/in" } else { dir })?; bleet.sys.replace("$dir/spec.json", std.json.encode(spec))? }
-    if made is .Err(_) { bleet.keeper.drop_pipes(spec.pipes); s.refuse(i, "its disk is full"); return }
+    // Nobody here waits for the disk, or all other jobs would wait too. The keeper does, before the command starts.
+    if (try std.sys.Fs.make_dir_all(if spec.stdin { "$dir/in" } else { dir })) is .Err(_) || !bleet.sys.replace_private("$dir/spec.json", std.json.encode(spec)) { bleet.keeper.drop_pipes(spec.pipes); s.refuse(i, "its disk is full"); return }
     if !s.groups.make(spec.id, spec.cores, spec.memory_mb) { bleet.keeper.drop_pipes(spec.pipes); s.refuse(i, "it cannot set the job's limits"); return }
     let cmd = std.sys.command(s.self_path)
     std.sys.arg(mut cmd, "__keep")
@@ -512,7 +512,8 @@ priv fn Serve.look_after(mut s: Serve, j: u64) needs { std.sys.Host, bleet.sys.C
     // What it left running goes with it.
     s.groups.kill(id)
     let _ = s.groups.remove(id)
-    let _ = try bleet.sys.replace("$dir/result.json", std.json.encode(end))
+    // Should this get lost with the power, the keeper's note still says how it ended.
+    let _ = bleet.sys.replace_private("$dir/result.json", std.json.encode(end))
     s.jobs[j].end = .Some(end)
     s.jobs[j].stage = .Done
     s.jobs[j].since = s.now

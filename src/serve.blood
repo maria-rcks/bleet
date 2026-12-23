@@ -181,7 +181,7 @@ pub fn run() needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys }
         for ev in ready {
             let t = ev.token.raw
             if t == BELL {
-                bleet.sys.silence(s.bell)
+                if !bleet.sys.rang(s.bell) { continue }
                 let _ = try std.sys.Poll.deregister(mut s.poller, s.bell)
                 rested = s.now + QUIET_MS
             } else if t == DOOR { s.accept_local() } else if t == LISTENER { s.accept() } else if t == PAGE { s.accept_page() } else if t == SIGNALS {

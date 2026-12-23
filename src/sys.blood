@@ -47,6 +47,7 @@ pub shareable extern service C {
     @target(os: "macos") fn mac_peer(fd: i32, mut user: u32, mut group: u32) -> i32 = "getpeereid";
     fn flock(fd: i32, how: i32) -> i32 = "flock";
     fn socketpair(family: i32, kind: i32, protocol: i32, mut fds: std.sys.PipePair) -> i32 = "socketpair";
+    fn fsync(fd: i32) -> i32 = "fsync";
     fn alarm(seconds: u32) -> u32 = "alarm";
     fn waitpid(pid: i32, mut status: i32, flags: i32) -> i32 = "waitpid";
 }
@@ -170,7 +171,40 @@ pub fn silence(bell: i32) needs { C } {
     for _ in 0..64 { if (C.read(bell, mut b) ?? 0) < 4096 - 300 { return } }
 }
 
-/// Writes a file that only its owner can read, beside `path` first.
+priv fn is_named(raw: [u8], name: str) -> bool { raw.len > name.len() && raw[name.len()] == 0 && std.text.from_utf8_lossy(raw[0..name.len()]) == name }
+
+/// The same for a job's folder. True when a job printed something or ended: its other small files are no
+/// reason to look.
+pub fn rang(bell: i32) -> bool needs { C } {
+    let b: [u8; 4096] = [0; 4096]
+    let yes = false
+    for _ in 0..64 {
+        let got = (C.read(bell, mut b) ?? 0).to_u64()
+        let at: u64 = 0
+        // A number, what happened, a cookie, the length of the name, and the name, filled up with zeros.
+        while at + 16 <= got {
+            let what = std.bytes.load_u32_le(b[at + 4..at + 8], 0)
+            let n = std.bytes.load_u32_le(b[at + 12..at + 16], 0).to_u64()
+            let name = b[std.num.min(at + 16, got)..std.num.min(at + 16 + n, got)]
+            // Without a name something was lost on the way.
+            yes = yes || n == 0 || what & 2 != 0 && (is_named(name, "log") || is_named(name, "end"))
+            at += 16 + n
+        }
+        if got < 4096 - 300 { break }
+    }
+    yes
+}
+
+/// Waits until a small file in `dir`, and its name, are on the disk itself.
+pub fn make_last(dir: str, name: str) needs { C } {
+    for p in ["$dir/$name", dir.clone()] {
+        let fd = C.open(cpath(p), std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { _ => continue }
+        let _ = C.fsync(fd)
+        let _ = C.close(fd)
+    }
+}
+
+/// Writes a file that only its owner can read, beside `path` first. It does not wait for the disk.
 pub fn replace_private(path: str, data: str) -> bool needs { std.sys.Fs, C } {
     let beside = "$path.new"
     let _ = try std.sys.Fs.remove(beside)
