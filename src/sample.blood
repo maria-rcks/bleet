@@ -4,19 +4,22 @@ namespace bleet.sample
 pub struct Sampler {
     priv each: Vec<(u64, u64)>, priv busy: u64, priv total: u64, priv steal: u64, priv procs_at: u64,
     priv procs: Map<u64, u64>,
+    /// Thousandths of what the processes of one program seem to have that is really theirs.
+    priv own: Map<str, u64>, priv own_at: u64,
     priv eaters: Vec<bleet.talk.Eater>, priv agents: Vec<bleet.talk.Eater>,
     priv services: Vec<bleet.talk.Service>, priv others: Vec<bleet.talk.Service>, priv running: u64, priv known: bool, priv services_at: u64,
     priv disks: Vec<str>, priv heat_at: str,
 }
 
 const PROCS_MS: u64 = 10_000
+const OWN_MS: u64 = 60_000
 const SERVICES_MS: u64 = 30_000
 /// Clock ticks per second in `/proc`. Linux fixes it at 100 for every program.
 const TICK: u64 = 100
 const AGENTS: [str; 11] = ["claude", "codex", "opencode", "gemini", "cursor-agent", "agy", "pi", "grok", "amp", "aider", "goose"]
 
 pub fn Sampler.new() -> Sampler needs { std.sys.Fs } {
-    Sampler { each: [], busy: 0, total: 0, steal: 0, procs_at: 0, procs: Map.new(), eaters: [], agents: [], services: [], others: [], running: 0, known: false, services_at: 0, // A Mac shows one disk several times. This is the part that fills up.
+    Sampler { each: [], busy: 0, total: 0, steal: 0, procs_at: 0, procs: Map.new(), own: Map.new(), own_at: 0, eaters: [], agents: [], services: [], others: [], running: 0, known: false, services_at: 0, // A Mac shows one disk several times. This is the part that fills up.
         disks: if std.os.target() is .MacOs { ["/System/Volumes/Data"] } else { mounts(bleet.sys.text("/proc/self/mounts")) }, heat_at: heat_file() }
 }
 
@@ -119,6 +122,33 @@ priv fn listed() -> Vec<bleet.mac.Program> needs { std.sys.Fs } {
     out
 }
 
+/// Processes of one program share memory, most of all those that began as a copy of another. Added up, each
+/// would count it once more. The kernel knows the fair share of each, and to ask it for many takes time.
+priv fn shares(seen: Map<u64, Seen>, all: Vec<bleet.talk.Eater>) -> Map<str, u64> needs { std.sys.Fs } {
+    let out: Map<str, u64> = Map.new()
+    let some = all.clone()
+    some.sort_by { a, b => b.mb.cmp(a.mb) }
+    let asked: u64 = 0
+    for x in some {
+        // The largest are what is shown.
+        if x.n < 2 || x.mb < 16_384 || out.len() >= 10 || asked >= 200 { continue }
+        let seems: u64 = 0
+        let fair: u64 = 0
+        for pid in seen.keys() {
+            let .Some(p) = seen.get_view(pid) else { continue }
+            if p.name != x.name || asked >= 200 { continue }
+            asked += 1
+            let kb = field(bleet.sys.text("/proc/$pid/smaps_rollup"), "Pss")
+            // Of another user's process only this much can be read: what no file is behind.
+            let w = words(bleet.sys.text("/proc/$pid/statm"))
+            seems += p.mb4 * 4
+            fair += if kb > 0 { kb } else if w.len() > 2 { num(w[1]).saturating_sub(num(w[2])) * 4 } else { p.mb4 * 4 }
+        }
+        if seems > 0 { out.insert(x.name.clone(), std.num.min(fair * 1000 / seems, 1000)) }
+    }
+    out
+}
+
 priv fn Sampler.programs(mut s: Sampler, now: u64) needs { std.sys.Fs, std.sys.Process } {
     let ms = now - s.procs_at
     let first = s.procs_at == 0
@@ -144,9 +174,10 @@ priv fn Sampler.programs(mut s: Sampler, now: u64) needs { std.sys.Fs, std.sys.P
         }
     }
     let all: Vec<bleet.talk.Eater> = by.values()
-    for x in mut all { x.mb = x.mb / 256 }
+    if std.os.linux() && (s.own_at == 0 || now - s.own_at >= OWN_MS) { s.own_at = now; s.own = shares(seen, all) }
+    for x in mut all { x.mb = x.mb * (s.own.get(x.name) ?? 1000) / 1000 / 256 }
     s.agents = agents.values()
-    for x in mut s.agents { x.mb = x.mb / 256 }
+    for x in mut s.agents { x.mb = x.mb * (s.own.get(x.name) ?? 1000) / 1000 / 256 }
     all.sort_by { a, b => b.cpu.cmp(a.cpu) }
     let out: Vec<bleet.talk.Eater> = []
     for x in all { if out.len() < 6 && x.cpu >= 10 { out.push(x.clone()) } }
