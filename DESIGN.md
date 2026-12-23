@@ -1,7 +1,7 @@
 # bleet
 
 > [!WARNING]
-> This is how bleet is meant to work. It doesn't yet, everywhere: [STATUS.md](STATUS.md#known-faults) lists where it falls short.
+> Many faults were repaired on December 23, and nobody but the one who repaired them has looked since. [STATUS.md](STATUS.md#known-faults) lists them.
 
 One binary, `bleet`, on every machine. It runs heavy commands on other machines, and shows how every machine is doing. Written in Blood 0.0.20.
 
@@ -16,18 +16,18 @@ There is no central server. Agents connect to each other and exchange their stat
 1. `run` asks every machine at once. One with room **offers** and holds that room for a few seconds, one without puts the job in its queue, one that is too small refuses. So two agents that ask together never get the same cores.
 2. `run` takes the offer with the least delay: time to send what is missing, plus load, plus `cost`, the seconds the owner would rather wait than use that machine.
 3. It sends a list of files with hashes, and the machine asks for what it lacks.
-4. The command starts in its own control group. A small supervisor writes its output to a log, so the command goes on when a connection is lost or the agent restarts. Output beyond 1 GB, or while the disk is full, is lost, and the job still ends with its own code (fault 10).
+4. The command starts in its own control group. A small supervisor writes its output to a log, so the command goes on when a connection is lost or the agent restarts. A job that prints more than 1 GB, or while the disk is full, is stopped and ends with 125.
 5. `run` prints that log. After a cut it goes on from the same byte. Signals go there, the exit code comes back, and bleet's own failures exit with 125.
 
 If the machine dies, `run` looks for it for two minutes, then says so. It repeats a command only with `--again`, because a command can have effects outside its folder. The output then comes at the end, from the run that counts. When the connection breaks in the moment a job starts, `run` asks the machine whether it did before it looks for another one.
 
 **The way there** leads through the agent on the caller's own machine. It holds connections to the others that are open and checked already, lends one to each command, and has the other side forget it afterwards. It also knows which machines are down, so nobody waits for them. Its door is a socket file that only its owner can open, and it asks the kernel who is calling. Without an agent a command calls the others itself, with the machine's own key.
 
-**Input** (`--stdin`) has positions. The machine confirms what it has stored, and `run` keeps the rest and goes on from there after a cut. If something cannot be stored, or whoever typed is gone for good, the job is stopped with a reason. A job can still take part of its input for all of it: when another user reads from its pipe, after `--again`, and when the input cannot be read here (faults 3, 7 and 20).
+**Input** (`--stdin`) has positions. The machine confirms what it has stored, and `run` keeps the rest and goes on from there after a cut. If something cannot be stored, or whoever typed is gone for good, the job is stopped with a reason. It never sees an end of its input that was not the real one. With `--again` the input is kept here, for a second run.
 
-**Results** (`--back`) stay on the machine until `run` has them all, has compared their hashes and has said so. Those hashes are taken when the results are fetched, so files that a power cut emptied pass as good (fault 1). After a cut or a restart of the agent it asks again for what is missing. When it cannot wait any longer, they stay for a day, and `bleet back <job>` brings them home.
+**Results** (`--back`) stay on the machine until `run` has them all, has compared their hashes and has said so. The machine stores them for good as soon as the job has ended, with a list of what the job changed and its hashes. Only what is on that list goes home, and only while it still matches: after a power cut a file can look changed and be empty. Here they are stored too before they replace anything. After a cut or a restart of the agent it asks again for what is missing. When it cannot wait any longer, they stay for a day, and `bleet back <job>` brings them home.
 
-**Files.** What git would show goes. `.git` stays home, and so do names that look secret, unless `--with` names them. The folder stays there for next time with its ignored files, and everything else is put back to what was sent. A file that changes while it is being sent can arrive as zeros (fault 12). `--back <path>` brings results home. It leaves a file alone that was sent and has changed here since, but not one that stayed home for its name, such as `.env` (fault 2).
+**Files.** What git would show goes. `.git` stays home, and so do names that look secret, unless `--with` names them. The folder stays there for next time with its ignored files, and everything else is put back to what was sent. A file that changes while it is being sent is sent again. `--back <path>` brings results home. It leaves alone what has changed here since, and what was never sent, unless you asked for it by name. It says which.
 
 **Room.** Only what is really there is given: cores the provider takes away ("steal") and the owner's own work are subtracted, and the lid over all jobs follows every two seconds. Each job has a hard memory limit and no swap.
 
@@ -37,7 +37,7 @@ If the machine dies, `run` looks for it for two minutes, then says so. It repeat
 - A key counts only from its own machine's address. A stranger's address gets no byte at all, and a stranger's key gets no further than the handshake.
 - In a container whose host passes the port on, `listen` is where the agent listens and `address` stays what others call. The host must leave the caller's address as it is. Tailscale rewrites it on what it forwards, so the host has to take its mark off those packets, or nobody is answered.
 - `from` says, per machine, who may send it jobs. Nobody may unless listed.
-- Jobs and their files are handled only by a separate user, `bleet-jobs`. It can't read the owner's files, logins or the machine's key. One narrow `sudo` rule lets the agent start its helper as that user, and signal what runs as it. The helper starts the command too: it waits until the supervisor has put it inside the job's limits and has seen it there. The two talk through pipes in `/tmp` that every user of that machine can find and open, so one can fake a job's end, its output or its input (faults 3 to 5).
+- Jobs and their files are handled only by a separate user, `bleet-jobs`. It can't read the owner's files, logins or the machine's key. One narrow `sudo` rule lets the agent start its helper as that user, and signal what runs as it. The helper starts the command too: it waits until the supervisor has put it inside the job's limits and has seen it there. The two talk over a private way that the agent gave to both and to nobody else. The kernel says who is at the other end, so nobody can name a process that is not theirs. The login script of `bleet-jobs`, which any job can change, only ever runs inside a job.
 - A key is replaced with `bleet key --new`: the list holds both until every machine has it. Taking a machine off the list ends its connections and jobs within seconds, without a restart.
 - The agent refuses to run as root or to listen on a public address.
 

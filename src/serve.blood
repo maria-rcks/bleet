@@ -430,8 +430,10 @@ priv fn Serve.turn(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Nativ
             if !more || s.conns[i].w.waiting() > 0 { break }
             if k + 1 == MOST_BLOCKS { s.busy = true }
         }
-        s.look_at(i)
     }
+    // Only now it is known who can take more. Whoever is told to wait for a half that has just sent all it had
+    // would wait for the next tick.
+    for i in 0..s.conns.len() { if s.conns[i].w.fd >= 0 { s.look_at(i) } }
     s.turn_page()
 }
 

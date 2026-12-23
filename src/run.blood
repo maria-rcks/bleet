@@ -54,10 +54,8 @@ priv fn Net.wait(mut n: Net, wires: Vec<(i32, bool)>, ms: u64) needs { std.sys.P
         if w.0 < 0 { continue }
         let i = if w.1 { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
         let t = std.sys.Token { raw: w.0.to_u64() }
-        match n.seen.get_cloned(w.0) {
-            .Some(was) => if was != w.1 { let _ = try std.sys.Poll.modify(mut n.poller, w.0, t, i) },
-            .None => { let _ = try std.sys.Poll.register(mut n.poller, w.0, t, i) },
-        }
+        // A new connection can have the number of one that was just closed. The kernel knows that, and we don't.
+        if n.seen.get_cloned(w.0) is .None || (try std.sys.Poll.modify(mut n.poller, w.0, t, i)) is .Err(_) { let _ = try std.sys.Poll.register(mut n.poller, w.0, t, i) }
         n.seen.insert(w.0, w.1)
     }
     let ready: Vec<std.sys.PollEvent> = []

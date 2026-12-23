@@ -156,11 +156,15 @@ claim("the agent refuses a public address", p.returncode not in (0, 124) and "pu
 heard = [x.split()[3] for x in there("sudo ss -Hltnp | grep '\"bleet\"'").stdout.splitlines()]
 claim("the agent listens on its private address only", heard and all(h.rsplit(":", 1)[0] in (HOST, "127.0.0.1") for h in heard), heard)
 
-# The worker is on the list, but we take no jobs from it. Its own copy of the list says otherwise.
-lie = {**LIST, "machines": [{**m, "from": [ON]} if m["name"] == ME["name"] else m for m in LIST["machines"]]}
-there("mkdir -p /tmp/safety-lie/w && chmod 700 /tmp/safety-lie && cat > /tmp/safety-lie/bleet.json && cp ~/.config/bleet/key /tmp/safety-lie/key && echo x > /tmp/safety-lie/w/x", input=json.dumps(lie))
-p = there(f"cd /tmp/safety-lie/w && BLEET_CONFIG=/tmp/safety-lie timeout 20 bleet run --quiet --on {ME['name']} --cores 1 --memory 256m -- 'echo DID'; echo code $?; rm -rf /tmp/safety-lie")
-claim("a machine takes jobs only from those in its own `from`", "DID" not in p.stdout and "code 125" in p.stdout, p)
+# The worker takes jobs, but no longer from us. Our own list still says that it does.
+CONFIG = "~/.config/bleet/bleet.json"
+there(f"cp {CONFIG} /var/tmp/safety-list && cat > {CONFIG}.new && mv {CONFIG}.new {CONFIG}", input=json.dumps({**LIST, "machines": [{**m, "from": [ON]} if m["name"] == ON else m for m in LIST["machines"]]}))
+time.sleep(4)
+p = job("echo DID")
+there(f"cp /var/tmp/safety-list {CONFIG}")
+time.sleep(4)
+q = job("echo DID")
+claim("a machine takes jobs only from those in its own `from`", "DID" not in p.stdout and p.returncode == 125 and "takes no jobs from" in p.stderr and "DID" in q.stdout, (p, q))
 for _ in range(12):
     job("true")
 time.sleep(3)

@@ -4,30 +4,36 @@ December 23, 2026. The agent, `run`, `ps`, `logs`, `stop`, the page with outages
 
 ## Known faults
 
-Somebody else went through 793257e and made each of these happen on machines of their own. All but the ones marked as fixed are still there.
+Somebody else went through 793257e and made twenty faults happen on machines of their own. Until they have looked again, bleet isn't for real work. What each was, and what is done about it:
 
-1. **A power cut on the job machine can empty your own files.** After it, `bleet back` brings home every file of the folder that the cut left empty, over your good ones, and says that all went well. Results themselves can be empty too.
-2. **`--back` replaces a file that was never sent.** A job that makes a `.env` replaces the one that was kept here because of its name.
-3. **Another user of the job machine, or another job, can fake a job.** Its pipes in `/tmp` can be found and opened by anybody: a job that failed counts as good, one that never ran too, typed input is taken away, and foreign lines show up in the output.
-4. **A job can have the agent itself killed,** by giving the agent's number as its own through such a pipe.
-5. **A job can leave something running without limits,** by writing into the login script of the jobs' user. The next helper starts it outside any job.
-6. ~~A job that closes its input early was called lost.~~ Fixed in 6ef7196.
-7. **`--again` with `--stdin`:** the second run gets only the input that was left, and ends with 0.
-8. **`--back dist/` and `--back ./dist`** are refused after the job has run, and `bleet back` can't bring them either.
-9. **A cut while a large result comes home** can end in 125 "more bytes came than were asked for", and leaves a file `.bleet-<id>` behind.
-10. **Lost output isn't told.** A job that prints more than 1 GB, or while the disk is full, ends with its own code although output is missing.
-11. **A machine without a route to it** fails the run, although another one has room, or ends it after 16 seconds without saying how to get the results.
-12. **A file that changes while it is being sent** can reach the job as zeros.
-13. **`bleet logs` on a job whose files are still on their way** ends that job.
-14. **When its own output is a pipe that doesn't block,** `bleet run` ends after 64 KB.
-15. **Results are dropped** when the clock jumps by days and the agent restarts.
-16. **A caller that was killed never said the job's number,** and after 30 more jobs `bleet ps --all` doesn't show it.
-17. **Small and wrong:** the page's list of programs counts shared memory once for each process of a job. `jobs_user` may be root or the owner. A page key under 16 characters is refused at the door and accepted in a cookie.
-18. **After one cut,** a large result comes home ten times slower and more.
-19. **When the agent restarts,** 4 of 477 jobs were refused with "cannot put the job inside its limits".
-20. **`--stdin` from something that can't be read,** such as a folder, counts as an empty input.
+| | Fault | Now |
+|---|---|---|
+| 1 | A power cut on the job machine could empty your own files, through `bleet back` | repaired: `power` |
+| 2 | `--back` replaced a file that was never sent, such as `.env` | repaired: `secret`, `ignored` |
+| 3 | Another user or another job could fake a job's end, take its input and write into its output | repaired for other users: `fake`, `steal`, `inject`. For other jobs see below |
+| 4 | A job could have the agent killed | repaired: `fake` |
+| 5 | A job could leave something running without limits, through the login script | repaired: `profile` |
+| 6 | A job that closed its input early was called lost | repaired: `closing` |
+| 7 | `--again` with `--stdin` gave the second run only what was left | repaired: `again` |
+| 8 | `--back dist/` was refused after the job had run | repaired: `names` |
+| 9 | A cut while a large result came home could end in 125 | repaired: `cut-result` |
+| 10 | Lost output wasn't told | repaired, the job is stopped and ends with 125: `lost-output`, `full` |
+| 11 | A machine without a route failed the run | repaired: `no-way` |
+| 12 | A file that changed while it was sent could arrive as zeros | repaired, it is sent again: `changing` |
+| 13 | `bleet logs` ended a job whose files were on their way | repaired: `looking` |
+| 14 | `bleet run` ended after 64 KB when its output was a pipe that doesn't block | repaired: `nonblocking` |
+| 15 | Results were dropped when the clock jumped | repaired: `clock` |
+| 16 | The number of a job was lost with its caller | repaired: `number` |
+| 17 | The page counts shared memory once for each process of a job | **still there** |
+| | `jobs_user` could be root or the owner | repaired: `as-whom` |
+| | A short page key was accepted in a token | repaired: a unit test in `src/page.blood` |
+| 18 | After one cut a large result came home far slower | repaired: `cut-result` |
+| 19 | "cannot put the job inside its limits" when the agent restarts | waits up to four seconds now. **Not proven** |
+| 20 | An input that cannot be read counted as empty | repaired: `unreadable` |
 
-The tests missed most of this. Of ten old mistakes that were put back on purpose, seven went unnoticed. Nothing covers `--again`, the page over the network, a missing user for jobs, or a power cut. `test/cuts.py` names a machine for every job, so it can't see one that starts twice.
+The names are cases of `test/faults.py`. Each failed on the build before its repair, except `as-whom`, whose fault needs wider `sudo` rights than `docs/setup-user.sh` gives.
+
+**All jobs of a machine share one user.** So a job can still read and change another job's folder, stop its processes, and get at what they have open. It cannot speak for another job's end or number. Send jobs that must not trust each other to different machines.
 
 ## Tested
 
@@ -82,10 +88,10 @@ Two machines that nobody needs are enough: one that sends jobs, and one that tak
 
 | Claim | Test |
 |---|---|
-| A job runs as a user of its own. It cannot read the owner's home, the key or the agent's environment, signal the agent itself, use `sudo`, replace bleet, or leave its limits. What it leaves running ends with it. Not covered: faults 3 to 5 | `test/safety.py` |
+| A job runs as a user of its own. It cannot read the owner's home, the key or the agent's environment, signal the agent itself, use `sudo`, replace bleet, or leave its limits. What it leaves running ends with it | `test/safety.py`, `test/faults.py` |
 | A key that is not listed, a copied key on another listed machine, a recorded job sent again and plain noise get nothing done | `test/safety.py`, and between two ends in one process in `src/wire.blood` |
 | The agent refuses to run as root or on a public address, and listens on its private one only | `test/safety.py`, `src/config.blood` |
-| Input, output and results arrive whole or the job fails and says so, when a connection is cut, the network goes silent or the agent restarts. Not covered: faults 1 to 3, 7, 9, 10, 12 and 20. A command runs at most once on the machine that `--on` names | `test/cuts.py` |
+| Input, output and results arrive whole or the job fails and says so, when a connection is cut, the network goes silent or the agent restarts. A command runs at most once on the machine that `--on` names | `test/cuts.py`, `test/faults.py` |
 | Results wait for a caller that was killed. A job doesn't take half an input for a whole one when its caller is killed. One that is interrupted does not go on alone | `test/cuts.py`, parts `gone` and `early` |
 | The agent collects every process it starts, and a command whose keeper was killed ends by itself | `test/safety.py` |
 | The page's server outlives browsers that vanish in the middle of anything | `test/vanish.py` |
@@ -95,7 +101,9 @@ Two machines that nobody needs are enough: one that sends jobs, and one that tak
 
 Machines take jobs only from those in their own `from`: `test/safety.py` has a line for it that passes without the check too, so it proves nothing yet.
 
-Not in a test here, only tried by hand: a power loss in the middle of a job, a disk without room for bytes or for files (old folders go until there is room, and the job waits meanwhile), a clock that is hours off, replacing and withdrawing keys, and cloud machines.
+| After a power cut on the job machine nothing here is replaced by anything but what the job made | `test/faults.py`, case `power` |
+
+Not in a test here, only tried by hand: a power loss in the middle of a job, a disk without room for files (old folders go until there is room, and the job waits meanwhile), replacing and withdrawing keys, and cloud machines.
 
 ## Not done
 

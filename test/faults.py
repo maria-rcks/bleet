@@ -6,7 +6,7 @@
 Runs on a throwaway machine that may send jobs to <machine>, may use sudo on both, and reaches it as `ssh worker`.
 After a power cut `~/after-boot.sh` on the worker has to bring its network back, if anything is needed for that.
 """
-import base64, glob, os, re, shutil, signal, subprocess, sys, tempfile, threading, time
+import base64, glob, json, os, re, shutil, signal, subprocess, sys, tempfile, threading, time
 
 ON = sys.argv[1]
 RUN = ["bleet", "run", "--on", ON, "--cores", "1", "--memory", "256m"]
@@ -217,9 +217,20 @@ def names():
         check(f"back {name}", (p.returncode == 0 and text(d + "/dist/a") == "made\n") if fine else (p.returncode != 0 and not ran), f"code {p.returncode}, it ran: {ran}, {p.stderr[-160:]!r}")
 
 
+def closing():
+    """A command that has seen enough of its input before all of it is there."""
+    lines = "".join(f"{i}\n" for i in range(1, 1_000_000))
+    for cmd, code, out in (("head -1", 0, "1\n"), ("sleep 0.3; exit 7", 7, ""), ("exec <&-; sleep 0.5; echo on", 0, "on\n")):
+        p = run(folder(), "--stdin", "--", cmd, input=lines)
+        check(f"closing {cmd.split()[0]}", p.returncode == code and p.stdout == out, f"code {p.returncode}, {p.stdout[:50]!r}: {p.stderr[-160:]}")
+
+
 def lost_output():
-    # More than is kept.
-    p = subprocess.Popen([*RUN, "--", "head -c 1200000000 /dev/zero; echo THE-END"], cwd=folder(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    # More than is kept. On this machine itself, since the network has no part in it.
+    conf = json.load(open(os.path.expanduser("~/.config/bleet/bleet.json")))
+    here = subprocess.run(["hostname", "-I"], capture_output=True, text=True).stdout.split()
+    own = next(m["name"] for m in conf["machines"] if m["address"].split(":")[0] in here)
+    p = subprocess.Popen(["bleet", "run", "--on", own, "--cores", "1", "--memory", "256m", "--", "head -c 1200000000 /dev/zero; echo THE-END"], cwd=folder(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     n = 0
     while b := p.stdout.read(1 << 20):
         n += len(b)
@@ -352,12 +363,15 @@ def number():
 
 
 def cut_result():
-    """One cut while a large result comes home."""
+    """One cut while a large result comes home. It may take little longer than the network needs for it twice."""
+    since = time.time()
+    subprocess.run(["ssh", "-T", "worker", "head -c 80000000 /dev/urandom"], stdout=subprocess.DEVNULL, timeout=150)
+    bare = time.time() - since
     for _ in range(3):
         d = folder()
-        p = subprocess.Popen([*RUN, "--back", "out.bin", "--", "head -c 600000000 /dev/urandom > out.bin; sha256sum < out.bin"], cwd=d, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        p = subprocess.Popen([*RUN, "--back", "out.bin", "--", "head -c 80000000 /dev/urandom > out.bin; sha256sum < out.bin"], cwd=d, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         for _ in range(4000):
-            if sum(os.path.getsize(x) for x in glob.glob(d + "/.bleet-*/*")) > 100_000_000:
+            if sum(os.path.getsize(x) for x in glob.glob(d + "/.bleet-*/*")) > 10_000_000:
                 break
             time.sleep(0.005)
         since = time.time()
@@ -366,7 +380,7 @@ def cut_result():
         took = time.time() - since
         same = p.returncode == 0 and subprocess.run("sha256sum < out.bin", shell=True, cwd=d, capture_output=True, text=True).stdout == out
         left = [x for x in os.listdir(d) if x.startswith(".bleet-")]
-        check("cut-result", same and not left and took < 12, f"code {p.returncode}, whole {same}, left behind {left}, {took:.0f} s after the cut: {err[-200:]}")
+        check("cut-result", same and not left and took < 2 * bare + 6, f"code {p.returncode}, whole {same}, left behind {left}, {took:.0f} s after the cut, the bare network needs {bare:.0f}: {err[-200:]}")
         shutil.rmtree(d)
 
 
@@ -424,7 +438,7 @@ def power_once():
     power((1,))
 
 
-CASES = {f.__name__.replace("_", "-"): f for f in (secret, ignored, fake, steal, inject, profile, again, names, lost_output, full, changing, unreadable, nonblocking, looking, no_way, clock, number, cut_result, as_whom, power, power_once)}
+CASES = {f.__name__.replace("_", "-"): f for f in (secret, ignored, fake, steal, inject, profile, again, names, closing, lost_output, full, changing, unreadable, nonblocking, looking, no_way, clock, number, cut_result, as_whom, power, power_once)}
 for name in sys.argv[2:] or [n for n in CASES if not n.startswith("power")]:
     try:
         CASES[name]()
