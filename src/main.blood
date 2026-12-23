@@ -75,7 +75,12 @@ priv fn go(args: Vec<str>) -> u8 needs { std.sys.Host, bleet.sys.C, mutual.Nativ
     fail usage("there is no command $verb")
 }
 
+/// The commands that become another program must not hand an ignored signal on to it.
+fn verb_uses_network(args: Vec<str>) -> bool { !args.is_empty() && !args[0].starts_with("__") }
+
 pub fn main() -> u8 needs { std.sys.Host } {
+    // A connection that breaks is an error to handle and not a reason to end.
+    if verb_uses_network(std.os.args()) { std.sys.Process.ignore_sigpipe() }
     provide { bleet.sys.C, std.sys.ProcSys, std.Unsafe } { provide { mutual.Native } {
         try { go(std.os.args())? } catch { bleet.sys.Trouble { why } => { std.sys.Stdio.eprintln("bleet: $why"); bleet.run.FAILED } }
     } }

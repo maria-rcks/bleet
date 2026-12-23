@@ -1,6 +1,6 @@
 # Status
 
-December 23, 2026. The agent, `run`, `ps`, `logs`, `stop`, the page, alerts and boat VMs work on Linux. It is installed nowhere.
+December 23, 2026. The agent, `run`, `ps`, `logs`, `stop`, the page with outages and T3 threads, and boat VMs work on Linux. It is installed nowhere.
 
 ## Tested
 
@@ -30,20 +30,24 @@ Between four VMs in different places on a private WireGuard network that stands 
 | No machine had room | a cloud VM ran the job: 16 s from nothing with 3.6 MB of files (4 of 4), 2.5 s on one that was up, 43 s with 85 MB |
 | boat's tunnel killed mid-job | whole output, right exit code |
 | A VM idle for its time; the agent gone for good | deleted both times, no other VM touched |
+| A machine frozen for 84 s | at the top while it lasted, and with its duration afterwards on three pages. One click on one of them cleared all three |
+| The watching agent restarted during an outage of 79 s | the outage was kept |
+| A machine silent for 30 s | gone from the page once it was back |
+| T3's threads | read from a real database of 6 GB in 20 ms, titles only on a click |
 | `bloodos status --json` missing, failing, hanging, of a newer schema, or with unknown problems | absent, unknown, unknown after 3 s without holding up the agent, unknown, "Not healthy". Checked with stand-ins: the real one has only answered "still starting", because no test machine runs bloodos |
 | The agent | 0.08% of one core idle, 0.8% with jobs, 11 to 15 MB |
 
-`blood test`: 31 pass.
+`blood test`: 36 pass.
 
 ## Not done
 
-- **Where alerts go.** `alert` runs any command. The owner has not chosen one.
-- **T3 threads.** Agents are counted by program name only.
-- **macOS.** The code compiles to LLVM IR for it. It is neither linked nor run. The agent cannot measure a Mac yet, because it reads `/proc`.
+- **macOS.** Never linked or run. All of it compiles to Apple silicon objects on Linux, and they need nothing that macOS doesn't have. `docs/build-mac.sh link` is the step for a Mac. There the agent reads processor, memory, swap, disk and programs from the system, takes no jobs, and says nothing about services or heat. What it reads has only been checked against made-up bytes.
 - **What fills a disk**, and logins about to expire.
 
 ## Good to know
 
+- T3 can change its tables. bleet then says that a machine's threads could not be read. It needs `sqlite3` on the machine.
+- Stopping an agent for a minute or more looks like an outage of its machine.
 - Jobs don't see the owner's tools in `~`, such as nvm or cargo. What they need has to be installed for everybody, or for `bleet-jobs`.
 - A cloud machine is a plain boat VM. A job there installs what it needs, or it has to come from a snapshot, which is not built.
 - The bill counts the whole account, from the agent's first reading of the day. boat tells no more than a total.

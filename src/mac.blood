@@ -1,0 +1,123 @@
+/// How a Mac is doing, from the kernel's own calls and from `ps`. What turns bytes into numbers has no
+/// Mac in it and is tested anywhere.
+namespace bleet.mac
+
+/// One running program. `pages` are 4 KB each, `ticks` hundredths of a second, as on Linux.
+pub struct Program { pub pid: u64, pub parent: u64, pub name: str, pub ticks: u64, pub pages: u64 }
+
+pub struct Look { pub cores: u64, pub busy: u64, pub total: u64, pub memory_mb: u64, pub used_mb: u64, pub swap_mb: u64, pub swap_used_mb: u64 }
+
+const CPU_LOAD: i32 = 3
+const VM_INFO: i32 = 4
+
+fn word(d: [u8], i: u64) -> u64 { if (i + 1) * 4 <= d.len { d[i * 4].to_u64() + d[i * 4 + 1].to_u64() * 256 + d[i * 4 + 2].to_u64() * 65536 + d[i * 4 + 3].to_u64() * 16777216 } else { 0 } }
+fn long(d: [u8], i: u64) -> u64 { word(d, i * 2) + word(d, i * 2 + 1) * (1 << 32) }
+
+/// Busy and all ticks from `host_cpu_load_info`: user, system, idle, nice. They are 32 bits wide and
+/// start over; the sampler skips a reading that went backwards.
+fn load(d: [u8]) -> (u64, u64) {
+    let busy = word(d, 0) + word(d, 1) + word(d, 3)
+    (busy, busy + word(d, 2))
+}
+
+/// Pages in use as Activity Monitor counts them, from `vm_statistics64`: what programs hold and cannot
+/// give up, what is wired, and what is compressed.
+fn used_pages(d: [u8]) -> u64 { word(d, 35).saturating_sub(word(d, 22)) + word(d, 3) + word(d, 32) }
+
+/// Hundredths of a second from what `ps` prints: `[[days-]hours:]minutes:seconds[.hundredths]`.
+fn ticks(s: str) -> u64 {
+    let days = s.split("-")
+    let d: u64 = if days.len() == 2 { std.num.parse_u64(days[0]) ?? 0 } else { 0 }
+    let sum: u64 = 0
+    let part: u64 = 0
+    let after: u64 = 0
+    let point = false
+    for b in std.bytes.of_str(days[days.len() - 1]) {
+        if b >= '0' && b <= '9' {
+            let n = (b - '0').to_u64()
+            if point { if after < 2 { part = part * 10 + n; after += 1 } } else if part < 1_000_000 { part = part * 10 + n }
+        } else if b == ':' { sum = (sum + part) * 60; part = 0 } else if b == '.' && !point { sum = (sum + part) * 100; part = 0; point = true } else { return 0 }
+    }
+    let end = if point { sum + if after == 1 { part * 10 } else { part } } else { (sum + part) * 100 }
+    end + d * 8_640_000
+}
+
+/// Reads `ps -axo pid=,ppid=,rss=,time=,comm=`.
+fn read_ps(text: str) -> Vec<Program> {
+    let out: Vec<Program> = []
+    for line in text.lines() {
+        let w = bleet.sample.words(line)
+        if w.len() < 5 { continue }
+        let pid = std.num.parse_u64(w[0]) ?? continue
+        // A Mac prints the whole path, which can have spaces in it.
+        let whole = std.text.join([w[i].clone() for i in 4..w.len()], " ")
+        let parts = whole.split("/")
+        out.push(Program { pid, parent: std.num.parse_u64(w[1]) ?? 0, name: parts[parts.len() - 1].clone(), ticks: ticks(w[3]), pages: (std.num.parse_u64(w[2]) ?? 0) / 4 })
+    }
+    out
+}
+
+pub fn programs() -> Vec<Program> needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/ps")
+    for a in ["-axo", "pid=,ppid=,rss=,time=,comm="] { std.sys.arg(mut cmd, a) }
+    cmd.timeout_ns = 3_000_000_000
+    let got = std.sys.run_bytes(cmd, 8 << 20) catch { _ => return [] }
+    read_ps(std.text.from_utf8_lossy(got.stdout))
+}
+
+// These calls exist on a Mac only. The compiler leaves the other branch out.
+priv fn sysctl(name: [u8], mut out: [u8], mut len: u64) -> i32 needs { bleet.sys.C } { if std.os.linux() { -1 } else { bleet.sys.C.mac_sysctl(name, mut out, mut len, 0, 0) } }
+priv fn host() -> u32 needs { bleet.sys.C } { if std.os.linux() { 0 } else { bleet.sys.C.mac_host() } }
+priv fn statistics(host: u32, flavor: i32, mut out: [u8], mut count: u32) -> i32 needs { bleet.sys.C } { if std.os.linux() { -1 } else { bleet.sys.C.mac_statistics(host, flavor, mut out, mut count) } }
+
+priv fn ask(name: str) -> std.bytes.Bytes needs { bleet.sys.C } {
+    let b: [u8; 64] = [0; 64]
+    let n: u64 = 64
+    let out = std.bytes.Bytes.new()
+    if sysctl(bleet.sys.cpath(name), mut b, mut n) == 0 && n <= 64 { out.push_bytes(b[0..n]) }
+    out
+}
+
+/// All zero on another system.
+pub fn look() -> Look needs { bleet.sys.C } {
+    let cpu: [u8; 64] = [0; 64]
+    let n: u32 = 4
+    let here = host()
+    let _ = statistics(here, CPU_LOAD, mut cpu, mut n)
+    let vm: [u8; 256] = [0; 256]
+    let m: u32 = 38
+    let _ = statistics(here, VM_INFO, mut vm, mut m)
+    let page = word(ask("hw.pagesize"), 0)
+    let swap = ask("vm.swapusage")
+    let (busy, total) = load(cpu)
+    Look {
+        cores: std.num.max(word(ask("hw.logicalcpu"), 0), 1), busy, total,
+        memory_mb: long(ask("hw.memsize"), 0) >> 20, used_mb: used_pages(vm) * page >> 20,
+        // total, free, used
+        swap_mb: long(swap, 0) >> 20, swap_used_mb: long(swap, 2) >> 20,
+    }
+}
+
+priv fn words_of(all: Vec<u64>) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for x in all { b.push_u32_le(x.to_u32()) }
+    b
+}
+
+test "a Mac's numbers are read from the kernel's layout" {
+    assert load(words_of([100, 50, 800, 50])) == (200, 1000)
+    let vm: Vec<u64> = [0u64 for _ in 0..38]
+    vm[3] = 1000
+    vm[22] = 50
+    vm[32] = 200
+    vm[35] = 5050
+    assert used_pages(words_of(vm)) == 6200
+    assert long(words_of([1, 2]), 0) == 1 + 2 * (1 << 32) && word("abc", 0) == 0 && long("", 5) == 0
+}
+
+test "what ps prints is read on both systems" {
+    assert ticks("1:02.34") == 6234 && ticks("100:00.05") == 600005 && ticks("01:00:00") == 360000 && ticks("2-01:00:00") == 17640000 && ticks("0:00.5") == 50 && ticks("x") == 0
+    let p = read_ps("  501   1  40960   1:02.34 /Applications/Some App.app/Contents/MacOS/Some App\n    7  1 0 0:00.00 /usr/sbin/x\n broken\n")
+    assert p.len() == 2 && p[0].name == "Some App" && p[0].pages == 10240 && p[0].ticks == 6234 && p[1].name == "x"
+    provide { std.sys.Host } { let all = programs(); assert all.len() > 5 && all.any({ x => x.pid == 1 }) }
+}

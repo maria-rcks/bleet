@@ -2,7 +2,7 @@
 
 One binary, `bleet`, on every machine. It runs heavy commands wherever there is room, and shows how every machine is doing. Written in Blood 0.0.19.
 
-- **Agent**, `bleet serve`: measures its machine, takes jobs within limits, tells the others, alerts the owner, serves the page.
+- **Agent**, `bleet serve`: measures its machine, takes jobs within limits, tells the others, serves the page.
 - **Commands**: `bleet run --cores 4 --memory 8g -- <command>`, `ps`, `logs`, `stop`.
 - **Page**, `http://<machine>:7118`: the same on every machine, so it outlives any one of them.
 
@@ -31,9 +31,13 @@ If the machine dies, `run` looks for it for two minutes, then says so. It repeat
 - A key is replaced with `bleet key --new`: the list holds both until every machine has it. Taking a machine off the list ends its connections and jobs within seconds, without a restart.
 - The agent refuses to run as root or to listen on a public address.
 
-## Alerts
+## Outages
 
-A machine that is silent for 15 seconds is down on the page, in the tab, and on the screen of every `run` and `ps`. After a minute the owner is told outside the page: the first machine in the list that is up and has an `alert` command runs it, and the next one takes over if it can't. A full disk, a stopped service that the machine is meant to run, and a clock that is off are told the same way. A machine that hears nobody keeps quiet, because it is probably the one cut off.
+A machine that is silent for 15 seconds is down. That fills the top of the page and says since when, it goes into the tab's title and icon, and onto the screen of every `run` and `ps`.
+
+An outage of a minute or more stays there with its duration after the machine is back, until the owner clicks it away. Every agent writes down the outages it saw and tells the others, together with the clicks. So each page shows the same, one click counts on all, and it doesn't matter which agent was itself off at the time. An agent that hears nobody writes nothing down, because it is probably the one cut off.
+
+Nothing leaves the page. `alert` in the config can name a command that gets the same news. It is empty unless the owner sets it.
 
 ## Boat VMs
 
@@ -41,6 +45,6 @@ The machine with the boat login offers cloud machines like its own room, and sta
 
 ## The page
 
-It has bloodapi's look, sign-in and rule for single trusted devices. `src/page.blood` builds all the page is sent. Commands and folders are not in it; a click fetches one, and hiding it drops it.
+It has bloodapi's look, sign-in and rule for single trusted devices. `src/page.blood` builds all the page is sent. Commands, folders and thread titles are not in it; a click fetches one, and hiding it drops it. T3's threads come from its own database, opened for reading only with the system's `sqlite3`.
 
 Service health is the system manager's word, read through `systemctl`: systemd today, [bsys](https://github.com/maria-rcks/bsys) later. "Running" never claims that a service answers. Whether a machine is fit for use is the word of `bloodos status --json`, on machines that have it. The page shows only problems from its known list, and of what names files only how many. No answer means unknown, not unhealthy.

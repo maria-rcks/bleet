@@ -19,7 +19,7 @@ bleet: 3 files came back
 
 ## Set it up
 
-Build it with `blood build bleet.main -o ./bleet` (Blood 0.0.19, clang 16 or newer, lld). It needs OpenSSL 3 where it runs.
+Build it with `blood build bleet.main -o ./bleet` (Blood 0.0.19, clang 16 or newer, lld). It needs OpenSSL 3 where it runs. For a Mac, `docs/build-mac.sh` has the two halves of the build.
 
 1. Put it at `/usr/local/bin/bleet` on every machine.
 2. On each machine that takes jobs, run `docs/setup-user.sh <your user>` as root. It makes the user `bleet-jobs`, which jobs run as, and lets you start bleet's helpers as that user. Then close your home folder to others: `chmod o-rwx ~`.
@@ -29,7 +29,7 @@ Build it with `blood build bleet.main -o ./bleet` (Blood 0.0.19, clang 16 or new
    ```json
    {
      "machines": [
-       { "name": "attic", "key": "<certificate>", "address": "100.64.0.1:7117", "from": ["laptop", "rented"], "services": ["nginx"], "alert": ["/usr/local/bin/tell-me"] },
+       { "name": "attic", "key": "<certificate>", "address": "100.64.0.1:7117", "from": ["laptop", "rented"], "services": ["nginx"] },
        { "name": "rented", "key": "<certificate>", "address": "100.64.0.2:7117", "from": ["laptop"], "cores": 4, "memory_gb": 8, "cost": 60, "boat": { "size": "large", "most": 3 } },
        { "name": "laptop", "key": "<certificate>", "address": "100.64.0.3:7117", "sleeps": true }
      ],

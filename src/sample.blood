@@ -16,7 +16,8 @@ const TICK: u64 = 100
 const AGENTS: [str; 11] = ["claude", "codex", "opencode", "gemini", "cursor-agent", "agy", "pi", "grok", "amp", "aider", "goose"]
 
 pub fn Sampler.new() -> Sampler needs { std.sys.Fs } {
-    Sampler { busy: 0, total: 0, steal: 0, procs_at: 0, procs: Map.new(), eaters: [], agents: [], services: [], others: [], running: 0, known: false, services_at: 0, disks: mounts(bleet.sys.text("/proc/self/mounts")), heat_at: heat_file() }
+    Sampler { busy: 0, total: 0, steal: 0, procs_at: 0, procs: Map.new(), eaters: [], agents: [], services: [], others: [], running: 0, known: false, services_at: 0, // A Mac shows one disk several times. This is the part that fills up.
+        disks: if std.os.target() is .MacOs { ["/System/Volumes/Data"] } else { mounts(bleet.sys.text("/proc/self/mounts")) }, heat_at: heat_file() }
 }
 
 /// The words of a line, however many spaces lie between them.
@@ -75,7 +76,7 @@ fn mounts(text: str) -> Vec<str> {
 }
 
 /// A disk's place without the name of whoever owns it.
-fn place(at: str) -> str { if at.starts_with("/home/") { "/home" } else if at == "/" { "/" } else { "/${bleet.talk.plain_name(at)}" } }
+fn place(at: str) -> str { if at == "/System/Volumes/Data" { "/" } else if at.starts_with("/home/") { "/home" } else if at == "/" { "/" } else { "/${bleet.talk.plain_name(at)}" } }
 
 priv fn heat_file() -> str needs { std.sys.Fs } {
     for e in std.sys.Fs.list("/sys/class/hwmon") ?? [] {
@@ -104,18 +105,27 @@ fn process(stat: str) -> Option<(str, u64, u64, u64)> {
 
 priv struct Seen { name: str, parent: u64, cpu: u64, mb4: u64 }
 
-priv fn Sampler.programs(mut s: Sampler, now: u64) needs { std.sys.Fs } {
+/// Every process, from `/proc`.
+priv fn listed() -> Vec<bleet.mac.Program> needs { std.sys.Fs } {
+    let out: Vec<bleet.mac.Program> = []
+    for e in std.sys.Fs.list("/proc") ?? [] {
+        let pid = std.num.parse_u64(e.name) ?? continue
+        let .Some(p) = process(bleet.sys.text("/proc/${e.name}/stat")) else { continue }
+        out.push(bleet.mac.Program { pid, parent: p.1, name: p.0.clone(), ticks: p.2, pages: p.3 })
+    }
+    out
+}
+
+priv fn Sampler.programs(mut s: Sampler, now: u64) needs { std.sys.Fs, std.sys.Process } {
     let ms = now - s.procs_at
     let first = s.procs_at == 0
     s.procs_at = now
     let next: Map<u64, u64> = Map.new()
     let seen: Map<u64, Seen> = Map.new()
-    for e in std.sys.Fs.list("/proc") ?? [] {
-        let pid = std.num.parse_u64(e.name) ?? continue
-        let .Some(p) = process(bleet.sys.text("/proc/${e.name}/stat")) else { continue }
-        let before = s.procs.get(pid) ?? if first { p.2 } else { 0 }
-        next.insert(pid, p.2)
-        seen.insert(pid, Seen { name: bleet.talk.plain_name(p.0), parent: p.1, cpu: p.2.saturating_sub(before).saturating_mul(1_000_000 / TICK) / std.num.max(ms, 1), mb4: p.3 })
+    for p in if std.os.target() is .MacOs { bleet.mac.programs() } else { listed() } {
+        let before = s.procs.get(p.pid) ?? if first { p.ticks } else { 0 }
+        next.insert(p.pid, p.ticks)
+        seen.insert(p.pid, Seen { name: bleet.talk.plain_name(p.name), parent: p.parent, cpu: p.ticks.saturating_sub(before).saturating_mul(1_000_000 / TICK) / std.num.max(ms, 1), mb4: p.pages })
     }
     s.procs = move next
     let by: Map<str, bleet.talk.Eater> = Map.new()
@@ -204,6 +214,32 @@ priv fn Sampler.units(mut s: Sampler, now: u64, meant: Vec<str>) needs { std.sys
 pub fn Sampler.read(mut s: Sampler, now: u64, meant: Vec<str>, mut to: bleet.talk.State) needs { std.sys.Fs, std.sys.Process, bleet.sys.C } {
     to.os = if std.os.linux() { "linux" } else { "macos" }
     to.up_s = bleet.sys.boot_s()
+    if std.os.target() is .MacOs { s.read_mac(mut to) } else { s.read_linux(mut to) }
+    to.disks = []
+    for d in s.disks { if bleet.sys.disk(d) is .Some(x) && x.0 >= 1 << 30 { to.disks.push(bleet.talk.Disk { at: place(d), total_mb: x.0 >> 20, free_mb: x.1 >> 20 }) } }
+    if s.procs_at == 0 || now - s.procs_at >= PROCS_MS { s.programs(now) }
+    if std.os.linux() && (s.services_at == 0 || now - s.services_at >= SERVICES_MS) { s.units(now, meant) }
+    to.eaters = s.eaters.clone()
+    to.agents = s.agents.clone()
+    to.services = s.services.clone()
+    to.others_failed = s.others.clone()
+    to.services_running = s.running
+    to.services_known = s.known
+}
+
+priv fn Sampler.read_mac(mut s: Sampler, mut to: bleet.talk.State) needs { bleet.sys.C } {
+    let m = bleet.mac.look()
+    to.cores = m.cores
+    if m.total > s.total && s.total > 0 && m.busy >= s.busy { to.cpu = std.num.min((m.busy - s.busy).saturating_mul(1000) / (m.total - s.total), 1000) }
+    s.busy = m.busy
+    s.total = m.total
+    to.memory_mb = m.memory_mb
+    to.used_mb = std.num.min(m.used_mb, m.memory_mb)
+    to.swap_mb = m.swap_mb
+    to.swap_used_mb = m.swap_used_mb
+}
+
+priv fn Sampler.read_linux(mut s: Sampler, mut to: bleet.talk.State) needs { std.sys.Fs } {
     let stat = bleet.sys.text("/proc/stat")
     let cores: u64 = 0
     for line in stat.lines() { if line.starts_with("cpu") && !line.starts_with("cpu ") { cores += 1 } }
@@ -226,16 +262,6 @@ pub fn Sampler.read(mut s: Sampler, now: u64, meant: Vec<str>, mut to: bleet.tal
     to.wait_io = pressure(bleet.sys.text("/proc/pressure/io"))
     let heat = num(bleet.sys.text(s.heat_at).trim()) / 1000
     to.heat = if heat < 150 { heat } else { 0 }
-    to.disks = []
-    for d in s.disks { if bleet.sys.disk(d) is .Some(x) && x.0 >= 1 << 30 { to.disks.push(bleet.talk.Disk { at: place(d), total_mb: x.0 >> 20, free_mb: x.1 >> 20 }) } }
-    if s.procs_at == 0 || now - s.procs_at >= PROCS_MS { s.programs(now) }
-    if s.services_at == 0 || now - s.services_at >= SERVICES_MS { s.units(now, meant) }
-    to.eaters = s.eaters.clone()
-    to.agents = s.agents.clone()
-    to.services = s.services.clone()
-    to.others_failed = s.others.clone()
-    to.services_running = s.running
-    to.services_known = s.known
 }
 
 test "what the kernel writes is read, and damaged text is not fatal" {
