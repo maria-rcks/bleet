@@ -4,7 +4,8 @@ namespace bleet.groups
 /// `base/agent` holds the agent and the supervisors, `base/jobs/<id>` one job each.
 pub struct Groups { pub base: str, pub why_not: str }
 
-priv fn put(path: str, text: str) -> bool needs { bleet.sys.C } {
+/// Writes to one of the kernel's own files.
+pub fn put(path: str, text: str) -> bool needs { bleet.sys.C } {
     let fd = bleet.sys.C.open(bleet.sys.cpath(path), std.os.O_WRONLY | std.os.O_CLOEXEC, 0) catch { _ => return false }
     let ok = (try bleet.sys.C.write(fd, text)).is_ok()
     let _ = bleet.sys.C.close(fd)

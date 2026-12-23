@@ -35,7 +35,6 @@ pub shareable extern service C {
     @target(os: "macos") fn mac_copy(from: u64, @ptr mut out: [u8], n: u64) = "bcopy";
     @target(os: "macos") fn mac_unmap(at: u64, n: u64) -> i32 = "munmap";
     fn setsockopt(fd: i32, level: i32, name: i32, @ptr value: [u8], len: u32) -> i32 = "setsockopt";
-    fn mkfifo(@ptr path: [u8], mode: u32) -> i32 = "mkfifo";
     fn dup2(from: i32, to: i32) -> i32 = "dup2";
     fn socket(family: i32, kind: i32, protocol: i32) -> i32 = "socket";
     fn bind(fd: i32, @ptr address: [u8], len: u32) -> i32 = "bind";
@@ -48,7 +47,13 @@ pub shareable extern service C {
     fn flock(fd: i32, how: i32) -> i32 = "flock";
     fn socketpair(family: i32, kind: i32, protocol: i32, mut fds: std.sys.PipePair) -> i32 = "socketpair";
     fn fsync(fd: i32) -> i32 = "fsync";
-    fn alarm(seconds: u32) -> u32 = "alarm";
+    fn malloc(n: u64) -> u64 = "malloc";
+    fn free(at: u64) = "free";
+    fn copy_out(to: u64, @ptr from: [u8], n: u64) -> u64 = "memcpy";
+    fn copy_in(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memmove";
+    @target(os: "linux") fn linux_sendmsg(fd: i32, message: u64, flags: i32) -> i64 = "sendmsg";
+    @target(os: "linux") fn linux_recvmsg(fd: i32, message: u64, flags: i32) -> i64 = "recvmsg";
+    @target(os: "linux") fn linux_pipe(mut fds: std.sys.PipePair, flags: i32) -> i32 = "pipe2";
     fn waitpid(pid: i32, mut status: i32, flags: i32) -> i32 = "waitpid";
 }
 
@@ -101,33 +106,135 @@ pub fn taken(path: str) -> u64 needs { C } {
     (b[2] & 0xffff_ffff).saturating_sub(b[2] >> 32).saturating_mul(b[1])
 }
 
-/// Starts a program with one end of a socket pair as its standard input and output, in a process group
-/// of its own. Gives its number and our end, or `.None`.
-pub fn start_talking(argv: Vec<str>) -> Option<(i32, i32)> needs { C, std.sys.ProcSys, std.sys.Env } {
+/// Two ends of a private way between processes, closed in other programs. With `whole` it keeps messages
+/// apart, and the kernel says at the first end who sent each. Nobody else can open either end.
+pub fn way(whole: bool) -> Option<(i32, i32)> needs { C } {
     let fds = std.sys.PipePair { read: -1, write: -1 }
-    // AF_UNIX, SOCK_STREAM, both ends closed in other programs.
-    let stream: i32 = if std.os.linux() { 1 | 0x80000 } else { 1 }
-    if C.socketpair(1, stream, 0, mut fds) != 0 { return .None }
+    // AF_UNIX, and SOCK_SEQPACKET or SOCK_STREAM.
+    let kind: i32 = if whole && std.os.linux() { 5 } else { 1 }
+    if C.socketpair(1, if std.os.linux() { kind | 0x80000 } else { kind }, 0, mut fds) != 0 { return .None }
+    // SO_PASSCRED
+    if whole && C.setsockopt(fds.read, 1, 16, [1, 0, 0, 0], 4) != 0 { let _ = C.close(fds.read); let _ = C.close(fds.write); return .None }
+    .Some((fds.read, fds.write))
+}
+
+/// What came over such a way: words, open files, and who sent them, by the kernel's word. No words mean
+/// that the other end is closed.
+pub struct Given { pub words: str, pub fds: Vec<i32>, pub pid: u64, pub uid: u64 }
+
+// One block of memory for a message: its head, where its words are, 64 bytes of words, and what goes with it.
+priv const WORDS: u64 = 96
+priv const WITH: u64 = 192
+priv const BLOCK: u64 = 448
+
+/// Sends a few words, and open files with them.
+pub fn give(to: i32, words: str, fds: Vec<i32>) -> bool needs { C } {
+    if !std.os.linux() || words.is_empty() || words.len() > 64 || fds.len() > 8 { return false }
+    let at = C.malloc(BLOCK)
+    if at == 0 { return false }
+    let b = std.bytes.Bytes.zeroed(BLOCK)
+    b.put_u64_le(16, at + 64)
+    b.put_u64_le(24, 1)
+    b.put_u64_le(64, at + WORDS)
+    b.put_u64_le(72, words.len())
+    for i in 0..words.len() { b.set(WORDS + i, std.bytes.of_str(words)[i]) }
+    if !fds.is_empty() {
+        b.put_u64_le(32, at + WITH)
+        b.put_u64_le(40, 16 + (fds.len() * 4 + 7) / 8 * 8)
+        // SOL_SOCKET, SCM_RIGHTS
+        b.put_u64_le(WITH, 16 + fds.len() * 4)
+        b.put_u32_le(WITH + 8, 1)
+        b.put_u32_le(WITH + 12, 1)
+        for i in 0..fds.len() { b.put_u32_le(WITH + 16 + i * 4, fds[i].to_u32()) }
+    }
+    let _ = C.copy_out(at, b, BLOCK)
+    let sent = C.linux_sendmsg(to, at, NOSIGNAL)
+    C.free(at)
+    sent == words.len().to_i64()
+}
+
+/// The next message, or `.None` when there is none yet. With `wait` it waits for one.
+pub fn take(from: i32, wait: bool) -> Option<Given> needs { C } {
+    if !std.os.linux() { return .None }
+    let at = C.malloc(BLOCK)
+    if at == 0 { return .None }
+    let b = std.bytes.Bytes.zeroed(BLOCK)
+    b.put_u64_le(16, at + 64)
+    b.put_u64_le(24, 1)
+    b.put_u64_le(32, at + WITH)
+    b.put_u64_le(40, BLOCK - WITH)
+    b.put_u64_le(64, at + WORDS)
+    b.put_u64_le(72, 64)
+    let _ = C.copy_out(at, b, BLOCK)
+    // MSG_CMSG_CLOEXEC
+    let n = C.linux_recvmsg(from, at, 0x40000000 | (if wait { 0 } else { NONBLOCK }))
+    let _ = C.copy_in(mut b.slice_mut(0, BLOCK), at, BLOCK)
+    C.free(at)
+    if n < 0 { return .None }
+    let g = Given { words: std.text.from_utf8_lossy(b.view_of()[WORDS..WORDS + std.num.min(n.to_u64(), 64)]), fds: [], pid: 0, uid: std.u64.MAX }
+    let end = WITH + std.num.min(std.bytes.load_u64_le(b, 40), BLOCK - WITH)
+    let k = WITH
+    while k + 16 <= end {
+        let size = std.bytes.load_u64_le(b, k)
+        if size < 16 || k + size > end { break }
+        if std.bytes.load_u32_le(b, k + 8) == 1 {
+            let kind = std.bytes.load_u32_le(b, k + 12)
+            if kind == 1 { let f = k + 16; while f + 4 <= k + size { g.fds.push(std.bytes.load_u32_le(b, f).to_i32()); f += 4 } }
+            // SCM_CREDENTIALS
+            if kind == 2 && size >= 28 { g.pid = std.bytes.load_u32_le(b, k + 16).to_u64(); g.uid = std.bytes.load_u32_le(b, k + 20).to_u64() }
+        }
+        k += (size + 7) / 8 * 8
+    }
+    .Some(g)
+}
+
+/// A pipe that other programs don't get: the end to read from, and the one to write to.
+pub fn pipe() -> Option<(i32, i32)> needs { C } {
+    let fds = std.sys.PipePair { read: -1, write: -1 }
+    if std.os.linux() && C.linux_pipe(mut fds, 0x80000) == 0 { .Some((fds.read, fds.write)) } else { .None }
+}
+
+/// From now on no other process of this user can look into this one or open what it has open.
+pub fn shut_out() needs { C } {
+    if !std.os.linux() { return }
+    // prctl, PR_SET_DUMPABLE
+    let nr: i64 = match std.os.host_cpu() { .X86_64 => 157, .Aarch64 => 167 }
+    let _ = C.linux_call(nr, 4, 0, 0)
+}
+
+/// Starts a program with one end of a socket pair as its standard input, in a process group of its own. Its
+/// standard output is one end of a second pair, for open files that it is given. Gives its number and our ends.
+pub fn start_talking(argv: Vec<str>) -> Option<(i32, i32, i32)> needs { C, std.sys.ProcSys, std.sys.Env } {
+    let .Some(aside) = way(false) else { return .None }
+    let .Some(main) = way(false) else { let _ = C.close(aside.0); let _ = C.close(aside.1); return .None }
+    let fds = std.sys.PipePair { read: main.0, write: main.1 }
     let actions = std.sys.SpawnActions { words: [0; 12] }
     let attrs = std.sys.SpawnAttrs { words: [0; 48] }
     let pid = std.sys.SpawnPid { value: 0 }
     let _ = std.sys.ProcSys.actions_init(mut actions)
     let _ = std.sys.ProcSys.actions_dup(mut actions, fds.write, 0)
-    let _ = std.sys.ProcSys.actions_dup(mut actions, fds.write, 1)
+    let _ = std.sys.ProcSys.actions_dup(mut actions, aside.1, 1)
     let _ = std.sys.ProcSys.attrs_init(mut attrs)
     let _ = std.sys.ProcSys.attrs_flags(mut attrs, std.sys.SPAWN_SETPGROUP)
     let rc = std.sys.ProcSys.spawn_attrs(mut pid, argv[0], .Some(actions), .Some(attrs), argv, std.sys.inherited_env()) catch { _ => -1 }
     let _ = std.sys.ProcSys.actions_destroy(mut actions)
     let _ = std.sys.ProcSys.attrs_destroy(mut attrs)
     let _ = C.close(fds.write)
-    if rc != 0 || pid.value <= 0 { let _ = C.close(fds.read); return .None }
-    .Some((pid.value, fds.read))
+    let _ = C.close(aside.1)
+    if rc != 0 || pid.value <= 0 { let _ = C.close(fds.read); let _ = C.close(aside.0); return .None }
+    .Some((pid.value, fds.read, aside.0))
 }
 
 /// The home of a user, from the system's list of users.
 pub fn home_of(user: str) -> str needs { std.sys.Fs } {
     for line in text("/etc/passwd").lines() { let f = line.split(":"); if f.len() >= 7 && f[0] == user { return f[5].clone() } }
     ""
+}
+
+/// The number of a user, from the same list. One that no user has when there is none.
+pub fn uid_of(user: str) -> u64 needs { std.sys.Fs } {
+    for line in text("/etc/passwd").lines() { let f = line.split(":"); if f.len() >= 7 && f[0] == user { return std.num.parse_u64(f[2]) ?? std.u64.MAX } }
+    std.u64.MAX
 }
 
 /// How a file looks without following a link, or `.None` when nothing is there.

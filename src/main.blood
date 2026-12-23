@@ -44,7 +44,7 @@ priv fn options(args: Vec<str>) -> bleet.run.Options fails { bleet.sys.Trouble }
         else if name == "--on" { o.on = value }
         else if name == "--name" { o.name = value }
         else if name == "--with" { o.with.push(value) }
-        else if name == "--back" { o.back.push(value) }
+        else if name == "--back" { o.back.push(bleet.files.plain_path(value) ?? fail usage("--back $value is not a path inside this folder")) }
         else if name == "--env" { o.env.push(value) }
         else { fail usage("run has no option $name") }
     }

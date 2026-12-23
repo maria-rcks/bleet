@@ -20,6 +20,22 @@ pub fn is_inside(path: str) -> bool {
     bleet.tree.safe(path)
 }
 
+/// The same path without `./`, doubled and trailing slashes, and `.` for the folder itself. `.None` when it leads
+/// outside.
+pub fn plain_path(path: str) -> Option<str> {
+    if path.starts_with("/") { return .None }
+    let parts: Vec<str> = []
+    for part in path.split("/") { if !part.is_empty() && part != "." { parts.push(part.clone()) } }
+    if parts.is_empty() { return if path.is_empty() { .None } else { .Some(".") } }
+    let whole = std.text.join(parts, "/")
+    if is_inside(whole) { .Some(whole) } else { .None }
+}
+
+test "a path inside the folder is one however it is written" {
+    assert plain_path("dist/") == .Some("dist") && plain_path("./a//b/") == .Some("a/b") && plain_path("./") == .Some(".")
+    for p in ["", "/etc", "../x", "a/../../x", "a/.."] { assert plain_path(p) is .None }
+}
+
 /// Names that usually hold a password, a key or a login. An example file is not one.
 pub fn is_secret(path: str) -> bool {
     let parts = std.text.ascii_lower_str(path).split("/")

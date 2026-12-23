@@ -7,8 +7,8 @@ namespace bleet.keeper
 pub struct Spec {
     pub id: str, pub from: str, pub argv: Vec<str>, pub cwd: str, pub env: Vec<str>, pub group: str, pub stdin: bool = false, pub back: bool = false,
     pub cores: u64, pub memory_mb: u64, pub what: str, pub line: str, pub place: str, pub work: str, pub boot: str,
-    /// The user it runs as, the folder it has, and where its pipes are.
-    pub user: str, pub at: str = "", pub pipes: str = "",
+    /// The user it runs as, and the folder it has.
+    pub user: str, pub at: str = "",
 }
 
 /// The log is a row of records: 1 or 2 for the stream, four bytes of length, the bytes.
@@ -49,7 +49,8 @@ pub fn is_kept(dir: str) -> bool needs { bleet.sys.C } {
     !free
 }
 
-/// `bleet __keep <folder>`
+/// `bleet __keep <folder>`. Its standard input is a private way to the first process of the command, which the
+/// agent gave to nobody else. Over it come the pipes for what the command prints and reads, and how it ended.
 pub fn keep(dir: str) -> u8 needs { std.sys.Host, bleet.sys.C } {
     // A command may close its input before all of it is there. That must not end us.
     std.sys.Process.ignore_sigpipe()
@@ -57,13 +58,13 @@ pub fn keep(dir: str) -> u8 needs { std.sys.Host, bleet.sys.C } {
     // A command that has started is never forgotten. Meanwhile its first process is on its way.
     bleet.sys.make_last(dir, "spec.json")
     let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC | std.os.O_CLOEXEC
-    let end = bleet.sys.C.open(bleet.sys.cpath("$dir/end"), flags, 0o600) catch { _ => { drop_pipes(spec.pipes); return 125 } }
+    let end = bleet.sys.C.open(bleet.sys.cpath("$dir/end"), flags, 0o600) catch { _ => return 125 }
     // Held until this process ends. An agent that was restarted meanwhile sees by it that the note comes.
     let _ = bleet.sys.C.flock(end, 6)
     let blank = std.bytes.Bytes.new()
     blank.resize(NOTE, ' ')
     let _ = try bleet.sys.write_all(end, blank)
-    let log = bleet.sys.C.open(bleet.sys.cpath("$dir/log"), flags, 0o600) catch { _ => { drop_pipes(spec.pipes); return 125 } }
+    let log = bleet.sys.C.open(bleet.sys.cpath("$dir/log"), flags, 0o600) catch { _ => return 125 }
     let note = watch(dir, spec, log)
     let text = std.json.encode(note)
     let _ = try bleet.sys.C.pwrite(end, text, 0)
@@ -97,29 +98,9 @@ priv fn Log.add(mut l: Log, stream: u8, data: [u8]) needs { bleet.sys.C, std.sys
     l.cut = true
 }
 
-// Between a keeper and its command are five pipes with names, in a folder with a name that nobody can guess.
-// The command runs as the jobs' user, who can only write to the ones for output, and only read the others.
-priv const PIPES: [str; 5] = ["out", "err", "say", "in", "go"]
-
-/// Makes the pipes. Empty when that fails.
-pub fn make_pipes() -> str needs { std.sys.Fs, std.sys.Random, bleet.sys.C } {
-    let raw = bleet.sys.random32() ?? return ""
-    let at = "/tmp/bleet-${std.enc.hex_str(raw[0..16])}"
-    if (try std.sys.Fs.make_dir_all(at)) is .Err(_) { return "" }
-    let ok = bleet.sys.C.chmod(bleet.sys.cpath(at), 0o711) == 0
-    for k in 0..5 {
-        let p = bleet.sys.cpath("$at/${PIPES[k]}")
-        ok = ok && bleet.sys.C.mkfifo(p, 0o600) == 0 && bleet.sys.C.chmod(p, if k < 3 { 0o622 } else { 0o644 }) == 0
-    }
-    if ok { at } else { drop_pipes(at); "" }
-}
-
-pub fn drop_pipes(at: str) needs { std.sys.Fs } { if at.starts_with("/tmp/bleet-") { let _ = try std.sys.Fs.remove_tree(at) } }
-
-priv fn open_pipe(at: str, k: u64, flags: i32) -> i32 needs { bleet.sys.C } { bleet.sys.C.open(bleet.sys.cpath("$at/${PIPES[k]}"), flags | std.os.O_CLOEXEC, 0) catch { _ => -1 } }
-
-/// Looks after one command: its limits, what it prints, what is typed for it, and how it ends.
-priv struct Watch { poller: std.sys.Poller, fd: [i32; 5], open: [bool; 5], bell: i32, said: str, pid: u64, ended: Option<(u64, u64)> }
+/// Looks after one command: its limits, what it prints, what is typed for it, and how it ends. `fd` are the
+/// pipes for output, for errors, the way to its first process, and the pipe for input.
+priv struct Watch { poller: std.sys.Poller, fd: [i32; 4], open: [bool; 4], bell: i32, pid: u64, ended: Option<(u64, u64)> }
 
 priv fn Watch.close(mut w: Watch, k: u64) needs { std.sys.Poll, bleet.sys.C } {
     if !w.open[k] { return }
@@ -130,16 +111,9 @@ priv fn Watch.close(mut w: Watch, k: u64) needs { std.sys.Poll, bleet.sys.C } {
 
 priv fn watch(dir: str, spec: Spec, log: i32) -> Note needs { std.sys.Host, bleet.sys.C } {
     let poller = std.sys.Poll.open() catch { _ => return say(log, "cannot open a poller") }
-    let w = Watch { poller, fd: [-1; 5], open: [false; 5], bell: -1, said: "", pid: 0, ended: .None }
-    for k in 0..3 {
-        w.fd[k] = open_pipe(spec.pipes, k, std.os.O_RDONLY | std.os.O_NONBLOCK)
-        if w.fd[k] < 0 { return say(log, "cannot open the job's pipes") }
-        w.open[k] = true
-        let _ = try std.sys.Poll.register(mut w.poller, w.fd[k], std.sys.Token { raw: k }, std.sys.Interest.of(.Readable))
-    }
-    // Nobody reads these yet. Opened for both ways they do not mind.
-    for k in 3..5 { w.fd[k] = open_pipe(spec.pipes, k, std.os.O_RDWR | std.os.O_NONBLOCK) }
-    if w.fd[3] < 0 || w.fd[4] < 0 { return say(log, "cannot open the job's pipes") }
+    let w = Watch { poller, fd: [-1, -1, 0, -1], open: [false; 4], bell: -1, pid: 0, ended: .None }
+    w.watch(2)
+    let user = bleet.sys.uid_of(spec.user)
     let out = Log { fd: log, size: 0, cut: false }
     let b = std.bytes.Bytes.zeroed(ROOM)
     let ready: Vec<std.sys.PollEvent> = []
@@ -147,76 +121,92 @@ priv fn watch(dir: str, spec: Spec, log: i32) -> Note needs { std.sys.Host, blee
     let until: u64 = 0
     let fed: u64 = 0
     let typing = false
+    let stopped = false
     loop {
         ready.clear()
         let now = std.sys.Clock.now() / 1_000_000
-        if w.pid == 0 && now - began > START_MS { drop_pipes(spec.pipes); return say(log, "the command could not be started") }
+        if w.pid == 0 && now - began > START_MS { return say(log, "the command could not be started") }
         if w.ended is .Some(_) && (!w.open[0] && !w.open[1] || now >= until) { break }
         let wait: u64 = if w.ended is .Some(_) { until - now } else if w.pid == 0 { 1_000 } else if typing && w.bell < 0 { 5 } else { 60_000 }
         if (try std.sys.Poll.wait(mut w.poller, mut ready, .Some(wait * 1_000_000))) is .Err(_) { std.sys.Clock.sleep(std.time.millis(5)) }
         for ev in ready {
             let k = ev.token.raw
             if k == BELL { bleet.sys.silence(w.bell) }
-            if k > 2 || !w.open[k] { continue }
+            if k == 2 && w.open[2] {
+                loop {
+                    let .Some(g) = bleet.sys.take(w.fd[2], false) else { break }
+                    if g.words.is_empty() { w.close(2); break }
+                    if !w.hear(g, dir, spec, user) { return say(log, "cannot put the job inside its limits") }
+                    if w.pid > 0 && spec.stdin && w.bell < 0 && !typing {
+                        typing = true
+                        w.bell = bleet.sys.bell()
+                        if bleet.sys.rings_for(w.bell, typed_at(dir)) { let _ = try std.sys.Poll.register(mut w.poller, w.bell, std.sys.Token { raw: BELL }, std.sys.Interest.of(.Readable)) } else { w.bell = -1 }
+                    }
+                }
+            }
+            if k > 1 || !w.open[k] { continue }
             // Everything that is there, so that its end is not seen before the last of it.
             loop {
                 let n = bleet.sys.C.read(w.fd[k], mut b.slice_mut(0, ROOM)) catch { e => if bleet.sys.is_later(e) { -1 } else { 0 } }
                 if n < 0 { break }
                 if n == 0 { w.close(k); break }
-                if k < 2 { out.add(if k == 0 { 1 } else { 2 }, b.view_of()[0..n.to_u64()]) } else { w.said.push(std.text.from_utf8_lossy(b.view_of()[0..n.to_u64()])) }
+                out.add(if k == 0 { 1 } else { 2 }, b.view_of()[0..n.to_u64()])
             }
         }
-        while w.said.contains("\n") {
-            let end = std.bytes.find_byte(w.said, 0, w.said.len(), '\n')
-            let line = bleet.sample.words(w.said[0..end].clone())
-            w.said = w.said[end + 1..w.said.len()].clone()
-            if line.len() < 2 { continue }
-            let n = std.num.parse_u64(line[1]) ?? continue
-            if line[0] == "here" && w.pid == 0 {
-                // Outside its limits it does not run at all.
-                if !let_go(mut w, spec, n) { drop_pipes(spec.pipes); return say(log, "cannot put the job inside its limits") }
-                drop_pipes(spec.pipes)
-                w.pid = n
-                typing = spec.stdin
-                if typing { w.bell = bleet.sys.bell(); if bleet.sys.rings_for(w.bell, typed_at(dir)) { let _ = try std.sys.Poll.register(mut w.poller, w.bell, std.sys.Token { raw: BELL }, std.sys.Interest.of(.Readable)) } else { w.bell = -1 } }
-            }
-            if line[0] == "runs" { let _ = bleet.sys.replace_private("$dir/pid", "$n") }
-            if line[0] == "ended" && line.len() > 2 && w.ended is .None { w.ended = .Some((n, std.num.parse_u64(line[2]) ?? 0)) }
-        }
+        // Nobody could tell what is missing, so there is no point in going on.
+        if out.cut && !stopped { stopped = true; let _ = bleet.groups.put("${spec.group}/cgroup.kill", "1") }
         // Whoever would have told us how it ended was killed with it.
+        if !w.open[2] && w.pid == 0 { return say(log, "the command could not be started") }
         if !w.open[2] && w.ended is .None { w.ended = .Some((137, 9)) }
         if w.ended is .Some(_) && until == 0 { until = std.sys.Clock.now() / 1_000_000 + AFTER_MS }
         if typing && w.pid > 0 && w.ended is .None { typing = w.feed(dir, mut fed) }
     }
-    drop_pipes(spec.pipes)
     let (code, signal) = w.ended ?? (125, 0)
     Note { code, signal, cut: out.cut }
 }
 
-priv fn enter(group: str, pid: u64) -> bool needs { bleet.sys.C } {
-    let fd = bleet.sys.C.open(bleet.sys.cpath("$group/cgroup.procs"), std.os.O_WRONLY | std.os.O_CLOEXEC, 0) catch { _ => return false }
-    let ok = (try bleet.sys.C.write(fd, "$pid")).is_ok()
-    let _ = bleet.sys.C.close(fd)
-    ok
+priv fn enter(group: str, pid: u64) -> bool needs { bleet.sys.C } { bleet.groups.put("$group/cgroup.procs", "$pid") }
+
+priv fn Watch.watch(mut w: Watch, k: u64) needs { std.sys.Poll } {
+    w.open[k] = (try std.sys.Poll.register(mut w.poller, w.fd[k], std.sys.Token { raw: k }, std.sys.Interest.of(.Readable))).is_ok()
+}
+
+/// Takes one message of the first process. Its number is the kernel's word and never its own: whoever could
+/// name a number could have any process moved into the job, and killed with it. False when it cannot go on.
+priv fn Watch.hear(mut w: Watch, g: bleet.sys.Given, dir: str, spec: Spec, user: u64) -> bool needs { std.sys.Host, bleet.sys.C } {
+    let word = bleet.sample.words(g.words)
+    let first = word.len() > 0 && word[0] == "here" && w.pid == 0 && g.pid > 1 && g.uid == user && g.fds.len() == (if spec.stdin { 3 } else { 2 })
+    if !first {
+        for f in g.fds { let _ = bleet.sys.C.close(f) }
+        if g.pid != w.pid || g.uid != user || word.len() < 2 { return true }
+        let n = std.num.parse_u64(word[1]) ?? return true
+        // For signals. They go nowhere but to what is inside this job, whatever the number.
+        if word[0] == "runs" { let _ = bleet.sys.replace_private("$dir/pid", "$n") }
+        if word[0] == "ended" && word.len() > 2 && w.ended is .None { w.ended = .Some((n, std.num.parse_u64(word[2]) ?? 0)) }
+        return true
+    }
+    for i in 0..g.fds.len() {
+        let k: u64 = if i == 2 { 3 } else { i }
+        // F_SETFL, for our end alone.
+        let _ = bleet.sys.C.fcntl(g.fds[i], 4, std.os.O_NONBLOCK | (if i == 2 { std.os.O_WRONLY } else { std.os.O_RDONLY }))
+        w.fd[k] = g.fds[i]
+        if k < 2 { w.watch(k) }
+    }
+    // Outside its limits it does not run at all.
+    if !let_go(w.fd[2], spec, g.pid) { return false }
+    w.pid = g.pid
+    true
 }
 
 /// Puts the process that waits to become the job inside its limits, sees that it is there, and lets it go.
-priv fn let_go(mut w: Watch, spec: Spec, pid: u64) -> bool needs { std.sys.Host, bleet.sys.C } {
+priv fn let_go(to: i32, spec: Spec, pid: u64) -> bool needs { std.sys.Host, bleet.sys.C } {
     let put = enter(spec.group, pid)
     if !put {
         // When the agent starts again, systemd clears away groups that nobody is in yet.
         let g = bleet.groups.Groups { base: spec.group[0..spec.group.len() - std.num.min(spec.group.len(), "/jobs/${spec.id}".len())].clone(), why_not: "" }
         put = g.make(spec.id, spec.cores, spec.memory_mb) && enter(spec.group, pid)
     }
-    if !put || !bleet.sys.text("/proc/$pid/cgroup").trim().ends_with("/jobs/${spec.id}") { return false }
-    // From now on only the job has the reading end of its input, so that we see when it closes it.
-    if spec.stdin {
-        let only = open_pipe(spec.pipes, 3, std.os.O_WRONLY | std.os.O_NONBLOCK)
-        if only < 0 { return false }
-        let _ = bleet.sys.C.close(w.fd[3])
-        w.fd[3] = only
-    }
-    (try bleet.sys.write_all(w.fd[4], "g")).is_ok()
+    put && bleet.sys.text("/proc/$pid/cgroup").trim().ends_with("/jobs/${spec.id}") && bleet.sys.give(to, "go", [])
 }
 
 /// Passes on what the agent put in `stdin`. The file `stdin.end` says that nothing more comes. False when
@@ -246,51 +236,89 @@ priv fn Watch.want_room(mut w: Watch) needs { std.sys.Poll } {
     w.open[3] = (try std.sys.Poll.register(mut w.poller, w.fd[3], std.sys.Token { raw: 3 }, std.sys.Interest.of(.Writable))).is_ok()
 }
 
-/// `bleet __run <pipes> <folder> <typed> <command>...`, as the jobs' own user: waits until it is inside the
-/// job's limits, runs the command and tells how it ended.
-pub fn run(args: Vec<str>) -> u8 needs { std.sys.Host, bleet.sys.C } {
-    if args.len() < 4 { return 125 }
-    let at = args[0].clone()
-    // When the keeper is gone nobody ever opens the other ends. Then this process ends by itself.
-    let _ = bleet.sys.C.alarm((START_MS / 1000).to_u32())
-    let say = open_pipe(at, 2, std.os.O_WRONLY)
-    let go = open_pipe(at, 4, std.os.O_RDONLY)
-    let out = open_pipe(at, 0, std.os.O_WRONLY)
-    let err = open_pipe(at, 1, std.os.O_WRONLY)
-    let typed = if args[2] == "1" { open_pipe(at, 3, std.os.O_RDONLY) } else { bleet.sys.C.open(bleet.sys.cpath("/dev/null"), std.os.O_RDONLY | std.os.O_CLOEXEC, 0) ?? -1 }
-    if say < 0 || go < 0 || out < 0 || err < 0 || typed < 0 { return 125 }
-    let fds: Vec<(i32, i32)> = [(typed, 0), (out, 1), (err, 2)]
+/// `bleet __run <folder> <typed> <command>...`, as the jobs' own user, with the keeper's way as its standard
+/// input: waits until it is inside the job's limits, runs the command and tells how it ended.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Host, bleet.sys.C, std.sys.ProcSys } {
+    if args.len() < 3 { return 125 }
+    // Other jobs have the same user, and must not speak for this one.
+    bleet.sys.shut_out()
+    // F_DUPFD_CLOEXEC
+    let way = bleet.sys.C.fcntl(0, 1030, 3)
+    let .Some(out) = bleet.sys.pipe() else { return 125 }
+    let .Some(err) = bleet.sys.pipe() else { return 125 }
+    let fds: Vec<(i32, i32)> = [(-1, 0), (out.1, 1), (err.1, 2)]
+    let theirs: Vec<i32> = [out.0, err.0]
+    if args[1] == "1" {
+        let .Some(typed) = bleet.sys.pipe() else { return 125 }
+        fds[0] = (typed.0, 0)
+        theirs.push(typed.1)
+    } else { fds[0] = (bleet.sys.C.open(bleet.sys.cpath("/dev/null"), std.os.O_RDONLY | std.os.O_CLOEXEC, 0) ?? -1, 0) }
+    if way < 0 || fds[0].0 < 0 || !bleet.sys.give(way, "here", theirs) { return 125 }
+    for f in theirs { let _ = bleet.sys.C.close(f) }
+    // When the keeper is gone, this ends too.
+    let .Some(word) = bleet.sys.take(way, true) else { return 125 }
+    if word.words != "go" { return 125 }
     for f in fds { if bleet.sys.C.dup2(f.0, f.1) < 0 { return 125 }; let _ = bleet.sys.C.close(f.0) }
-    if (try bleet.sys.write_all(say, "here ${std.sys.Process.pid()}\n")) is .Err(_) { return 125 }
-    let b: [u8; 1] = [0]
-    if (bleet.sys.C.read(go, mut b) ?? 0) != 1 || b[0] != 'g' { return 125 }
-    let _ = bleet.sys.C.alarm(0)
-    let _ = bleet.sys.C.close(go)
     let _ = bleet.sys.C.nice(10)
-    let _ = try std.sys.Fs.make_dir_all(args[1])
-    if bleet.sys.C.chdir(bleet.sys.cpath(args[1])) != 0 { std.sys.Stdio.eprintln("bleet: the job's folder is gone"); let _ = try bleet.sys.write_all(say, "ended 125 0\n"); return 125 }
+    let _ = try std.sys.Fs.make_dir_all(args[0])
+    if bleet.sys.C.chdir(bleet.sys.cpath(args[0])) != 0 { std.sys.Stdio.eprintln("bleet: the job's folder is gone"); let _ = bleet.sys.give(way, "ended 125 0", []); return 125 }
+    let env = std.sys.inherited_env()
+    let named: Set<str> = Set.new()
+    for e in env { named.insert(name_of(e)) }
+    // What the job brings along counts more than what a login gives.
+    for e in login() { if !named.contains(name_of(e)) { env.push(e.clone()) } }
     let cmd = std.sys.command("/bin/sh")
     // One word with spaces is a line for the shell itself.
-    if args.len() == 4 && args[3].contains(" ") { for a in ["-c", args[3].clone()] { std.sys.arg(mut cmd, a) } } else {
+    if args.len() == 3 && args[2].contains(" ") { for a in ["-c", args[2].clone()] { std.sys.arg(mut cmd, a) } } else {
         for a in ["-c", "exec \"$$@\"", "sh"] { std.sys.arg(mut cmd, a) }
-        for i in 3..args.len() { std.sys.arg(mut cmd, args[i]) }
+        for i in 2..args.len() { std.sys.arg(mut cmd, args[i]) }
     }
+    cmd.env = .Some(env)
     // A group of its own, so that a signal reaches the command and what it started, and not us.
     let options = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true }
-    let child = std.sys.spawn_io(cmd, options) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bleet: cannot start a shell"); let _ = try bleet.sys.write_all(say, "ended 127 0\n"); return 127 } }
-    let _ = try bleet.sys.write_all(say, "runs ${child.pid()}\n")
+    let child = std.sys.spawn_io(cmd, options) catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("bleet: cannot start a shell"); let _ = bleet.sys.give(way, "ended 127 0", []); return 127 } }
+    let _ = bleet.sys.give(way, "runs ${child.pid()}", [])
     // Only the command and what it starts hold the pipes now, so their end is the end of its output.
     for f: i32 in 0..3 { let _ = bleet.sys.C.close(f) }
     let status: i32 = 0
     let _ = bleet.sys.C.waitpid(child.pid().to_i32(), mut status, 0)
     let signal = (status & 0x7f).to_u64()
     let code = if signal > 0 { 128 + signal } else { ((status >> 8) & 0xff).to_u64() }
-    let _ = try bleet.sys.write_all(say, "ended $code $signal\n")
+    let _ = bleet.sys.give(way, "ended $code $signal", [])
     match move (move child).detach() {
         .Ok(_) => {},
         .Err(e) => { let std.sys.IoDetachError { child: still, .. } = move e; std.sys.IoChild.abort(move still) },
     }
     0
+}
+
+priv fn name_of(e: str) -> str { e[0..std.bytes.find_byte(e, 0, e.len(), '=')].clone() }
+
+/// What a login gives this user, `PATH` above all. Its scripts can be changed by any job, so they only ever run
+/// inside a job. The next jobs take the answer from a file while no script has changed, for ten minutes.
+priv fn login() -> Vec<str> needs { std.sys.Host, bleet.sys.C } {
+    let home = bleet.config.home()
+    let stamp = ""
+    let scripts: Vec<str> = ["/etc/profile", "/etc/profile.d", "/etc/bash.bashrc", "$home/.profile", "$home/.bashrc"]
+    for e in std.sys.Fs.list("/etc/profile.d") ?? [] { scripts.push("/etc/profile.d/${e.name}") }
+    for p in scripts { if bleet.sys.look(p) is .Some(st) { stamp.push("$p ${st.len} ${st.modified.ns} ${st.changed.ns}\n") } }
+    let at = "$home/.bleet-login"
+    let wall = std.sys.Clock.wall().ns
+    let known = bleet.sys.text(at)
+    if known.starts_with("$stamp\0") && bleet.sys.look(at) is .Some(st) && st.modified.ns <= wall && wall - st.modified.ns < 600_000_000_000 {
+        let had: Vec<str> = []
+        let rest = known[stamp.len() + 1..known.len()].clone()
+        for e in rest.split("\0") { if e.contains("=") { had.push(e.clone()) } }
+        return had
+    }
+    let cmd = std.sys.command("/bin/sh")
+    for a in ["-lc", "exec env -0"] { std.sys.arg(mut cmd, a) }
+    cmd.timeout_ns = 10_000_000_000
+    let got = std.sys.run_bytes(cmd, 1 << 20) catch { _ => return ["PATH=/usr/local/bin:/usr/bin:/bin", "HOME=$home"] }
+    let out: Vec<str> = []
+    for e in std.text.from_utf8_lossy(got.stdout).split("\0") { if e.contains("=") && !e.starts_with("=") && !e.starts_with("SUDO_") && !e.starts_with("_=") && !e.starts_with("SHLVL=") && !e.starts_with("OLDPWD=") { out.push(e.clone()) } }
+    let _ = bleet.sys.replace_private(at, "$stamp\0${std.text.join(out, "\0")}")
+    out
 }
 
 /// NixOS keeps programs with rights of their own in one place, the others in another.

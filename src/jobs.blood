@@ -143,7 +143,9 @@ priv fn Serve.start_hands(mut s: Serve, role: Role) -> Option<u64> needs { std.s
     let .Some(started) = bleet.sys.start_talking(argv) else { return .None }
     s.strays.push(started.0)
     let w = bleet.wire.plain(started.1, "hands", s.now)
-    .Some(s.add(move w, role))
+    let h = s.add(move w, role)
+    s.conns[h].aside = started.2
+    .Some(h)
 }
 
 /// The helper of a job that is over waits for the next one, which saves a `sudo`. There are never more of
@@ -407,23 +409,26 @@ priv fn Serve.start(mut s: Serve, i: u64, j: u64, root: str) needs { std.sys.Hos
     let dir = s.job_dir(j)
     let h = s.jobs[j].hands
     if h == NONE { s.refuse(i, "its helper is gone"); return }
-    spec.pipes = bleet.keeper.make_pipes()
-    if spec.pipes.is_empty() { s.refuse(i, "it cannot make pipes for the job"); return }
     // Nobody here waits for the disk, or all other jobs would wait too. The keeper does, before the command starts.
-    if (try std.sys.Fs.make_dir_all(if spec.stdin { "$dir/in" } else { dir })) is .Err(_) || !bleet.sys.replace_private("$dir/spec.json", std.json.encode(spec)) { bleet.keeper.drop_pipes(spec.pipes); s.refuse(i, "its disk is full"); return }
-    if !s.groups.make(spec.id, spec.cores, spec.memory_mb) { bleet.keeper.drop_pipes(spec.pipes); s.refuse(i, "it cannot set the job's limits"); return }
+    if (try std.sys.Fs.make_dir_all(if spec.stdin { "$dir/in" } else { dir })) is .Err(_) || !bleet.sys.replace_private("$dir/spec.json", std.json.encode(spec)) { s.refuse(i, "its disk is full"); return }
+    if !s.groups.make(spec.id, spec.cores, spec.memory_mb) { s.refuse(i, "it cannot set the job's limits"); return }
     let cmd = std.sys.command(s.self_path)
     std.sys.arg(mut cmd, "__keep")
     std.sys.arg(mut cmd, dir)
     if !bleet.sys.rings_for(s.bell, dir) { s.deaf = true }
-    s.jobs[j].pid = start_alone(cmd)
-    if s.jobs[j].pid == 0 { bleet.keeper.drop_pipes(spec.pipes); s.refuse(i, "it cannot start another process"); return }
+    // One end for the keeper, one for the helper, which starts the command with it. None for anybody else.
+    let .Some(way) = bleet.sys.way(true) else { s.refuse(i, "it has too many files open"); return }
+    s.jobs[j].pid = start_with(cmd, way.0)
+    let given = s.jobs[j].pid > 0 && bleet.sys.give(s.conns[h].aside, "way", [way.1])
+    let _ = bleet.sys.C.close(way.0)
+    let _ = bleet.sys.C.close(way.1)
+    if !given { s.refuse(i, "it cannot start another process"); return }
     let env: Vec<str> = ["BLEET_JOB=${spec.id}"]
     for e in spec.env {
         let name = e[0..std.bytes.find_byte(e, 0, e.len(), '=')].clone()
         if bleet.config.is_name(name.replace("_", "-")) { env.push(e.clone()) }
     }
-    s.conns[h].w.send_json(bleet.talk.RUN, bleet.hands.Start { pipes: spec.pipes.clone(), cwd: spec.cwd.clone(), stdin: spec.stdin, argv: spec.argv.clone(), env })
+    s.conns[h].w.send_json(bleet.talk.RUN, bleet.hands.Start { cwd: spec.cwd.clone(), stdin: spec.stdin, argv: spec.argv.clone(), env })
     s.conns[h].w.flush(s.now)
     s.jobs[j].stage = .Running
     s.jobs[j].since = s.now
@@ -436,8 +441,20 @@ priv fn Serve.start(mut s: Serve, i: u64, j: u64, root: str) needs { std.sys.Hos
 }
 
 /// Starts a process that outlives this one. 0 when it did not start.
-pub fn start_alone(cmd: std.sys.Command) -> i32 needs { std.sys.Process } {
-    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
+pub fn start_alone(cmd: std.sys.Command) -> i32 needs { std.sys.Process } { start(cmd, false) }
+
+/// The same with an open file as its standard input. This process must have one thread.
+pub fn start_with(cmd: std.sys.Command, fd: i32) -> i32 needs { std.sys.Process, bleet.sys.C } {
+    // F_DUPFD_CLOEXEC
+    let own = bleet.sys.C.fcntl(0, 1030, 3)
+    if bleet.sys.C.dup2(fd, 0) < 0 { return 0 }
+    let pid = start(cmd, true)
+    if own >= 0 { let _ = bleet.sys.C.dup2(own, 0); let _ = bleet.sys.C.close(own) } else { let _ = bleet.sys.C.close(0) }
+    pid
+}
+
+priv fn start(cmd: std.sys.Command, handed: bool) -> i32 needs { std.sys.Process } {
+    let options = std.sys.SpawnOptions { stdin: if handed { .Inherit } else { .Null }, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }
     let child = std.sys.spawn_io(cmd, options) catch { std.sys.IoError { .. } => return 0 }
     match move (move child).detach() {
         .Ok(pid) => pid.to_i32(),
@@ -506,7 +523,9 @@ priv fn Serve.look_after(mut s: Serve, j: u64) needs { std.sys.Host, bleet.sys.C
     let (us, _) = s.groups.used(id)
     let end = bleet.talk.End { code: 125, lost: true, why: "it went down while the job ran", ran_ms: s.now - s.jobs[j].since, peak_mb: peak, cpu_ms: us / 1000 }
     if note is .Some(n) {
-        end = bleet.talk.End { code: n.code, signal: n.signal, lost: false, why: if s.groups.ran_out(id) { "ran out of the ${bleet.room.size(s.jobs[j].spec.memory_mb)} it asked for" } else if n.cut { "printed more than could be kept" } else { "" }, ..end }
+        end = bleet.talk.End { code: n.code, signal: n.signal, lost: false, why: if s.groups.ran_out(id) { "ran out of the ${bleet.room.size(s.jobs[j].spec.memory_mb)} it asked for" } else { "" }, ..end }
+        // Whatever it said itself: an output with a hole in it is no success.
+        if n.cut { end = bleet.talk.End { code: 125, signal: 0, why: "was stopped: it printed more than 1 GB, or the disk there was full, and some of its output is lost", ..end } }
     }
     if !s.jobs[j].broken.is_empty() { end = bleet.talk.End { code: 125, signal: 0, lost: false, why: s.jobs[j].broken.clone(), ..end } }
     // What it left running goes with it.

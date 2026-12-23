@@ -10,9 +10,9 @@ pub struct Work { pub name: str, pub busy: Vec<str>, pub at: str = "" }
 @derive(std.Json)
 pub struct Place { pub at: str }
 
-/// A command to start. `pipes` lead to its keeper.
+/// A command to start.
 @derive(std.Json)
-pub struct Start { pub pipes: str, pub cwd: str, pub stdin: bool, pub argv: Vec<str>, pub env: Vec<str> }
+pub struct Start { pub cwd: str, pub stdin: bool, pub argv: Vec<str>, pub env: Vec<str> }
 
 /// Folders kept for the next job, and what to delete.
 @derive(std.Json)
@@ -33,17 +33,17 @@ priv struct Hands {
     /// `new`: nothing was in its folder when it took it.
     w: bleet.wire.Wire, base: str, at: str, new: bool, survey: Option<bleet.files.Survey>, settled: bool, lock: i32, memory: bleet.files.Memory,
     recv: Option<bleet.files.Receiver>, send: Option<bleet.files.Sender>, back: Vec<bleet.files.Item>,
-    /// What a login gives this user, `PATH` above all.
-    login: Vec<str>,
 }
 
 priv fn now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
 
-pub fn run() -> u8 needs { std.sys.Host, bleet.sys.C, mutual.Native } {
+pub fn run() -> u8 needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
     std.sys.Process.ignore_sigpipe()
+    // Jobs have the same user, and must not get at what this one holds.
+    bleet.sys.shut_out()
     let base = "${bleet.config.home()}/bleet-work"
     let _ = try std.sys.Fs.make_dir_all(base)
-    let h = Hands { w: bleet.wire.plain(0, "agent", now()), base, at: "", new: false, survey: .None, settled: false, lock: -1, memory: bleet.files.Memory.new(), recv: .None, send: .None, back: [], login: [] }
+    let h = Hands { w: bleet.wire.plain(0, "agent", now()), base, at: "", new: false, survey: .None, settled: false, lock: -1, memory: bleet.files.Memory.new(), recv: .None, send: .None, back: [] }
     let poller = std.sys.Poll.open() catch { _ => return 1 }
     let watching = std.sys.Interest.of(.Readable)
     if (try std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 0 }, watching)) is .Err(_) { return 1 }
@@ -70,7 +70,7 @@ priv fn Hands.refuse(mut h: Hands, why: str) needs { bleet.sys.C, mutual.Native 
     h.w.send_json(bleet.talk.NO, bleet.talk.Why { why: why.clone() })
 }
 
-priv fn Hands.hear(mut h: Hands, m: bleet.wire.Message) needs { std.sys.Host, bleet.sys.C, mutual.Native } {
+priv fn Hands.hear(mut h: Hands, m: bleet.wire.Message) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
     if m.kind == bleet.talk.WORK { h.settle(m.body) }
     else if m.kind == bleet.talk.FILES || m.kind == bleet.talk.ALL_FILES { h.expect(m.body, m.kind == bleet.talk.ALL_FILES) }
     else if m.kind == bleet.talk.DATA { h.store(m.body) }
@@ -87,32 +87,21 @@ priv fn Hands.hear(mut h: Hands, m: bleet.wire.Message) needs { std.sys.Host, bl
 }
 
 /// Starts the command of the job. It outlives this process, and its keeper looks after it.
-priv fn Hands.start(mut h: Hands, body: [u8]) needs { std.sys.Host, bleet.sys.C, mutual.Native } {
+priv fn Hands.start(mut h: Hands, body: [u8]) needs { std.sys.Host, bleet.sys.C, mutual.Native , std.sys.ProcSys } {
     let .Ok(s) = try std.json.decode_bytes<Start>(body) else { return }
-    if h.login.is_empty() { h.login = login() }
+    // The way to its keeper came beside this message, and belongs to nobody else.
+    let .Some(g) = bleet.sys.take(1, false) else { return }
+    if g.fds.is_empty() { return }
     let cmd = std.sys.command(std.sys.Process.self_path() ?? return)
-    for a in ["__run", s.pipes.clone(), s.cwd.clone(), if s.stdin { "1" } else { "0" }] { std.sys.arg(mut cmd, a) }
+    for a in ["__run", s.cwd.clone(), if s.stdin { "1" } else { "0" }] { std.sys.arg(mut cmd, a) }
     for a in s.argv { std.sys.arg(mut cmd, a) }
-    // What the job brings along counts more than what a login gives.
+    // Who this user is, and what the job brings along. The rest is the login's, which runs inside the job.
     let env: Vec<str> = []
-    let named: Set<str> = Set.new()
-    for e in s.env { named.insert(name_of(e)); env.push(e.clone()) }
-    for e in h.login { if !named.contains(name_of(e)) { env.push(e.clone()) } }
+    for e in std.sys.inherited_env() { for own in ["HOME=", "USER=", "LOGNAME=", "SHELL="] { if e.starts_with(own) && !s.env.any({ x => x.starts_with(own) }) { env.push(e.clone()) } } }
+    for e in s.env { env.push(e.clone()) }
     cmd.env = .Some(env)
-    let _ = bleet.serve.start_alone(cmd)
-}
-
-priv fn name_of(e: str) -> str { e[0..std.bytes.find_byte(e, 0, e.len(), '=')].clone() }
-
-/// The environment of a login shell, asked once in the life of a helper.
-priv fn login() -> Vec<str> needs { std.sys.Host } {
-    let cmd = std.sys.command("/bin/sh")
-    for a in ["-lc", "exec env -0"] { std.sys.arg(mut cmd, a) }
-    cmd.timeout_ns = 10_000_000_000
-    let out: Vec<str> = []
-    let got = std.sys.run_bytes(cmd, 1 << 20) catch { _ => return ["PATH=/usr/local/bin:/usr/bin:/bin", "HOME=${bleet.config.home()}"] }
-    for e in std.text.from_utf8_lossy(got.stdout).split("\0") { if e.contains("=") && !e.starts_with("=") && !e.starts_with("SUDO_") && !e.starts_with("_=") && !e.starts_with("SHLVL=") { out.push(e.clone()) } }
-    out
+    let _ = bleet.serve.start_with(cmd, g.fds[0])
+    for f in g.fds { let _ = bleet.sys.C.close(f) }
 }
 
 /// Forgets the job. In the middle of something it goes away instead.

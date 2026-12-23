@@ -46,9 +46,16 @@ def folder(machines, key):
 
 AGENT = "XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user show bleet -p MainPID --value"
 owner, home, agent = there("id -un; echo $HOME; " + AGENT).stdout.split()
-# A command whose keeper is gone: nobody ever opens the other ends of its pipes. It is looked at again at the end.
-there("mkdir -m 711 /tmp/safety-alone && cd /tmp/safety-alone && mkfifo -m 666 out err say in go; (sudo -n -u bleet-jobs /usr/local/bin/bleet __run /tmp/safety-alone /tmp 0 true > /dev/null 2>&1 < /dev/null &)")
-alone, alone_since = there("pgrep -u bleet-jobs -f safety-alon[e]").stdout.split(), time.time()
+# A command whose keeper is gone before it was let go.
+alone = there("""python3 - <<'E'
+import socket, subprocess
+a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+p = subprocess.Popen(["sudo", "-n", "-u", "bleet-jobs", "/usr/local/bin/bleet", "__run", "/tmp", "0", "true"], stdin=b, stdout=subprocess.DEVNULL)
+b.close()
+print(a.recv(64).decode(), flush=True)
+a.close()
+print(p.wait(20))
+E""").stdout.split()
 p = job("id -un; echo works")
 claim("a job runs, as a user of its own", p.returncode == 0 and p.stdout.split()[0] not in (owner, "root") and "works" in p.stdout, p)
 for what, cmd in (("read the owner's home folder", f"ls {home}"), ("read the machine's key", f"cat {home}/.config/bleet/key"), ("read the environment of the agent", f"cat /proc/{agent}/environ"),
@@ -159,9 +166,7 @@ for _ in range(12):
 time.sleep(3)
 p = there(f"ps -o stat=,args= --ppid $({AGENT}) | grep ^Z")
 claim("the agent collects every process it started", p.stdout == "", p)
-time.sleep(max(0, 32 - (time.time() - alone_since)))
-p = there("pgrep -u bleet-jobs -f safety-alon[e]; rm -rf /tmp/safety-alone")
-claim("a command whose keeper is gone ends by itself", alone and p.stdout == "", (alone, p))
+claim("a command whose keeper is gone ends by itself", alone == ["here", "125"], alone)
 shutil.rmtree(work)
 print("all hold" if not bad else f"{bad} broken")
 sys.exit(1 if bad else 0)
