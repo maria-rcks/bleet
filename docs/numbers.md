@@ -1,5 +1,7 @@
 # Numbers
 
+Measured before the [known faults](../STATUS.md#known-faults) were found. The way jobs are started has to change, so all of this will be measured again on the repaired build.
+
 Measured 2026-12-23 at commit 9764b84; send 1,000 files over 5 Mbit/s and 150 ms at 8e1443e and the change after it, between two rented virtual machines with 8 cores (AMD EPYC), 16 GB of memory and Ubuntu 24.04, 3 ms apart on a WireGuard network of their own. Every tool uses the same network.
 
 `bench/setup.sh` makes two throwaway machines ready, and `python3 bench/compare.py` repeats all of it. `bench/table.py` writes this page and the README's table.
