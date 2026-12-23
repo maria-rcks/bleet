@@ -1,5 +1,5 @@
-/// The page. One file with no outside requests; its data comes from `/api/state`, `/api/events` and
-/// `/api/history`. The look and the rules are bloodapi's.
+/// The page. One file with no outside requests; its data comes from `/api/state`, `/api/events`, `/api/runs`
+/// and `/api/history`.
 namespace bleet.ui
 
 /// What `/` answers, without a key. It holds no data.
@@ -10,118 +10,132 @@ const PAGE: str = r###"<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="color-scheme" content="light dark">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#000000">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'; form-action 'none'">
 <title>bleet</title>
-<link rel="icon" href="data:,">
+<link rel="icon" type="image/svg+xml" href="data:,">
 <style>
-:root {
-  color-scheme: light;
-  --page: #f4f4f4; --panel: #fff; --up: #fff; --soft: #efefef; --track: #e6e6e6; --line: #ebebeb; --grid: #f0f0f0;
-  --ink: #111; --ink2: #6a6a6a; --ink3: #7a7a7a; --bad: #c42b2a; --low: #96640a; --shadow: 0 12px 40px #0002;
-  --cpu: #257de0; --job: #e4611c; --mem: #00a383; --disk: #6a4ce2; --steal: #d8447f;
-}
-@media (prefers-color-scheme: dark) {
-  :root {
-    color-scheme: dark;
-    --page: #000; --panel: #101010; --up: #2b2b2b; --soft: #1b1b1b; --track: #292929; --line: #1e1e1e; --grid: #191919;
-    --ink: #fff; --ink2: #9b9b9b; --ink3: #858585; --bad: #f0706c; --low: #e6b758; --shadow: 0 12px 40px #000c;
-    --cpu: #338ced; --job: #f07a3a; --mem: #00a888; --disk: #9887ef; --steal: #ee7fac;
-  }
-}
+:root { color-scheme: dark; --bg: #000; --ink: #f5f5f5; --ink2: #9a9a9a; --ink3: #6f6f6f; --line: #1c1c1c; --off: #161616; --blood: #e51732; --warn: #ffb224; }
 * { box-sizing: border-box; margin: 0; }
-[hidden] { display: none !important; }
 html { -webkit-text-size-adjust: 100%; }
-body { background: var(--page); color: var(--ink); font: 15px/1.42 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif; -webkit-font-smoothing: antialiased; }
-main { max-width: 1152px; margin: 0 auto; padding: 22px 24px 72px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; }
-h1 { font-size: 18px; font-weight: 600; letter-spacing: -.015em; }
-h2 { font-size: 17.5px; font-weight: 600; letter-spacing: -.012em; }
-button, input { font: inherit; color: inherit; }
-button { border: 0; background: none; cursor: pointer; border-radius: 8px; padding: 0; }
-:focus-visible { outline: 2px solid var(--cpu); outline-offset: 2px; }
-.btn { background: var(--ink); color: var(--panel); padding: 11px; font-weight: 500; }
-.two { color: var(--ink2); }
-.num { font-variant-numeric: tabular-nums; }
-.bad { color: var(--bad); }
-.low { color: var(--low); }
-.panel { background: var(--panel); border-radius: 11px; padding: 22px 26px; min-width: 0; }
-header { display: flex; align-items: center; gap: 12px; min-height: 36px; }
-.seg { display: flex; background: var(--panel); border-radius: 9px; padding: 3px; margin-left: auto; }
-.seg button { padding: 5px 13px; color: var(--ink2); border-radius: 7px; }
-.seg button:hover { color: var(--ink); }
-.seg button[aria-pressed=true] { background: var(--soft); color: var(--ink); font-weight: 500; }
-#down:empty, #warnings:empty, #cloud:empty, #threads:empty, #fills:empty { display: none; }
-.fill { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 44px; align-items: start; }
-.fill + h2 { margin-top: 26px; }
-.fill .item { align-items: baseline; }
-.stack { display: grid; gap: 20px; }
-#down { display: grid; gap: 12px; }
-.down { background: #b3211f; color: #fff; border-radius: 11px; padding: 40px 44px; min-height: 40vh; display: flex; flex-direction: column; justify-content: center; }
-.down b { display: block; font-size: clamp(46px, 9vw, 104px); line-height: 1.02; font-weight: 600; letter-spacing: -.045em; overflow-wrap: anywhere; }
-.down p { margin-top: 14px; font-size: clamp(18px, 2.4vw, 26px); }
-.was { min-height: 0; flex-direction: row; align-items: center; justify-content: space-between; gap: 18px 28px; padding: 26px 32px; }
-.was b { font-size: clamp(30px, 4.4vw, 48px); line-height: 1.1; }
-.was p { margin-top: 6px; font-size: 17px; }
-.was button { background: #fff; color: #8f1715; font-weight: 600; padding: 11px 20px; flex: none; }
-#warnings { padding-top: 10px; padding-bottom: 10px; }
+body { background: var(--bg); color: var(--ink); font: 14px/1.4 -apple-system, BlinkMacSystemFont, "SF Pro Text", Inter, "Segoe UI", sans-serif; -webkit-font-smoothing: antialiased; font-variant-numeric: tabular-nums; }
+main { max-width: 1360px; margin: 0 auto; padding: 28px 40px 80px; }
+button { font: inherit; color: inherit; background: none; border: 0; padding: 0; text-align: inherit; cursor: pointer; letter-spacing: inherit; }
+:focus-visible { outline: 2px solid var(--ink); outline-offset: 4px; border-radius: 3px; }
+header { display: flex; align-items: center; height: 40px; }
+header svg { height: 30px; width: auto; display: block; }
+header .when { margin-left: auto; color: var(--ink2); }
+h2 { font-size: 15px; font-weight: 600; letter-spacing: -.01em; }
+.dim { color: var(--ink2); }
+.warn { color: var(--warn); }
+section { border-top: 1px solid var(--line); padding-top: 24px; margin-top: 44px; }
+section:empty { display: none; }
 
-#machines { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
-.top { display: flex; align-items: baseline; gap: 10px; min-height: 55px; }
-.top h2 { font-size: 17.5px; }
-.top .two { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.top .big { margin-left: auto; font-size: 44px; line-height: 1.1; font-weight: 600; letter-spacing: -.035em; white-space: nowrap; }
-.top .big.word { font-size: 30px; line-height: 1.6; }
-.top .big small { font-size: 15px; font-weight: 400; letter-spacing: 0; color: var(--ink2); margin-left: 7px; }
-.graph { position: relative; margin: 10px 0 18px; }
-.graph svg { display: block; width: 100%; height: 190px; overflow: visible; touch-action: pan-y; cursor: crosshair; }
-.graph text { fill: var(--ink3); font-size: 13px; }
-.tip { position: absolute; top: 0; pointer-events: none; background: var(--panel); border-radius: 10px; box-shadow: var(--shadow), 0 0 0 1px var(--track); padding: 10px 13px; min-width: 150px; z-index: 2; white-space: nowrap; }
-.tip div { display: flex; align-items: center; gap: 8px; line-height: 1.6; }
-.tip div span:last-child { margin-left: auto; padding-left: 14px; }
-.key { width: 14px; height: 2px; flex: none; }
-.bars { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 26px; align-items: end; }
-.bar div { display: flex; justify-content: space-between; flex-wrap: wrap; column-gap: 10px; white-space: nowrap; }
-.bar div span:first-child { color: var(--ink2); }
-.track { height: 6px; border-radius: 3px; background: var(--track); overflow: hidden; margin-top: 7px; }
-.track i { display: block; height: 100%; border-radius: 3px; transition: width .6s cubic-bezier(.2,.8,.2,1); }
-table { border-collapse: collapse; width: 100%; margin-top: 18px; }
-td { text-align: right; padding: 5px 0 5px 12px; white-space: nowrap; border-top: 1px solid var(--line); }
-td:first-child { text-align: left; padding-left: 0; }
-.off .graph, .off .bars, .off table { opacity: .35; }
+.down { margin-top: 26px; display: flex; align-items: flex-end; justify-content: space-between; gap: 24px; }
+.down b { display: block; font-size: clamp(34px, 5vw, 60px); line-height: 1; font-weight: 600; letter-spacing: -.045em; color: var(--warn); }
+.down p { font-size: 17px; color: var(--ink2); margin-top: 10px; }
+.down button { font-size: 17px; font-weight: 500; padding: 8px 0; text-decoration: underline; text-decoration-color: var(--ink3); text-underline-offset: 5px; white-space: nowrap; }
+.down button:hover { text-decoration-color: currentColor; }
+#warnings { display: flex; flex-wrap: wrap; gap: 4px 32px; margin-top: 22px; }
+#warnings:empty { display: none; }
+#warnings span { color: var(--ink2); margin-left: 7px; }
 
-.pair { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr); gap: 20px; align-items: start; }
-.panel > h2 { margin-bottom: 8px; display: flex; gap: 9px; }
-.panel > h2 span { font-weight: 400; color: var(--ink2); }
-.item { display: flex; justify-content: space-between; gap: 16px; padding: 10px 0; border-top: 1px solid var(--line); }
-.item:first-child, h2 + .item { border-top: 0; }
+.hero { display: flex; align-items: flex-end; flex-wrap: wrap; gap: 24px 64px; margin: 44px 0 22px; }
+.hero .n { font-size: clamp(88px, 13vw, 176px); line-height: .8; font-weight: 600; letter-spacing: -.065em; }
+.hero .what { font-size: 24px; line-height: 1.2; letter-spacing: -.02em; font-weight: 500; }
+.hero .what span { color: var(--ink2); display: block; font-weight: 400; }
+.hero .what .warn { color: var(--warn); }
+.facts { margin-left: auto; display: flex; gap: 44px; }
+.facts b { display: block; font-size: 30px; line-height: 1.1; font-weight: 600; letter-spacing: -.035em; white-space: nowrap; }
+.facts span { color: var(--ink2); }
+
+.flow { position: relative; }
+.flow canvas { display: block; width: 100%; touch-action: pan-y; }
+.axis { display: flex; justify-content: space-between; color: var(--ink3); font-size: 12.5px; padding-top: 8px; }
+.tip { position: absolute; pointer-events: none; background: #1d1d1d; border-radius: 8px; padding: 8px 11px; white-space: nowrap; font-size: 13px; z-index: 2; box-shadow: 0 8px 30px #000; }
+.tip b { font-weight: 600; } .tip span { color: var(--ink2); }
+
+.machines { display: grid; grid-template-columns: repeat(var(--across), minmax(0, 1fr)); gap: 40px 56px; }
+.m { display: block; width: 100%; }
+.m .top { display: flex; align-items: baseline; gap: 10px; }
+.m h2 { font-size: 26px; letter-spacing: -.035em; }
+.m .r { margin-left: auto; font-size: 26px; font-weight: 600; letter-spacing: -.035em; }
+.m:hover h2, .m[aria-expanded=true] h2 { text-decoration: underline; text-decoration-thickness: 2px; text-underline-offset: 6px; text-decoration-color: var(--c); }
+.m.gone .cores, .m.gone .meter { opacity: .3; }
+.cores { display: grid; gap: 3px; margin: 16px 0 20px; }
+.cores i { height: 30px; border-radius: 2px; background: var(--off); position: relative; overflow: hidden; }
+.cores i::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: var(--v); background: var(--c); transition: height .5s ease-out; }
+.meter { display: grid; grid-template-columns: 74px 1fr auto; align-items: center; gap: 14px; padding: 6px 0; }
+.meter > span:first-child { color: var(--ink2); }
+.meter > div { height: 6px; background: var(--off); border-radius: 2px; overflow: hidden; }
+.meter > div i { display: block; height: 100%; width: var(--v); background: var(--c); border-radius: 2px; transition: width .5s ease-out; }
+.meter.low b { color: var(--warn); } .meter.low > div i { background: var(--warn); }
+.meter b { font-weight: 500; }
+
+.more { grid-column: 1 / -1; order: 1000; padding: 8px 0 4px; display: grid; grid-template-columns: minmax(0, 1.7fr) minmax(0, 1fr); gap: 36px 72px; }
+.more[hidden] { display: none; }
+.over { grid-column: 1 / -1; position: relative; }
+.over svg { display: block; width: 100%; height: 190px; overflow: visible; touch-action: pan-y; }
+.over text { fill: var(--ink3); font-size: 12.5px; }
+.head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 22px; margin-bottom: 14px; }
+.head .key i { display: inline-block; width: 18px; height: 3px; vertical-align: middle; margin-right: 8px; border-radius: 1px; }
+.range { margin-left: auto; display: flex; gap: 20px; color: var(--ink2); }
+.range button:hover, .range [aria-pressed=true] { color: var(--ink); }
+.range [aria-pressed=true] { font-weight: 600; }
+.split { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 44px; }
+
+.two { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 44px 72px; }
+.two > div > div:not(:empty) ~ div { margin-top: 34px; }
+.two > div > div:empty { display: none; }
+.rest { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 40px 72px; }
+.rest > :empty { display: none; }
+.two h2, .rest h2, .more h2 { margin-bottom: 12px; }
+.head h2 { margin: 0; }
+.long { display: grid; grid-template-columns: 116px 104px 1fr 64px; gap: 0 14px; align-items: center; padding: 5px 0; width: 100%; }
+.long span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.long .bar { height: 14px; background: var(--c); border-radius: 0 3px 3px 0; min-width: 2px; width: var(--v); }
+.long > :last-child { text-align: right; }
+button.long:hover > :first-child { text-decoration: underline; text-underline-offset: 4px; }
+.long .title { grid-column: 1 / 4; }
+.acc { display: grid; grid-template-columns: 116px 1fr 52px 108px; gap: 14px; align-items: center; padding: 8px 0; }
+.acc .t { height: 14px; background: var(--off); border-radius: 0 3px 3px 0; overflow: hidden; }
+.acc .t i { display: block; height: 100%; background: var(--ink); width: var(--v); }
+.acc b { font-weight: 600; text-align: right; }
+.acc > :last-child { color: var(--ink2); text-align: right; white-space: nowrap; }
+.models { display: flex; height: 44px; gap: 2px; margin: 4px 0 12px; }
+.models i { border-radius: 2px; min-width: 3px; }
+.names { display: flex; flex-wrap: wrap; gap: 6px 26px; }
+.names b { font-weight: 600; margin-left: 6px; }
+
+.item { display: flex; justify-content: space-between; gap: 20px; padding: 7px 0; }
 .item > :first-child { min-width: 0; }
-.item > :last-child { text-align: right; }
-.item > .num:last-child { white-space: nowrap; }
-.item b { font-weight: 500; font-size: 16px; }
-.sub { color: var(--ink2); }
-.veil { display: block; max-width: 100%; padding: 2px 6px; margin: 1px -6px 0; border-radius: 6px; line-height: 1.4; text-align: left; color: var(--ink2); overflow-wrap: anywhere; white-space: pre-wrap; }
-.veil:hover { background: var(--soft); }
-.veil i { font-style: normal; white-space: nowrap; filter: blur(5px); user-select: none; -webkit-user-select: none; pointer-events: none; }
-.none { color: var(--ink2); padding: 6px 0; }
-input { width: 100%; padding: 10px 13px; border-radius: 9px; border: 1px solid var(--track); background: var(--page); font-size: 16px; }
-.door { max-width: 340px; margin: 22vh auto 0; padding: 0 24px; display: grid; gap: 12px; }
-.door h1 { font-size: 24px; margin-bottom: 6px; }
+.item > :last-child { text-align: right; white-space: nowrap; }
+.item b { font-weight: 500; overflow-wrap: anywhere; }
+.item .dim { display: block; }
+.veil { max-width: 100%; overflow-wrap: anywhere; color: var(--ink2); }
+.veil i { font-style: normal; filter: blur(5px); user-select: none; }
+.veil:hover i { filter: blur(4px); color: var(--ink); }
 
-@media (max-width: 900px) { #machines, .pair { grid-template-columns: minmax(0, 1fr); } }
-@media (max-width: 760px) {
-  .fill { grid-template-columns: minmax(0, 1fr); }
-  .fill > div + div { border-top: 1px solid var(--line); }
-  body { font-size: 14.5px; }
-  main { padding: 14px 12px 40px; gap: 14px; }
-  #machines, .pair { gap: 14px; }
-  header { padding: 0 6px; }
-  .panel { padding: 18px; }
-  .down { padding: 26px 20px; }
-  .was { flex-wrap: wrap; }
-  .was button { width: 100%; }
-  .graph svg { height: 160px; }
-  .bars { gap: 14px 18px; }
+.door { min-height: 90vh; display: grid; place-content: center; gap: 20px; width: min(320px, 86vw); margin: 0 auto; }
+.door svg { height: 44px; width: auto; justify-self: center; margin-bottom: 12px; }
+.door input { font: inherit; font-size: 16px; color: var(--ink); background: var(--off); border: 0; border-radius: 6px; padding: 12px 14px; width: 100%; }
+.door button { background: var(--blood); border-radius: 6px; padding: 12px; font-weight: 600; text-align: center; }
+.door p { text-align: center; }
+@media (max-width: 1240px) { .machines { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 900px) {
+  main { padding: 20px 18px 60px; }
+  .hero { margin-top: 30px; }
+  .facts { margin-left: 0; gap: 18px 28px; flex-wrap: wrap; }
+  .axis span:nth-child(even) { display: none; }
+  .machines, .two, .more, .rest { grid-template-columns: minmax(0, 1fr); }
+  .machines > * { order: var(--at); }
+  .more { gap: 30px; }
+  .down { align-items: flex-start; flex-direction: column; gap: 6px; }
+  .long { grid-template-columns: 84px 74px 1fr 58px; }
+  .acc { grid-template-columns: 78px 1fr 48px 78px; }
 }
+@media (max-width: 430px) { .split { grid-template-columns: minmax(0, 1fr); } .head .key { font-size: 13px; } .head { gap: 14px; } .range { gap: 14px; } }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 </style>
 </head>
@@ -130,31 +144,44 @@ input { width: 100%; padding: 10px 13px; border-radius: 9px; border: 1px solid v
 <script>
 "use strict";
 const MIN = 60e3, HOUR = 60 * MIN, DAY = 24 * HOUR;
+const WORD = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 301.5 98"><title>bleet</title><path fill="#E51732" d="M27.6,1.8c3.82,8.34 12.47,16.27 19.08,25.2c-4.62,9.69 -18.64,18.62 -18.64,31.56c0,6.77 3.58,12.7 8.96,16c-2.93,1.06 -6.09,1.64 -9.39,1.64c-15.24,0 -27.6,-12.36 -27.6,-27.6c0,-19.2 21,-32.4 27.6,-46.8zM46.8,39.74c2.77,6.05 11.59,11.59 11.59,19.66c0,6.4 -5.19,11.59 -11.59,11.59c-6.4,0 -11.59,-5.19 -11.59,-11.59c0,-8.06 8.82,-13.61 11.59,-19.66z"/><path fill="currentColor" d="M105.2,76.2c-3.53,0 -6.63,-0.77 -9.3,-2.3c-2.67,-1.53 -4.9,-3.7 -6.7,-6.5l-0.4,7.6h-10.6v-70h11.2v27.4c1.73,-2.73 3.93,-4.85 6.6,-6.35c2.67,-1.5 5.73,-2.25 9.2,-2.25c4.53,0 8.48,1.08 11.85,3.25c3.37,2.17 6,5.2 7.9,9.1c1.9,3.9 2.85,8.52 2.85,13.85c0,5.27 -0.95,9.87 -2.85,13.8c-1.9,3.93 -4.53,6.98 -7.9,9.15c-3.37,2.17 -7.32,3.25 -11.85,3.25zM116.8,52.45c0,-9.7 -10.61,-16.38 -13.95,-23.65c-3.34,7.28 -13.95,13.95 -13.95,23.65c0,7.7 6.25,13.95 13.95,13.95c7.7,0 13.95,-6.25 13.95,-13.95zM148.6,75h-11.2v-70h11.2v70M183.3,76.2c-4.87,0 -9.18,-1.12 -12.95,-3.35c-3.77,-2.23 -6.73,-5.32 -8.9,-9.25c-2.17,-3.93 -3.25,-8.47 -3.25,-13.6c0,-5.13 1.1,-9.67 3.3,-13.6c2.2,-3.93 5.22,-7.02 9.05,-9.25c3.83,-2.23 8.22,-3.35 13.15,-3.35c4.47,0 8.5,1.15 12.1,3.45c3.6,2.3 6.45,5.62 8.55,9.95c2.1,4.33 3.15,9.5 3.15,15.5h-37.7c0.33,4.2 1.88,7.5 4.65,9.9c2.77,2.4 6.05,3.6 9.85,3.6c3.07,0 5.6,-0.68 7.6,-2.05c2,-1.37 3.57,-3.15 4.7,-5.35l9.9,4.2c-1.4,2.67 -3.18,5 -5.35,7c-2.17,2 -4.73,3.53 -7.7,4.6c-2.97,1.07 -6.35,1.6 -10.15,1.6M170.5,44.1h24.9c-0.2,-2.4 -0.9,-4.38 -2.1,-5.95c-1.2,-1.57 -2.67,-2.75 -4.4,-3.55c-1.73,-0.8 -3.57,-1.2 -5.5,-1.2c-1.87,0 -3.75,0.38 -5.65,1.15c-1.9,0.77 -3.52,1.95 -4.85,3.55c-1.33,1.6 -2.13,3.6 -2.4,6M238.4,76.2c-4.87,0 -9.18,-1.12 -12.95,-3.35c-3.77,-2.23 -6.73,-5.32 -8.9,-9.25c-2.17,-3.93 -3.25,-8.47 -3.25,-13.6c0,-5.13 1.1,-9.67 3.3,-13.6c2.2,-3.93 5.22,-7.02 9.05,-9.25c3.83,-2.23 8.22,-3.35 13.15,-3.35c4.47,0 8.5,1.15 12.1,3.45c3.6,2.3 6.45,5.62 8.55,9.95c2.1,4.33 3.15,9.5 3.15,15.5h-37.7c0.33,4.2 1.88,7.5 4.65,9.9c2.77,2.4 6.05,3.6 9.85,3.6c3.07,0 5.6,-0.68 7.6,-2.05c2,-1.37 3.57,-3.15 4.7,-5.35l9.9,4.2c-1.4,2.67 -3.18,5 -5.35,7c-2.17,2 -4.73,3.53 -7.7,4.6c-2.97,1.07 -6.35,1.6 -10.15,1.6M225.6,44.1h24.9c-0.2,-2.4 -0.9,-4.38 -2.1,-5.95c-1.2,-1.57 -2.67,-2.75 -4.4,-3.55c-1.73,-0.8 -3.57,-1.2 -5.5,-1.2c-1.87,0 -3.75,0.38 -5.65,1.15c-1.9,0.77 -3.52,1.95 -4.85,3.55c-1.33,1.6 -2.13,3.6 -2.4,6M291.1,76.2c-5.27,0 -9.28,-1.32 -12.05,-3.95c-2.77,-2.63 -4.15,-6.42 -4.15,-11.35v-26.3h-8.3v-9.6h8.3v-15.6h11.1v15.6h13.5v9.6h-13.5v24.2c0,2.33 0.55,4.1 1.65,5.3c1.1,1.2 2.72,1.8 4.85,1.8c0.67,0 1.4,-0.13 2.2,-0.4c0.8,-0.27 1.7,-0.77 2.7,-1.5l4.1,8.5c-1.73,1.2 -3.47,2.12 -5.2,2.75c-1.73,0.63 -3.47,0.95 -5.2,0.95"/></svg>`;
+const COLORS = ["#e51732", "#ff9aa5", "#f1ece9", "#a8283a", "#b9a3a5", "#7d7d7d"], SHADES = ["#e51732", "#ff9aa5", "#f1ece9", "#8f8f8f", "#6a6a6a", "#4c4c4c", "#383838"];
 const app = document.getElementById("app");
-let token = localStorage.getItem("bleet") || "", inside = true, range = localStorage.getItem("bleet-range") || "hour";
+let token = localStorage.getItem("bleet") || "", inside = true, range = localStorage.getItem("bleet-range") || "day", open = localStorage.getItem("bleet-open") || "";
 /** The header tells bleet that its own page asks: no other site can send it. */
 const proof = () => ({ "X-Bleet": "page", ...(token ? { Authorization: "Bearer " + token } : {}) });
-let state = null, past = null, pastAt = 0, shown = {}, widths = {}, skew = 0, stream = null, lostAt = 0;
+let state = null, past = null, pastAt = 0, shown = {}, values = {}, skew = 0, stream = null, lostAt = 0;
 
 const esc = s => String(s).replace(/[&<>"']/g, c => "&#" + c.charCodeAt(0) + ";");
 const now = () => Date.now() + skew;
 const $ = (s, el = document) => el.querySelector(s);
+const color = i => COLORS[Math.min(i, COLORS.length - 1)];
 function span(ms) {
   const s = Math.max(0, Math.floor(ms / 1e3));
   if (s < 60) return s + "s";
-  if (ms < HOUR) return Math.floor(s / 60) + "m " + String(s % 60).padStart(2, "0") + "s";
+  if (ms < HOUR) return Math.floor(s / 60) + "m";
   if (ms < DAY) return Math.floor(ms / HOUR) + "h " + Math.floor(ms % HOUR / MIN) + "m";
   return Math.floor(ms / DAY) + "d " + Math.floor(ms % DAY / HOUR) + "h";
 }
-const tick = at => `<time class="num" data-at="${at}">${span(now() - at)}</time>`;
-const clock = at => new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-/** `02:14`, with the day when it was not today. */
-const moment = at => new Date(at).toLocaleString([], { ...(new Date(at).toDateString() === new Date(now()).toDateString() ? {} : { weekday: "short", day: "numeric", month: "short" }), hour: "2-digit", minute: "2-digit" });
+const tick = at => `<time data-at="${at}">${span(now() - at)}</time>`;
+const clock = at => new Date(at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+/** `2:14 AM`, with the day when it was not today. */
+const moment = at => new Date(at).toLocaleString([], { ...(new Date(at).toDateString() === new Date(now()).toDateString() ? {} : { weekday: "short" }), hour: "numeric", minute: "2-digit" });
 const pct = x => Math.round(x / 10) + "%";
+const short = x => x >= 99.5 ? Math.round(x) : +x.toFixed(1);
 const gb = mb => mb >= 1048576 ? (mb / 1048576).toFixed(1) + " TB" : mb >= 10240 ? Math.round(mb / 1024) + " GB" : mb >= 1024 ? +(mb / 1024).toFixed(1) + " GB" : mb + " MB";
 /** `1.2 of 16 GB`: one unit for both. */
-const part = (a, b) => { const x = gb(b).split(" "), v = a / (x[1] === "TB" ? 1048576 : x[1] === "GB" ? 1024 : 1); return `${v < 9.95 ? +v.toFixed(1) : Math.round(v)} of ${x.join(" ")}`; };
+const part = (a, b) => { const x = gb(b).split(" "), v = a / (x[1] === "TB" ? 1048576 : x[1] === "GB" ? 1024 : 1); return `${short(v)} of ${x.join(" ")}`; };
 const cores = n => n >= 1000 ? +(n / 1000).toFixed(1) + (n < 1050 ? " core" : " cores") : Math.round(n / 10) + "%";
+const many = (n, one) => `${n.toLocaleString("en")} ${one}${n === 1 ? "" : "s"}`;
+/** `Opus 5.6` for `claude-opus-5-6`, `Astra` for `gpt-6.3-astra`, `Grok 4.7` for `grok-4.7`. */
+function model(id) {
+  const words = id.replace(/-\d{8}$/, "").split("-").filter(Boolean), up = w => w[0].toUpperCase() + w.slice(1);
+  if (!words.length) return "Unknown";
+  if (words[0] === "claude" && words.length > 2) return up(words[1]) + " " + words.slice(2).join(".");
+  const last = words[words.length - 1];
+  return words.length > 2 && /^[a-z]+$/.test(last) ? up(last) : words.map(w => w === "gpt" ? "GPT" : up(w)).join(" ");
+}
 
 // Private text. The page never holds it: a click fetches one piece, and hiding it drops it again.
 
@@ -163,26 +190,24 @@ const veil = (path, what) => `<button class="veil" data-do="veil" data-path="${e
 let bare = null;
 function cover() {
   if (!bare) return;
-  const { button, timer, ask } = bare;
+  const { button, was, timer, ask } = bare;
   bare = null;
   clearTimeout(timer);
   ask.abort();
-  button.innerHTML = COVER;
+  button.innerHTML = was;
   button.setAttribute("aria-label", button.dataset.what + ", hidden. Press to show it.");
-  button.title = "Show";
 }
 async function uncover(button) {
   const again = bare && bare.button === button;
   cover();
   if (again) return;
-  const mine = bare = { button, ask: new AbortController(), timer: setTimeout(cover, 15e3) };
+  const mine = bare = { button, was: button.innerHTML, ask: new AbortController(), timer: setTimeout(cover, 15e3) };
   try {
     const got = await call(button.dataset.path, { signal: mine.ask.signal });
     if (bare !== mine) return;
     if (document.hidden || !document.hasFocus()) return cover();
-    button.textContent = got.text;
+    if (button.classList.contains("long")) button.innerHTML = `<span class="title">${esc(got.text)}</span>${button.lastElementChild.outerHTML}`; else button.textContent = got.text;
     button.removeAttribute("aria-label");
-    button.title = "Hide";
   } catch (e) { if (bare === mine) cover(); }
 }
 addEventListener("blur", cover);
@@ -197,7 +222,7 @@ async function call(path, options = {}) {
   return body;
 }
 
-// Each piece is redrawn only when its own markup changed, so a hover or a shown command survives.
+// Each piece is redrawn only when its own markup changed, so a hover or a shown title survives.
 
 function draw(id, html) {
   if (shown[id] === html) return;
@@ -206,15 +231,17 @@ function draw(id, html) {
   const kept = bare && el.contains(bare.button) ? bare.button : null;
   el.innerHTML = html;
   if (kept) {
-    const place = [...el.querySelectorAll(".veil")].find(b => b.dataset.path === kept.dataset.path);
+    const place = [...el.querySelectorAll("[data-path]")].find(b => b.dataset.path === kept.dataset.path);
     if (place) place.replaceWith(kept); else cover();
   }
-  for (const i of el.querySelectorAll("[data-w]")) {
-    const key = i.dataset.k, to = i.dataset.w + "%";
-    if (widths[key] !== undefined && widths[key] !== to) { i.style.width = widths[key]; i.offsetWidth; }
-    i.style.width = widths[key] = to;
+  for (const i of el.querySelectorAll("[data-v]")) {
+    const key = i.dataset.k, to = i.dataset.v + "%";
+    if (key && values[key] !== undefined && values[key] !== to) { i.style.setProperty("--v", values[key]); i.offsetWidth; }
+    i.style.setProperty("--v", to);
+    if (key) values[key] = to;
   }
 }
+const share = x => Math.max(0, Math.min(100, x * 100)).toFixed(1);
 
 const isDown = m => m.down && !m.sleeps;
 const running = m => m.jobs.filter(j => !j.boat && (j.state === "running" || j.state === "sending"));
@@ -222,230 +249,329 @@ const running = m => m.jobs.filter(j => !j.boat && (j.state === "running" || j.s
 function downs() {
   const out = state.machines.filter(isDown).map(m => {
     const n = running(m).length;
-    return `<section class="down" role="alert"><b>${esc(m.name)} is down</b><p>Since ${moment(m.heard_at)}, for ${tick(m.heard_at)}${n ? `. ${n} job${n > 1 ? "s" : ""} ran there` : ""}</p></section>`;
+    return `<div class="down" role="alert"><div><b>${esc(m.name)} is down</b><p>Since ${moment(m.heard_at)}, for ${tick(m.heard_at)}${n ? `. ${many(n, "job")} ran there` : ""}</p></div></div>`;
   });
   // One that is over stays until it has been seen.
-  for (const o of state.outages) out.push(`<section class="down was" role="alert"><div><b>${esc(o.name)} was down for ${span(o.to - o.from)}</b><p>From ${moment(o.from)} to ${moment(o.to)}</p></div><button data-do="seen" data-name="${esc(o.name)}">Seen</button></section>`);
-  if (lostAt && Date.now() - lostAt > 6e3) out.unshift(`<section class="down" role="alert"><b>${esc(state.me)} does not answer</b><p>Everything below is from ${clock(state.at)}</p></section>`);
+  for (const o of state.outages) out.push(`<div class="down" role="alert"><div><b>${esc(o.name)} was down for ${span(o.to - o.from)}</b><p>From ${moment(o.from)} to ${moment(o.to)}</p></div><button data-do="seen" data-name="${esc(o.name)}">Seen</button></div>`);
+  if (lostAt && Date.now() - lostAt > 6e3) out.unshift(`<div class="down" role="alert"><div><b>${esc(state.me)} does not answer</b><p>Everything below is from ${clock(state.at)}</p></div></div>`);
   return out.join("");
 }
 
 function warnings() {
   const by = new Map();
   for (const w of state.warnings) if (w.kind !== "down") by.set(w.text, [...new Set([...(by.get(w.text) || []), w.machine])]);
-  return [...by].map(([text, on]) => `<div class="item"><b>${esc(text)}</b><span class="two">${esc(on.join(", "))}</span></div>`).join("");
+  return [...by].map(([text, on]) => `<div class="warn">${esc(text)}<span>${esc(on.join(", "))}</span></div>`).join("");
 }
 
-const bar = (key, color, name, value, share) => `<div class="bar"><div><span>${esc(name)}</span><span class="num">${value}</span></div><div class="track"><i data-k="${esc(key)}" data-w="${Math.max(0, Math.min(100, share * 100)).toFixed(1)}" style="background:var(--${color})"></i></div></div>`;
+// Runs of agents. The page asks only for those that changed since it asked last.
 
-function machine(m, i) {
-  const el = document.getElementById("m" + i);
-  el.classList.toggle("off", m.down || !m.known);
-  draw(`t${i}`, `<h2>${esc(m.name)}</h2><span class="two num">${m.known ? `${m.cores} cores${m.heat ? `, ${m.heat}\u00b0` : ""}` : ""}</span>` + (m.down ? `<span class="big word ${m.sleeps ? "two" : "bad"}">${m.sleeps ? "Asleep" : "Down"}</span>` : `<span class="big num">${m.known ? `${pct(m.cpu)}<small>processor</small>` : ""}</span>`));
-  if (!m.known) { draw(`b${i}`, ""); draw(`e${i}`, ""); return; }
-  const disks = m.disks.map((d, k) => bar(`d${i}${k}`, "disk", m.disks.length > 1 ? "Disk " + d.at : "Disk", `${gb(d.free_mb)} free`, 1 - d.free_mb / d.total_mb)).join("");
-  const lid = m.takes ? bar(`j${i}`, "job", "Given to jobs", `${running(m).reduce((n, j) => n + j.cores, 0)} of ${m.limit_cores} cores`, running(m).reduce((n, j) => n + j.cores, 0) / Math.max(1, m.limit_cores)) : "";
-  const taken = m.steal >= 20 ? bar(`p${i}`, "steal", "Taken by provider", `${+(m.steal * m.cores / 1000).toFixed(1)} of ${m.cores} cores`, m.steal / 1000) : "";
-  draw(`b${i}`, bar(`r${i}`, "mem", "Memory", part(m.used_mb, m.memory_mb), m.used_mb / m.memory_mb) + disks + (m.swap_used_mb > 256 ? bar(`s${i}`, "mem", "Swap", part(m.swap_used_mb, m.swap_mb), m.swap_used_mb / m.swap_mb) : "") + lid + taken);
-  draw(`e${i}`, m.eaters.length ? `<table>${m.eaters.slice(0, 5).map(e => `<tr><td>${esc(e.name)}${e.n > 1 ? ` <span class="two num">${e.n}</span>` : ""}</td><td class="num">${e.cpu >= 10 ? cores(e.cpu) : ""}</td><td class="num two">${gb(e.mb)}</td></tr>`).join("")}</table>` : "");
+const runs = new Map();
+let heard = 0, asking = false, lanes = [], bands = [], tall = 0;
+async function loadRuns() {
+  if (asking || !state || state.runs_n === heard) return;
+  asking = true;
+  try {
+    const got = await call("/api/runs?since=" + (state.runs_n < heard ? 0 : heard));
+    if (got.n < heard) runs.clear();
+    heard = got.n;
+    for (const [m, id, thread, project, name, a, b, ok] of got.runs) runs.set(m + id, { m, thread, project, model: model(name), a, b, ok, live: !b });
+    lay();
+    all();
+  } catch (e) { /* The next news asks again. */ } finally { asking = false; }
 }
-
-const STEP = { hour: [HOUR, 15 * MIN], day: [DAY, 4 * HOUR], week: [7 * DAY, DAY] };
-function graph(m, i) {
-  const box = document.getElementById("g" + i), svg = $("svg", box), tip = $(".tip", box), W = svg.clientWidth, H = svg.clientHeight;
-  if (!W || !past) return;
-  const line = past.machines.find(x => x.name === m.name);
-  if (!line) return;
-  const L = 42, R = W - 2, T = 8, B = H - 24, to = now(), from = to - STEP[range][0], first = past.to - (past.points - 1) * past.step;
-  const x = at => L + (at - from) / (to - from) * (R - L), y = v => B - v / 1000 * (B - T);
-  // Runs of points with nothing missing between them.
-  const runs = pick => {
-    const out = [];
-    let run = null;
-    pick.forEach((v, k) => {
-      const at = first + k * past.step;
-      if (v === null) { run = null; return; }
-      if (at < from) return;
-      if (!run) out.push(run = []);
-      run.push([at, v]);
-    });
-    const last = out[out.length - 1];
-    if (!m.down && m.known) { const v = pick === line.cpu ? m.cpu : pick === line.jobs ? m.cpu_jobs : m.steal; if (last && to - last[last.length - 1][0] < past.step * 3) last.push([to, v]); else out.push([[to, v]]); }
-    return out;
-  };
-  const path = r => "M" + r.map(p => x(p[0]).toFixed(1) + " " + y(p[1]).toFixed(1)).join("L");
-  const area = r => path(r) + `L${x(r[r.length - 1][0]).toFixed(1)} ${B}L${x(r[0][0]).toFixed(1)} ${B}z`;
-  const all = runs(line.cpu), jobs = runs(line.jobs), steal = runs(line.steal);
-  let out = `<defs><linearGradient id="f${i}" x1="0" x2="0" y1="${T}" y2="${B}" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="var(--cpu)" stop-opacity=".36"/><stop offset="1" stop-color="var(--cpu)" stop-opacity="0"/></linearGradient></defs>`;
-  for (const v of [0, 500, 1000]) out += `<path d="M${L} ${Math.round(y(v)) + .5}H${R}" stroke="var(--${v ? "grid" : "track"})"/><text x="${L - 10}" y="${y(v) + 4.5}" text-anchor="end">${v / 10}%</text>`;
-  const gap = STEP[range][1], zone = new Date().getTimezoneOffset() * MIN;
-  for (let at = Math.ceil((from - zone) / gap) * gap + zone; at < to; at += gap) {
-    const X = x(at);
-    if (X < L + 14 || X > R - 18) continue;
-    out += `<text x="${X}" y="${H - 4}" text-anchor="middle">${range === "week" ? new Date(at).toLocaleDateString([], { weekday: "short" }) : clock(at)}</text>`;
+/** Each run is a line in the first free lane of its machine's band. */
+function lay() {
+  const from = now() - DAY;
+  for (const [k, r] of runs) if (r.b && r.b < from) runs.delete(k);
+  lanes = []; bands = [];
+  let y = 0;
+  state.machines.forEach((m, i) => {
+    const ends = [], mine = [...runs.values()].filter(r => r.m === i).sort((p, q) => p.a - q.a);
+    if (!mine.length) return;
+    for (const r of mine) {
+      let k = ends.findIndex(e => e <= r.a - MIN);
+      if (k < 0) k = ends.push(0) - 1;
+      ends[k] = r.b || Infinity;
+      lanes.push(Object.assign(r, { y: y + k }));
+    }
+    bands.push([m.name, y, i]);
+    y += Math.max(ends.length, 4) + 5;
+  });
+  tall = Math.max(0, y - 5);
+}
+let hot = null;
+function flow() {
+  const cv = $("#flow");
+  if (!cv || !tall) return;
+  const dpr = devicePixelRatio || 1, W = cv.clientWidth, L = Math.max(3, Math.min(9, 575 / tall)), H = Math.ceil(tall * L), to = now(), from = to - DAY;
+  if (!W) return;
+  cv.style.height = H + "px"; cv.width = W * dpr; cv.height = H * dpr;
+  const g = cv.getContext("2d");
+  g.scale(dpr, dpr);
+  g.strokeStyle = "#151515";
+  for (let i = 1; i < 8; i++) { const x = Math.round(i / 8 * W) + .5; g.beginPath(); g.moveTo(x, 0); g.lineTo(x, H); g.stroke(); }
+  for (const r of lanes) {
+    // Of a machine that is down nobody knows more than what it said last.
+    const m = state.machines[r.m], end = r.b || (m.down ? m.heard_at : to), x = Math.max(0, (r.a - from) / DAY * W), w = Math.max(1.5, (end - from) / DAY * W - x);
+    g.globalAlpha = hot && hot !== r ? .35 : r.live && !m.down ? 1 : .62;
+    g.fillStyle = color(r.m);
+    g.fillRect(x, r.y * L, w, L - Math.min(1.5, L * .35));
   }
-  // Before its first word there is nothing to miss. After it, a hole is a hole.
-  const edges = [...all.map(r => [r[0][0], r[r.length - 1][0]]), [to, to]];
-  for (let k = 1; k < edges.length; k++) { const a = x(edges[k - 1][1]), b = x(edges[k][0]); if (b - a > 110) out += `<text x="${(a + b) / 2}" y="${(T + B) / 2 + 4}" text-anchor="middle">Nothing heard</text>`; }
-  for (const r of all) out += r.length > 1 ? `<path d="${area(r)}" fill="url(#f${i})"/><path d="${path(r)}" fill="none" stroke="var(--cpu)" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round"/>` : `<circle cx="${x(r[0][0])}" cy="${y(r[0][1])}" r="2" fill="var(--cpu)"/>`;
-  for (const r of steal) if (r.length > 1 && r.some(p => p[1] >= 20)) out += `<path d="${path(r)}" fill="none" stroke="var(--steal)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
-  for (const r of jobs) if (r.length > 1 && r.some(p => p[1] > 5)) out += `<path d="${path(r)}" fill="none" stroke="var(--job)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
-  out += `<path class="cross" d="M0 ${T}V${B}" stroke="var(--ink3)" visibility="hidden"/>`;
+  g.globalAlpha = 1;
+  g.font = "600 13px -apple-system, BlinkMacSystemFont, Inter, 'Segoe UI', sans-serif";
+  for (const [name, y, i] of bands) { const w = g.measureText(name).width; g.fillStyle = "#000"; g.fillRect(0, y * L - 1, w + 12, 20); g.fillStyle = color(i); g.fillText(name, 0, y * L + 13); }
+}
+function point(e) {
+  const cv = $("#flow"), tip = $("#flow + .tip"), b = cv.getBoundingClientRect(), L = b.height / tall, at = now() - DAY + (e.clientX - b.left) / b.width * DAY, l = (e.clientY - b.top) / L, near = DAY / b.width * 3;
+  const r = lanes.filter(r => Math.abs(r.y + .4 - l) < Math.max(1.2, 6 / L) && at > r.a - near && at < (r.b || now()) + near).sort((p, q) => Math.abs(p.y + .4 - l) - Math.abs(q.y + .4 - l))[0] || null;
+  if (r !== hot) { hot = r; flow(); }
+  tip.hidden = !r;
+  if (!r) return;
+  tip.innerHTML = `<b>${esc(r.project || "Thread")}</b> <span>${esc(r.model)}, ${r.live ? "running for " + span(now() - r.a) : span(r.b - r.a) + " at " + clock(r.a) + (r.ok ? "" : ", stopped")}</span>`;
+  tip.style.top = r.y * L + 14 + "px";
+  tip.style.left = Math.max(0, Math.min(e.clientX - b.left + 12, b.width - tip.offsetWidth - 4)) + "px";
+}
+function leave() { hot = null; $("#flow + .tip").hidden = true; flow(); }
+
+const live = () => [...runs.values()].filter(r => r.live && !state.machines[r.m]?.down);
+const told = () => state.machines.some(m => m.runs_state === "known");
+function hero() {
+  const up = state.machines.filter(m => !m.down && m.known), all = [...runs.values()], from = now() - DAY;
+  const busy = up.reduce((n, m) => n + m.cpu * m.cores / 1000, 0), total = up.reduce((n, m) => n + m.cores, 0);
+  const jobs = up.reduce((n, m) => n + running(m).length, 0), wait = up.reduce((n, m) => n + m.queued, 0), asks = up.reduce((n, m) => n + m.threads.filter(t => t.asks).length, 0);
+  const facts = [[`${short(busy)} of ${total}`, "cores busy"]];
+  if (!told()) return `<div class="n">${jobs}</div><div class="what">${jobs === 1 ? "job" : "jobs"} running</div>${fact(facts)}`;
+  const hours = all.reduce((n, r) => n + (r.b || now()) - Math.max(r.a, from), 0) / HOUR, n = live().length;
+  facts.unshift([all.length.toLocaleString("en"), "runs in 24 hours"], [`${hours >= 10 ? Math.round(hours).toLocaleString("en") : hours.toFixed(1)} h`, "of agent work"]);
+  return `<div class="n">${n}</div><div class="what">${n === 1 ? "agent" : "agents"} running${wait ? `<span>${wait} waiting to start</span>` : ""}${asks ? `<span class="warn">${asks} asking you</span>` : ""}</div>${fact(facts)}`;
+}
+const fact = all => `<div class="facts">${all.map(([a, b]) => `<div><b>${a}</b><span>${b}</span></div>`).join("")}</div>`;
+const axis = () => Array.from({ length: 9 }, (_, i) => `<span>${i === 8 ? "now" : new Date(now() - DAY + i * 3 * HOUR).toLocaleTimeString([], { hour: "numeric" })}</span>`).join("");
+
+const tight = d => d.free_mb / d.total_mb < .08;
+const meter = (key, name, value, v, low) => `<div class="meter${low ? " low" : ""}"><span>${esc(name)}</span><div><i data-k="${esc(key)}" data-v="${share(v)}"></i></div><b>${value}</b></div>`;
+function machine(m, i) {
+  const el = $(`#m${i}`), agents = m.runs_state === "known" ? live().filter(r => r.m === i).length : m.agents.reduce((n, a) => n + a.n, 0);
+  el.classList.toggle("gone", m.down || !m.known);
+  el.setAttribute("aria-expanded", open === m.name);
+  const word = m.down ? (m.sleeps ? '<span class="r dim">Asleep</span>' : '<span class="r warn">Down</span>') : m.known ? `<span class="r">${pct(m.cpu)}</span>` : "";
+  let html = `<div class="top"><h2>${esc(m.name)}</h2><span class="dim">${m.known && agents ? many(agents, "agent") : ""}</span>${word}</div>`;
+  if (m.known) {
+    const n = m.cores, full = m.disks.filter(tight), disk = full[0] || m.disks.reduce((a, d) => !a || d.free_mb / d.total_mb < a.free_mb / a.total_mb ? d : a, null);
+    html += `<div class="cores" style="grid-template-columns:repeat(${n},1fr)${n > 40 ? ";gap:1px" : ""}">${Array.from({ length: n }, (_, k) => `<i data-k="c${i}.${k}" data-v="${m.down ? 0 : Math.round((m.loads[k] ?? m.cpu) / 10)}"></i>`).join("")}</div>`
+      + meter("r" + i, "Memory", part(m.used_mb, m.memory_mb), m.used_mb / m.memory_mb, m.used_mb / m.memory_mb > .94)
+      + (disk ? meter("d" + i, "Disk", gb(disk.free_mb) + " free", 1 - disk.free_mb / disk.total_mb, tight(disk)) : "");
+  }
+  draw(`m${i}`, html);
+}
+
+// What is behind a click on a machine.
+
+const STEP = { hour: [HOUR, 15 * MIN], day: [DAY, 3 * HOUR], week: [7 * DAY, DAY] };
+function more() {
+  state.machines.forEach((m, i) => { const el = $(`#x${i}`), on = open === m.name && m.known; if (el.hidden === on) { el.hidden = !on; if (!on) { el.innerHTML = ""; for (const k of ["s", "p", "f"]) delete shown[k + i]; } else el.innerHTML = `<div class="over"><div class="head"><span class="key"><i style="background:${color(i)}"></i>Processor</span><span class="key"><i style="background:#8f8f8f"></i>Memory</span><div class="range" role="group" aria-label="Time range">${[["hour", "Hour"], ["day", "Day"], ["week", "Week"]].map(([k, t]) => `<button data-do="range" data-r="${k}" aria-pressed="${k === range}">${t}</button>`).join("")}</div></div><svg role="img" aria-label="Processor and memory over time"></svg><div class="tip" hidden></div></div><div id="f${i}"></div><div><div id="p${i}"></div><div id="s${i}" style="margin-top:28px"></div></div>`; }
+    if (!on) return;
+    draw(`p${i}`, `<h2>Biggest programs</h2>` + m.eaters.slice(0, 6).map(e => `<div class="item"><div><b>${esc(e.name)}</b>${e.n > 1 ? ` <span style="color:var(--ink3)">${e.n}</span>` : ""}</div><div>${e.cpu >= 10 ? cores(e.cpu) + " " : ""}<span style="color:var(--ink2);display:inline-block;min-width:66px">${gb(e.mb)}</span></div></div>`).join(""));
+    draw(`s${i}`, facts(m));
+    draw(`f${i}`, fills(m) || rest(m));
+    graph(m, i);
+  });
+}
+const row = (a, b, low) => `<div class="item"><span class="dim">${a}</span><span${low ? ' class="warn"' : ""}>${b}</span></div>`;
+function facts(m) {
+  const s = m.system, out = [row("Up for", span(m.up_s * 1e3))];
+  if (m.heat) out.push(row("Temperature", m.heat + "\u00b0", m.heat >= 90));
+  if (m.swap_used_mb > 256) out.push(row("Swap", part(m.swap_used_mb, m.swap_mb)));
+  if (m.takes) out.push(row("Given to jobs", `${running(m).reduce((n, j) => n + j.cores, 0)} of ${m.limit_cores} cores`));
+  if (m.steal >= 20) out.push(row("Taken by its provider", cores(m.steal * m.cores)));
+  if (m.services_known) out.push(row("Services", `${m.services_running} running`));
+  for (const v of m.services) out.push(row(esc(v.name), v.state === "failed" ? "Failed" : v.state === "restarting" ? "Keeps restarting" : "Does not run", true));
+  if (m.others_failed.length) out.push(row("Failed, not needed", esc(m.others_failed.slice(0, 3).join(", ")) + (m.others_failed.length > 3 ? ` and ${m.others_failed.length - 3} more` : "")));
+  if (s.state === "known") {
+    out.push(row("System", s.healthy ? s.trial ? "On trial" : "Good" : "Not healthy", !s.healthy));
+    out.push(row("Backup", s.backup_s < 0 ? "None" : s.backup_s < 60 ? "Just now" : span(s.backup_s * 1e3).split(" ")[0] + " ago"));
+    if (s.sync_failed) out.push(row("Not applied", s.sync_failed, true));
+    if (s.drift) out.push(row("Changed there", s.drift));
+  } else if (s.state === "unknown") out.push(row("System", "Unknown"));
+  if (m.runs_state === "unknown") out.push(row("Agents", "Could not be read", true));
+  return out.join("");
+}
+const rest = m => `<h2>Disks</h2>` + m.disks.map(d => row(esc(d.at), `${gb(d.free_mb)} of ${gb(d.total_mb)} free`, tight(d))).join("");
+/** What fills its disks. */
+function fills(m) {
+  const size = x => `${gb(x.mb)}${Math.abs(x.grew_mb) >= 512 ? `<span class="dim">${x.grew_mb > 0 ? "+" : "\u2212"}${gb(Math.abs(x.grew_mb))}</span>` : ""}`;
+  return m.fills.map(f => ({ f, d: m.disks.find(d => d.at === f.at) })).filter(x => x.d).map(({ f, d }) => {
+    const used = d.total_mb - d.free_mb;
+    const kinds = f.kinds.map(k => `<div class="item"><div><b>${esc(k.name)}</b><span class="dim">${many(k.places, "place")}</span></div><div>${size(k)}</div></div>`).join("");
+    const spots = f.spots.map(p => `<div class="item"><div>${veil("/api/folder?id=" + p.id, p.file ? "File" : "Folder")}</div><div>${size(p)}</div></div>`).join("");
+    const note = [`${gb(used)} of ${gb(d.total_mb)}`, `looked ${span(now() - f.seen).split(" ")[0]} ago`, !f.whole && "not finished", f.unread_mb > used * .05 && `${gb(f.unread_mb)} it may not read`].filter(Boolean).join(", ");
+    return `<div class="head"><h2>What fills ${m.disks.length > 1 ? esc(f.at) : "the disk"}</h2><span class="dim">${note}</span></div><div class="split"><div>${kinds}</div><div>${spots}</div></div>`;
+  }).join("");
+}
+function graph(m, i) {
+  const box = $(`#x${i} .over`), svg = box && $("svg", box);
+  if (!svg || !past || past.range !== range) return;
+  const tip = $(".tip", box), line = past.machines.find(x => x.name === m.name), W = svg.clientWidth, H = svg.clientHeight;
+  if (!line || !W || !tip.hidden) return;
+  const L = 40, T = 6, B = H - 24, to = now(), from = to - STEP[range][0], first = past.to - (past.points - 1) * past.step;
+  const x = at => L + (at - from) / (to - from) * (W - L), y = v => B - v / 1000 * (B - T);
+  // Runs of points with nothing missing between them. A hole stays a hole.
+  const path = (all, last) => {
+    let d = "", on = false, end = 0;
+    all.forEach((v, k) => {
+      const at = first + k * past.step;
+      if (v === null || at < from) { on = false; return; }
+      d += `${on ? "L" : "M"}${x(at).toFixed(1)} ${y(v).toFixed(1)}`; on = true; end = at;
+    });
+    if (!m.down && on && to - end < past.step * 3) d += `L${x(to).toFixed(1)} ${y(last).toFixed(1)}`;
+    return d;
+  };
+  let out = "";
+  for (const v of [0, 500, 1000]) out += `<path d="M${L} ${Math.round(y(v)) + .5}H${W}" stroke="#1c1c1c"/><text x="0" y="${y(v) + 4.5}">${v / 10}%</text>`;
+  const gap = STEP[range][1], zone = new Date().getTimezoneOffset() * MIN;
+  for (let at = Math.ceil((from - zone) / gap) * gap + zone; at < to; at += gap) { const X = x(at); if (X > L + 20 && X < W - 24 && (W > 600 || Math.round(at / gap) % 2)) out += `<text x="${X}" y="${H - 3}" text-anchor="middle">${range === "week" ? new Date(at).toLocaleDateString([], { weekday: "short" }) : range === "day" ? new Date(at).toLocaleTimeString([], { hour: "numeric" }) : clock(at)}</text>`; }
+  out += `<path d="${path(line.memory, m.used_mb / m.memory_mb * 1000)}" fill="none" stroke="#8f8f8f" stroke-width="1.5" stroke-linejoin="round"/><path d="${path(line.cpu, m.cpu)}" fill="none" stroke="${color(i)}" stroke-width="2" stroke-linejoin="round"/><path class="cross" d="M0 ${T}V${B}" stroke="#6f6f6f" visibility="hidden"/>`;
   svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
   svg.innerHTML = out;
   const cross = $(".cross", svg);
   svg.onpointerleave = () => { tip.hidden = true; cross.setAttribute("visibility", "hidden"); };
   svg.onpointermove = svg.onpointerdown = e => {
-    const px = Math.max(L, Math.min(R, e.clientX - svg.getBoundingClientRect().left)), at = from + (px - L) / (R - L) * (to - from), k = Math.round((at - first) / past.step);
-    const one = (color, name, v) => `<div><i class="key" style="background:var(--${color})"></i><span>${name}</span><span class="num">${pct(v)}</span></div>`;
-    tip.innerHTML = `<span class="two num">${range === "week" ? new Date(at).toLocaleDateString([], { weekday: "long" }) + ", " : ""}${clock(at)}</span>` + (k >= 0 && k < past.points && line.cpu[k] !== null ? one("cpu", "Processor", line.cpu[k]) + (line.jobs[k] > 5 ? one("job", "Jobs", line.jobs[k]) : "") + (line.steal[k] >= 20 ? one("steal", "Taken by provider", line.steal[k]) : "") + one("mem", "Memory", line.memory[k]) + one("disk", "Disk", line.disk[k]) : `<div>Nothing heard</div>`);
+    const px = Math.max(L, Math.min(W, e.clientX - svg.getBoundingClientRect().left)), at = from + (px - L) / (W - L) * (to - from), k = Math.round((at - first) / past.step);
+    tip.innerHTML = `<b>${moment(at)}</b> <span>${k >= 0 && k < past.points && line.cpu[k] !== null ? `processor ${pct(line.cpu[k])}, memory ${pct(line.memory[k])}${line.jobs[k] > 5 ? `, jobs ${pct(line.jobs[k])}` : ""}` : "nothing heard"}</span>`;
     tip.hidden = false;
     cross.setAttribute("visibility", "visible");
     cross.setAttribute("transform", `translate(${px} 0)`);
-    const w = tip.offsetWidth;
-    tip.style.left = Math.max(0, Math.min(W - w, px > W / 2 ? px - w - 14 : px + 14)) + "px";
+    tip.style.top = "34px";
+    tip.style.left = Math.max(0, Math.min(W - tip.offsetWidth, px > W / 2 ? px - tip.offsetWidth - 14 : px + 14)) + "px";
   };
 }
-const graphs = () => state && state.machines.forEach((m, i) => { if ($(".tip", document.getElementById("g" + i)).hidden) graph(m, i); });
 
+// Below the machines.
+
+function longest() {
+  const asks = new Set(state.machines.flatMap(m => m.threads.filter(t => t.asks).map(t => t.id))), titles = new Set(state.machines.flatMap(m => m.threads.map(t => t.id)));
+  const all = live().sort((p, q) => asks.has(q.thread) - asks.has(p.thread) || p.a - q.a).slice(0, 9), most = Math.max(1, ...all.map(r => now() - r.a));
+  if (!all.length) return "";
+  return `<h2>Running longest</h2>` + all.map(r => {
+    const html = `<span>${esc(r.project || "Thread")}</span><span class="dim">${esc(r.model)}</span><div><div class="bar" data-v="${share((now() - r.a) / most)}" style="--c:${color(r.m)}"></div></div>${asks.has(r.thread) ? '<span class="warn">Asks you</span>' : `<span>${tick(r.a)}</span>`}`;
+    return titles.has(r.thread) ? `<button class="long" data-do="veil" data-path="/api/thread?id=${r.thread}" data-what="Title of this thread" aria-label="Title of this thread, hidden. Press to show it.">${html}</button>` : `<div class="long">${html}</div>`;
+  }).join("");
+}
+function accounts() {
+  const a = state.accounts;
+  if (!a) return "";
+  if (!a.known) return `<h2>Accounts</h2><p class="warn">bapi does not answer</p>`;
+  return `<h2>Accounts, left this week</h2>` + [...a.all].sort((p, q) => q.left - p.left).map(x => `<div class="acc"><span${x.off ? ' class="warn"' : ""}>${esc(x.name)}</span><div class="t"><i data-k="a${esc(x.name)}" data-v="${share(x.left / 1000)}"></i></div><b>${pct(x.left)}</b><span>${x.back ? new Date(x.back).toLocaleString([], { weekday: "short", hour: "numeric" }) : ""}</span></div>`).join("");
+}
+function models() {
+  const by = new Map(), from = now() - DAY;
+  for (const r of runs.values()) by.set(r.model, (by.get(r.model) || 0) + (r.b || now()) - Math.max(r.a, from));
+  const all = [...by].sort((p, q) => q[1] - p[1]);
+  if (!all.length) return "";
+  const hours = t => t >= HOUR ? Math.round(t / HOUR) + " h" : Math.max(1, Math.round(t / MIN)) + " m";
+  return `<h2>Models in 24 hours</h2><div class="models">${all.map(([name, t], i) => `<i style="flex:${Math.round(t / 1e3)};background:${SHADES[Math.min(i, 6)]}" title="${esc(name)}"></i>`).join("")}</div><div class="names">${all.slice(0, 5).map(([name, t]) => `<span>${esc(name)}<b>${hours(t)}</b></span>`).join("")}</div>`;
+}
 function jobs() {
   const all = state.machines.flatMap(m => m.jobs.map(j => ({ ...j, on: j.boat || m.name, lost: m.down })));
-  const live = all.filter(j => ["running", "sending", "starting"].includes(j.state)).sort((a, b) => a.since - b.since), old = all.filter(j => !live.includes(j)).sort((a, b) => b.since - a.since).slice(0, 4);
+  const live = all.filter(j => ["running", "sending", "starting"].includes(j.state)).sort((a, b) => a.since - b.since), old = all.filter(j => !live.includes(j)).sort((a, b) => b.since - a.since).slice(0, 5);
   // One job waits at every machine it asked. It is one line here.
   const queue = new Map();
   for (const m of state.machines) if (!m.down) for (const q of m.queue) { const k = [q.from, q.what, q.cores, q.memory_mb].join(); const had = queue.get(k); if (!had || q.since < had.since) queue.set(k, q); }
+  if (!live.length && !queue.size && !old.length) return "";
   const way = j => esc([j.from, j.on].filter(Boolean).join(" to ")), size = j => `${j.cores} core${j.cores > 1 ? "s" : ""}, ${gb(j.memory_mb)}`;
-  const row = (j, right, sub) => `<div class="item"><div><b>${esc(j.what)}</b><div class="sub num">${sub}</div>${j.id ? veil("/api/job?id=" + j.id, "Command") : ""}</div><div class="num">${right}</div></div>`;
-  return `<h2>Jobs <span class="num">${live.length || ""}</span></h2>`
-    + live.map(j => row(j, `${j.lost ? '<span class="bad">Unknown</span>' : tick(j.since)}<div class="sub">${j.lost ? "" : j.state === "starting" ? "Starting its machine" : j.state === "sending" ? "Sending files" : `${cores(j.cpu)}, ${gb(j.mb)}`}</div>`, `${way(j)}, ${size(j)}`)).join("")
-    + [...queue.values()].map(q => row(q, `<span class="low">Waiting</span><div class="sub">${tick(q.since)}</div>`, `${esc(q.from)}, ${size(q)}`)).join("")
-    + old.map(j => row(j, `${j.state === "done" ? '<span class="two">Done</span>' : `<span class="bad">${j.state === "lost" ? "Lost" : "Exit " + j.code}</span>`}<div class="sub">${tick(j.since)} ago</div>`, way(j) + (j.why ? `, ${esc(j.why)}` : ""))).join("")
-    + (live.length || queue.size || old.length ? "" : `<p class="none">None lately.</p>`);
+  const line = (j, right, sub) => `<div class="item"><div><b>${esc(j.what)}</b><span class="dim">${sub}</span>${j.id ? veil("/api/job?id=" + j.id, "Command") : ""}</div><div>${right}</div></div>`;
+  return `<h2>Jobs</h2>`
+    + live.map(j => line(j, `${j.lost ? '<span class="warn">Unknown</span>' : tick(j.since)}<span class="dim">${j.lost ? "" : j.state === "starting" ? "Starting its machine" : j.state === "sending" ? "Sending files" : `${cores(j.cpu)}, ${gb(j.mb)}`}</span>`, `${way(j)}, ${size(j)}`)).join("")
+    + [...queue.values()].map(q => line(q, `Waiting<span class="dim">${tick(q.since)}</span>`, `${esc(q.from)}, ${size(q)}`)).join("")
+    + old.map(j => line(j, `${j.state === "done" ? "Done" : `<span class="warn">${j.state === "lost" ? "Lost" : "Exit " + j.code}</span>`}<span class="dim">${tick(j.since)} ago</span>`, way(j) + (j.why ? `, ${esc(j.why)}` : ""))).join("");
 }
-
-function model(id) {
-  let m = /^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?$/.exec(id);
-  if (m) return m[1][0].toUpperCase() + m[1].slice(1) + " " + m[2] + (m[3] ? "." + m[3] : "");
-  m = /^gpt-([\d.]+)-?(.*)$/.exec(id);
-  if (m) return "GPT-" + m[1] + (m[2] ? " " + m[2].split("-").map(w => w[0].toUpperCase() + w.slice(1)).join(" ") : "");
-  return id;
-}
-
-/** What fills the disks that are getting full. A disk with room is nobody's worry. */
-function fills() {
-  const size = x => `${gb(x.mb)}${Math.abs(x.grew_mb) >= 512 ? `<div class="sub">${x.grew_mb > 0 ? "+" : "\u2212"}${gb(Math.abs(x.grew_mb))}</div>` : ""}`;
-  return state.machines.filter(m => !m.down).flatMap(m => m.fills.map(f => ({ m, f, d: m.disks.find(d => d.at === f.at) })))
-    .filter(x => x.d && x.d.free_mb / x.d.total_mb < .3)
-    .map(({ m, f, d }) => {
-      const used = d.total_mb - d.free_mb, ago = span(now() - f.seen).split(" ")[0];
-      const kinds = f.kinds.map(k => `<div class="item"><div><b>${esc(k.name)}</b><div class="sub num">${k.places} ${k.places > 1 ? "places" : "place"}</div></div><div class="num">${size(k)}</div></div>`).join("");
-      const spots = f.spots.map(p => `<div class="item"><div>${veil("/api/folder?id=" + p.id, p.file ? "File" : "Folder")}</div><div class="num">${size(p)}</div></div>`).join("");
-      const more = [!f.whole && "Not finished", f.unread_mb > used * .05 && `${gb(f.unread_mb)} it may not read`].filter(Boolean).join(", ");
-      return `<h2>${esc(m.name)}${m.disks.length > 1 ? " " + esc(f.at) : ""} <span class="num">${gb(used)} of ${gb(d.total_mb)}, looked ${ago} ago${more ? ", " + more : ""}</span></h2><div class="fill"><div>${kinds}</div><div>${spots}</div></div>`;
-    }).join("");
-}
-
-/** Logins by when they end, the next one first. */
-function logins() {
-  const all = state.machines.filter(m => !m.down).flatMap(m => m.logins.map(l => ({ ...l, on: m.name }))).sort((a, b) => a.ends - b.ends);
-  if (!all.length) return "";
-  return `<h2 style="margin:22px 0 8px">Logins</h2>` + all.slice(0, 8).map(l => {
-    const left = l.ends - now(), soon = left < 14 * DAY;
-    return `<div class="item"><div><b>${esc(l.kind)}</b><div class="sub">${esc(l.on)}</div>${veil("/api/login?id=" + l.id, "Account")}</div><div class="num ${left <= 0 ? "bad" : soon ? "low" : "two"}">${left <= 0 ? "Ended" : "in " + span(left).split(" ")[0]}</div></div>`;
-  }).join("");
-}
-
-/** T3 threads at work, those with a question first. */
-function threads() {
-  const from = state.machines.filter(m => !m.down && m.threads_state !== "absent");
-  if (!from.length) return "";
-  const all = from.flatMap(m => m.threads.map(t => ({ ...t, on: m.name }))).sort((a, b) => b.asks - a.asks || a.since - b.since), blind = from.filter(m => m.threads_state === "unknown");
-  return `<h2>T3 threads <span class="num">${all.length || ""}</span></h2>`
-    + all.slice(0, 8).map(t => `<div class="item"><div><b>${esc(t.project || "Thread")}</b><div class="sub">${esc([model(t.model), t.on].filter(Boolean).join(", "))}</div>${veil("/api/thread?id=" + t.id, "Thread")}</div><div class="num">${t.asks ? '<span class="low">Asks you</span>' : tick(t.since)}${t.queued ? `<div class="sub">${t.queued} queued</div>` : ""}</div></div>`).join("")
-    + (all.length > 8 ? `<p class="none">and ${all.length - 8} more</p>` : "") + (all.length || blind.length ? "" : `<p class="none">None at work.</p>`)
-    + blind.map(m => `<p class="none">${esc(m.name)}: could not be read</p>`).join("");
-}
-
 function cloud() {
   const c = state.cloud;
   if (!c) return "";
   // Until a whole day has been watched, the sum says since when.
   const from = c.since - new Date(c.since).setHours(0, 0, 0, 0) > 10 * MIN ? "since " + clock(c.since) : "today";
   const all = [...c.boats].sort((a, b) => b.mine - a.mine || a.born - b.born);
-  const doing = b => !b.mine ? "" : b.state === "ending" ? "Ending" : b.state === "failed" ? "Failed" : b.jobs ? `${pct(b.cpu)}<div class="sub">${b.jobs} job${b.jobs > 1 ? "s" : ""}</div>` : b.state === "starting" ? "Starting" : "Free";
-  return `<h2>Boat <span class="num">${all.length || ""}</span></h2>${c.known ? `<div class="item"><b>Cost</b><span class="num">$${(c.cents / 100).toFixed(2)} <span class="two">${from}</span></span></div>` : ""}`
-    + all.slice(0, 6).map(b => `<div class="item"><div><b>${esc(b.name)}</b><div class="sub num">${b.cores ? b.cores + " cores" : esc(b.size)}, ${tick(b.born)}</div></div><div class="num">${doing(b)}</div></div>`).join("")
-    + (all.length > 6 ? `<p class="none">and ${all.length - 6} more</p>` : "");
+  if (!all.length && !c.cents) return "";
+  const doing = b => !b.mine ? "" : b.state === "ending" ? "Ending" : b.state === "failed" ? '<span class="warn">Failed</span>' : b.jobs ? `${pct(b.cpu)}<span class="dim">${many(b.jobs, "job")}</span>` : b.state === "starting" ? "Starting" : "Free";
+  return `<h2>Boat</h2>${c.known ? `<div class="item"><b>$${(c.cents / 100).toFixed(2)}</b><span class="dim">${from}</span></div>` : ""}`
+    + all.slice(0, 6).map(b => `<div class="item"><div><b>${esc(b.name)}</b><span class="dim">${b.cores ? b.cores + " cores" : esc(b.size)}, ${tick(b.born)}</span></div><div>${doing(b)}</div></div>`).join("")
+    + (all.length > 6 ? `<p class="dim">and ${all.length - 6} more</p>` : "");
 }
-
-/** What bloodos says, for machines it runs. The others are left out: nothing there is not a fault. */
-function systems() {
-  const all = state.machines.filter(m => !m.down && m.known && m.system.state !== "absent");
+/** Logins by when they end, the next one first. */
+function logins() {
+  const all = state.machines.filter(m => !m.down).flatMap(m => m.logins.map(l => ({ ...l, on: m.name }))).sort((a, b) => a.ends - b.ends);
   if (!all.length) return "";
-  const ago = s => s < 60 ? "just now" : span(s * 1e3).split(" ")[0] + " ago";
-  return `<h2 style="margin:22px 0 8px">Systems</h2>` + all.map(m => {
-    const s = m.system;
-    if (s.state !== "known") return `<div class="item"><b>${esc(m.name)}</b><span class="two">Unknown</span></div>`;
-    const word = s.healthy ? (s.trial ? "On trial" : "Good") : `<span class="bad">Not healthy</span>`;
-    const more = [s.backup_s < 0 ? "No backup" : "Backup " + ago(s.backup_s), s.sync_failed && `${s.sync_failed} not applied`, s.drift && `${s.drift} changed here`].filter(Boolean).join(", ");
-    return `<div class="item"><div><b>${esc(m.name)}</b><div class="sub num">${more}</div></div><div class="num two">${word}</div></div>`;
+  return `<h2>Logins</h2>` + all.slice(0, 8).map(l => {
+    const left = l.ends - now();
+    return `<div class="item"><div><b>${esc(l.kind)}</b> <span style="color:var(--ink2)">${esc(l.on)}</span><div>${veil("/api/login?id=" + l.id, "Account")}</div></div><div${left < 14 * DAY ? ' class="warn"' : ""}>${left <= 0 ? "Ended" : "in " + span(left).split(" ")[0]}</div></div>`;
   }).join("");
-}
-
-function others() {
-  const agents = state.machines.filter(m => !m.down).flatMap(m => m.agents.filter(a => a.n).map(a => ({ ...a, on: m.name })));
-  const services = state.machines.filter(m => !m.down && m.services_known);
-  return `<h2>Agents <span class="num">${agents.reduce((n, a) => n + a.n, 0) || ""}</span></h2>`
-    + (agents.map(a => `<div class="item"><div><b>${esc(a.name)}</b> <span class="two num">${a.n > 1 ? a.n : ""}</span><div class="sub">${esc(a.on)}</div></div><div class="num">${cores(a.cpu)}<div class="sub">${gb(a.mb)}</div></div></div>`).join("") || `<p class="none">None at work.</p>`)
-    + logins() + systems() + `<h2 style="margin:22px 0 8px">Services</h2>` + state.machines.filter(m => !m.down && m.known).map(m => { const bad = m.services, odd = m.others_failed.length; return `<div class="item"><div><b>${esc(m.name)}</b>${bad.map(v => `<div class="bad">${esc(v.name)} ${v.state === "failed" ? "failed" : v.state === "restarting" ? "keeps restarting" : "does not run"}</div>`).join("")}</div><div class="num two">${m.services_known ? `${m.services_running} running` : "Not reported"}${odd ? `<div title="${esc(m.others_failed.join(", "))}">${odd} other${odd > 1 ? "s" : ""} failed</div>` : ""}</div></div>`; }).join("");
 }
 
 // Page
 
 function frame() {
-  shown = {}; widths = {};
-  app.innerHTML = `<main><header><h1>bleet</h1><div class="seg" role="group" aria-label="Time range">${[["hour", "Hour"], ["day", "Day"], ["week", "Week"]].map(([k, t]) => `<button data-do="range" data-v="${k}" aria-pressed="${k === range}">${t}</button>`).join("")}</div></header>
-    <div id="down"></div><section class="panel" id="warnings"></section>
-    <div id="machines">${state.machines.map((m, i) => `<section class="panel" id="m${i}"><div class="top" id="t${i}"></div><div class="graph" id="g${i}"><svg role="img" aria-label="Processor over time on ${esc(m.name)}"></svg><div class="tip" hidden></div></div><div class="bars" id="b${i}"></div><div id="e${i}"></div></section>`).join("")}</div>
-    <section class="panel" id="fills"></section><div class="pair"><section class="panel" id="jobs"></section><div class="stack"><section class="panel" id="threads"></section><section class="panel" id="cloud"></section><section class="panel" id="others"></section></div></div></main>`;
+  shown = {}; values = {};
+  app.innerHTML = `<main><header>${WORD}<span class="when"></span></header><div id="down"></div><div id="warnings"></div>
+    <div class="hero" id="hero"></div><div id="day" hidden><div class="flow"><canvas id="flow" role="img" aria-label="Every run of an agent in the last 24 hours"></canvas><div class="tip" hidden></div></div><div class="axis" id="axis"></div></div>
+    <section class="machines" style="--across:${state.machines.length === 4 ? 4 : Math.min(3, Math.max(state.machines.length, 2))}">${state.machines.map((m, i) => `<button class="m" id="m${i}" data-do="open" data-name="${esc(m.name)}" style="--c:${color(i)};--at:${i * 2}"></button><div class="more" id="x${i}" style="--c:${color(i)};--at:${i * 2 + 1}" hidden></div>`).join("")}</section>
+    <section class="two" id="agents" hidden><div><div id="longest"></div></div><div><div id="accounts"></div><div id="models"></div></div></section>
+    <section class="rest" id="work" hidden><div id="jobs"></div><div id="cloud"></div><div id="logins"></div></section></main>`;
+  const cv = $("#flow");
+  cv.onpointermove = cv.onpointerdown = point;
+  cv.onpointerleave = leave;
 }
-const ICON = bad => `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">${bad ? '<rect width="16" height="16" rx="4" fill="#d3302d"/><path d="M8 3.5v5.5M8 12v.01" stroke="#fff" stroke-width="2.2" stroke-linecap="round"/>' : '<path d="M3.5 13V9M8 13V3M12.5 13V6.500" stroke="#338ced" stroke-width="2.600" stroke-linecap="round"/>'}</svg>`)}`;
+const DROP = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><path fill='#E51732' d='M32,1c3.18,6.95 10.39,13.56 15.9,21c-3.85,8.07 -15.54,15.52 -15.54,26.3c0,5.64 2.99,10.58 7.46,13.34c-2.44,0.88 -5.08,1.36 -7.82,1.36c-12.7,0 -23,-10.3 -23,-23c0,-16 17.5,-27 23,-39zM48,32.62c2.31,5.04 9.66,9.66 9.66,16.38c0,5.34 -4.32,9.66 -9.66,9.66c-5.34,0 -9.66,-4.32 -9.66,-9.66c0,-6.72 7.35,-11.34 9.66,-16.38z'/></svg>";
 let names = "", icon = null;
-function show(next) {
-  state = next;
-  skew = state.at - Date.now();
-  const all = state.machines.map(m => m.name).join();
-  if (all !== names || !$("main")) { names = all; frame(); }
-  head();
-  draw("warnings", warnings());
-  state.machines.forEach(machine);
-  graphs();
-  draw("jobs", jobs());
-  draw("cloud", cloud());
-  draw("fills", fills());
-  draw("threads", threads());
-  draw("others", others());
-}
 /** What is down goes into the tab too, for whoever looks at something else. */
 function head() {
   draw("down", downs());
   const down = state.machines.filter(isDown).map(m => m.name), was = [...new Set(state.outages.map(o => o.name))], lost = lostAt && Date.now() - lostAt > 6e3;
   document.title = lost ? `${state.me} does not answer` : down.length ? `${down.join(", ")} ${down.length > 1 ? "are" : "is"} down` : was.length ? `${was.join(", ")} ${was.length > 1 ? "were" : "was"} down` : "bleet";
-  const bad = lost || down.length > 0 || was.length > 0;
-  if (icon !== bad) { icon = bad; $("link[rel=icon]").href = ICON(bad); }
+  const bad = Boolean(lost || down.length || was.length);
+  if (icon !== bad) { icon = bad; $("link[rel=icon]").href = "data:image/svg+xml," + encodeURIComponent(bad ? DROP.replace("#E51732", "#FFB224") : DROP); }
+  $("header .when").textContent = clock(now());
+}
+function all() {
+  if (!state || !$("main")) return;
+  draw("hero", hero());
+  $("#day").hidden = !told() || !lanes.length;
+  draw("axis", axis());
+  if (!hot) flow();
+  state.machines.forEach(machine);
+  more();
+  draw("longest", longest());
+  draw("accounts", accounts());
+  draw("models", models());
+  draw("jobs", jobs());
+  draw("cloud", cloud());
+  draw("logins", logins());
+  $("#agents").hidden = !["longest", "accounts", "models"].some(id => shown[id]);
+  $("#work").hidden = !["jobs", "cloud", "logins"].some(id => shown[id]);
+}
+function show(next) {
+  state = next;
+  skew = state.at - Date.now();
+  const them = state.machines.map(m => m.name).join();
+  if (them !== names || !$("main")) { names = them; runs.clear(); heard = 0; lanes = []; tall = 0; frame(); }
+  head();
+  draw("warnings", warnings());
+  all();
+  loadRuns();
 }
 setInterval(() => {
+  if (!state || !$("main")) return;
   for (const t of document.querySelectorAll("time[data-at]")) { const text = span(now() - t.dataset.at); if (t.textContent !== text) t.textContent = text; }
-  if (state && $("main")) head();
-  if (state && inside && Date.now() - pastAt > 60e3) loadPast();
+  head();
+  if (inside && open && Date.now() - pastAt > MIN) loadPast();
 }, 1e3);
+setInterval(() => { if (state && lanes.length && !hot && !document.hidden) lay(); }, MIN);
 let resized;
-addEventListener("resize", () => { clearTimeout(resized); resized = setTimeout(graphs, 80); });
+addEventListener("resize", () => { clearTimeout(resized); resized = setTimeout(() => { flow(); if (state) more(); }, 60); });
 
 async function loadPast() {
   pastAt = Date.now();
   const asked = range;
-  try { const got = await call("/api/history?range=" + asked); if (asked === range) { past = got; graphs(); } } catch (e) { /* The next turn asks again. */ }
+  try { const got = await call("/api/history?range=" + asked); if (asked === range) { past = { ...got, range: asked }; more(); } } catch (e) { /* The next turn asks again. */ }
 }
 
 /** Reads `/api/events`. EventSource cannot send our header, so this reads the stream itself. */
@@ -479,10 +605,10 @@ async function listen() {
     wait = Math.min(wait * 2, 5e3);
   }
 }
-document.addEventListener("visibilitychange", () => { if (!document.hidden && stream && state) { stream.abort(); loadPast(); } });
+document.addEventListener("visibilitychange", () => { if (!document.hidden && stream && state) { stream.abort(); if (open) loadPast(); } });
 
 async function start() {
-  try { show(await call("/api/state")); loadPast(); } catch (e) { if (!inside) return; }
+  try { show(await call("/api/state")); if (open) loadPast(); } catch (e) { if (!inside) return; }
   listen();
 }
 
@@ -491,10 +617,10 @@ function door() {
   token = ""; inside = false; state = past = null; names = "";
   localStorage.removeItem("bleet");
   if (stream) stream.abort();
-  app.innerHTML = `<form class="door"><h1>bleet</h1><input name="username" value="bleet" autocomplete="username" hidden><input type="password" name="key" aria-label="Key" placeholder="Key" autocomplete="current-password" required autofocus><button class="btn">Sign in</button><p class="bad" hidden></p></form>`;
+  app.innerHTML = `<form class="door">${WORD}<input name="username" value="bleet" autocomplete="username" hidden><input type="password" name="key" aria-label="Key" placeholder="Key" autocomplete="current-password" required autofocus><button>Sign in</button><p class="warn" hidden></p></form>`;
   $("form").onsubmit = async e => {
     e.preventDefault();
-    const err = $("p.bad");
+    const err = $("p.warn");
     try {
       const got = await call("/api/sign-in", { method: "POST", body: JSON.stringify({ key: $("[name=key]").value.trim() }) });
       localStorage.setItem("bleet", token = got.token);
@@ -509,8 +635,14 @@ document.addEventListener("click", e => {
   if (!b) return;
   if (b.dataset.do === "veil") uncover(b);
   if (b.dataset.do === "seen") { b.disabled = true; call("/api/seen", { method: "POST", body: JSON.stringify({ name: b.dataset.name }) }).then(show, () => { b.disabled = false; }); }
+  if (b.dataset.do === "open") {
+    localStorage.setItem("bleet-open", open = open === b.dataset.name ? "" : b.dataset.name);
+    state.machines.forEach(machine);
+    more();
+    if (open) loadPast();
+  }
   if (b.dataset.do === "range") {
-    localStorage.setItem("bleet-range", range = b.dataset.v);
+    localStorage.setItem("bleet-range", range = b.dataset.r);
     document.querySelectorAll("[data-do=range]").forEach(x => x.setAttribute("aria-pressed", x === b));
     loadPast();
   }

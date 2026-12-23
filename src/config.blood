@@ -31,6 +31,9 @@ pub struct Machine {
     pub scan: bool = true,
     /// T3 Code's database, when it is not `~/.t3/userdata/statev2.sqlite`.
     pub t3: str = "",
+    /// Address of a bapi that this machine can ask how much is left on the shared accounts, such as
+    /// `http://127.0.0.1:8317`. Its key is in the file `bapi-key` beside the machine's own.
+    pub bapi: str = "",
     /// A command that tells the owner something outside the page; the message is added as its last
     /// word. Empty: nothing leaves the page.
     pub alert: Vec<str> = [],

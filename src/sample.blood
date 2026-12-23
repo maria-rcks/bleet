@@ -2,7 +2,7 @@
 namespace bleet.sample
 
 pub struct Sampler {
-    priv busy: u64, priv total: u64, priv steal: u64, priv procs_at: u64,
+    priv each: Vec<(u64, u64)>, priv busy: u64, priv total: u64, priv steal: u64, priv procs_at: u64,
     priv procs: Map<u64, u64>,
     priv eaters: Vec<bleet.talk.Eater>, priv agents: Vec<bleet.talk.Eater>,
     priv services: Vec<bleet.talk.Service>, priv others: Vec<bleet.talk.Service>, priv running: u64, priv known: bool, priv services_at: u64,
@@ -16,7 +16,7 @@ const TICK: u64 = 100
 const AGENTS: [str; 11] = ["claude", "codex", "opencode", "gemini", "cursor-agent", "agy", "pi", "grok", "amp", "aider", "goose"]
 
 pub fn Sampler.new() -> Sampler needs { std.sys.Fs } {
-    Sampler { busy: 0, total: 0, steal: 0, procs_at: 0, procs: Map.new(), eaters: [], agents: [], services: [], others: [], running: 0, known: false, services_at: 0, // A Mac shows one disk several times. This is the part that fills up.
+    Sampler { each: [], busy: 0, total: 0, steal: 0, procs_at: 0, procs: Map.new(), eaters: [], agents: [], services: [], others: [], running: 0, known: false, services_at: 0, // A Mac shows one disk several times. This is the part that fills up.
         disks: if std.os.target() is .MacOs { ["/System/Volumes/Data"] } else { mounts(bleet.sys.text("/proc/self/mounts")) }, heat_at: heat_file() }
 }
 
@@ -230,9 +230,23 @@ pub fn Sampler.read(mut s: Sampler, now: u64, meant: Vec<str>, mut to: bleet.tal
     to.services_known = s.known
 }
 
+/// The load of each core since the last look, in thousandths.
+priv fn Sampler.spread(mut s: Sampler, each: Vec<(u64, u64)>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if s.each.len() == each.len() {
+        for i in 0..each.len() {
+            let all = each[i].1.saturating_sub(s.each[i].1)
+            out.push(if all == 0 { 0 } else { std.num.min(each[i].0.saturating_sub(s.each[i].0) * 1000 / all, 1000) })
+        }
+    }
+    s.each = each.clone()
+    out
+}
+
 priv fn Sampler.read_mac(mut s: Sampler, mut to: bleet.talk.State) needs { bleet.sys.C } {
     let m = bleet.mac.look()
     to.cores = m.cores
+    to.loads = s.spread(m.each)
     if m.total > s.total && s.total > 0 && m.busy >= s.busy { to.cpu = std.num.min((m.busy - s.busy).saturating_mul(1000) / (m.total - s.total), 1000) }
     s.busy = m.busy
     s.total = m.total
@@ -245,7 +259,9 @@ priv fn Sampler.read_mac(mut s: Sampler, mut to: bleet.talk.State) needs { bleet
 priv fn Sampler.read_linux(mut s: Sampler, mut to: bleet.talk.State) needs { std.sys.Fs } {
     let stat = bleet.sys.text("/proc/stat")
     let cores: u64 = 0
-    for line in stat.lines() { if line.starts_with("cpu") && !line.starts_with("cpu ") { cores += 1 } }
+    let each: Vec<(u64, u64)> = []
+    for line in stat.lines() { if line.starts_with("cpu") && !line.starts_with("cpu ") { cores += 1; let (busy, all, _) = ticks("cpu ${line[std.bytes.find_byte(line, 0, line.len(), ' ')..line.len()]}"); each.push((busy, all)) } }
+    to.loads = s.spread(each)
     to.cores = std.num.max(cores, 1)
     let (busy, total, steal) = ticks(stat)
     if total > s.total && s.total > 0 {

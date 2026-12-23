@@ -62,6 +62,12 @@ The machine with the boat login offers cloud machines like its own room, and sta
 
 ## The page
 
-It has bloodapi's look, sign-in and rule for single trusted devices. `src/page.blood` builds all the page is sent. Commands, folders, thread titles and account names are not in it; a click fetches one, and hiding it drops it. T3's threads come from its own database, opened for reading only with the system's `sqlite3`.
+Its heart is the last day of agents: every run from T3 Code as one line from its start to its end, a band per machine. Below are the machines, and a click on one opens its processor and memory over time, what fills its disk, its biggest programs and its services. Amber is only for what needs somebody.
+
+`src/page.blood` builds all the page is sent, and nobody gets it without the key or a trusted device. Commands, folders, thread titles and account names are not in it; a click fetches one, and hiding it drops it. Project names and models are.
+
+**Runs** come from T3's own database, opened for reading only with the system's `sqlite3`, at the lowest priority. It can be tens of gigabytes, so the last day is read once, and after that every 15 seconds only rows that are new or were still open. They are not in the state that machines exchange every two seconds: each tells the others once, and then only what changed. The page asks the same way.
+
+**Accounts** are there when a machine's `bapi` names a [bapi](https://github.com/maria-rcks/bapi). Only its neutral names, what is left of the week and when that starts again are taken over.
 
 Service health is the system manager's word, read through `systemctl`: systemd today, [bsys](https://github.com/maria-rcks/bsys) later. "Running" never claims that a service answers. Whether a machine is fit for use is the word of `bloodos status --json`, on machines that have it. The page shows only problems from its known list, and of what names files only how many. No answer means unknown, not unhealthy.

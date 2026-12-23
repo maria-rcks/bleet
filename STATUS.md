@@ -1,6 +1,6 @@
 # Status
 
-December 23, 2026. The agent, `run`, `ps`, `logs`, `stop`, the page with outages, T3 threads, full disks and logins, and boat VMs work on Linux. It is installed nowhere.
+December 23, 2026. The agent, `run`, `ps`, `logs`, `stop`, the page with outages, agents' runs, full disks and logins, and boat VMs work on Linux. It is installed nowhere.
 
 ## Tested
 
@@ -36,6 +36,8 @@ Between four VMs in different places on a private WireGuard network that stands 
 | The watching agent restarted during an outage of 79 s | the outage was kept |
 | A machine silent for 30 s | gone from the page once it was back |
 | T3's threads | read from a real database of 6 GB in 20 ms, titles only on a click |
+| A day of agents' runs, from that database | 0.4 s the first time, 6 ms after that |
+| The page with 1,093 runs on three machines, in a real browser | no title, folder or account name in its data before a click, and none left after the window lost its focus |
 | `bloodos status --json` missing, failing, hanging, of a newer schema, or with unknown problems | absent, unknown, unknown after 3 s without holding up the agent, unknown, "Not healthy". Checked with stand-ins, and with a line that a real bloodos machine printed. The two have not met on one machine yet |
 | A scan of a disk with 358,000 files, nothing cached | 221 s at 5% of one core and 5 MB. Its sum was within 0.02% of `du`'s, and what had grown or shrunk since the scan before was right |
 | Logins from made-up files | shown by when they end. A file with a token field and a link to another file were refused. Names only on a click |
@@ -43,7 +45,7 @@ Between four VMs in different places on a private WireGuard network that stands 
 | OpenSSL cut down to what bleet uses, as in the Mac's program | jobs with every other machine, tried on Linux |
 | The agent | 0.08% of one core idle, 0.8% with jobs, 11 to 15 MB |
 
-`blood test`: 43 pass. `blood test src/files.blood -k "random edits" --seeds 5000:45` tries new random edits.
+`blood test`: 46 pass. `blood test src/files.blood -k "random edits" --seeds 5000:45` tries new random edits.
 
 ## Not done
 

@@ -23,6 +23,8 @@ const SWEEP_MS: u64 = 3_600_000
 const HEALTH_MS: u64 = 60_000
 const THREADS_MS: u64 = 30_000
 const LOOK_MS: u64 = 600_000
+const RUNS_MS: u64 = 15_000
+const BAPI_MS: u64 = 120_000
 const QUIET_MS: u64 = 2
 const LOGINS_MS: u64 = 3_600_000
 const NONE: u64 = std.u64.MAX
@@ -55,11 +57,13 @@ pub struct Conn {
     pair: u64, pair_gen: u64,
     ask: Option<bleet.talk.Ask>, asked: u64, told: bool,
     job: str, attached: bool, log_at: u64, ended: bool,
+    /// Which of our runs it has heard of.
+    runs_told: u64,
     /// Messages for a cloud machine that is not up yet.
     kept: Vec<bleet.wire.Message>,
 }
 
-pub struct Peer { pub state: Option<bleet.talk.State>, pub heard: u64, pub since: i64, pub clock_off_s: i64, conn: u64, dial_at: u64 }
+pub struct Peer { pub state: Option<bleet.talk.State>, pub heard: u64, pub since: i64, pub clock_off_s: i64, conn: u64, dial_at: u64, pub runs: bleet.runs.Held }
 
 @derive(Copy, Eq)
 pub enum Stage { Held, Sending, Running, Done }
@@ -78,7 +82,7 @@ pub struct Serve {
     pub groups: bleet.groups.Groups, others: u64, steal: u64, jobs_us: u64, sampled: u64, boot: str,
     pub history: bleet.history.History, self_path: str, crowded: bool, changed: bool,
     teller: bleet.alert.Teller, began: bleet.alert.Began, born: u64,
-    vessels: Vec<Vessel>, passages: Vec<Passage>, billed: u64, bill_pid: i32, asked: u64, ask_pid: i32, read_at: u64, read_pid: i32, looked_at: u64, scan_pid: i32, login_at: u64, login_pid: i32, pub book: bleet.outage.Book,
+    vessels: Vec<Vessel>, passages: Vec<Passage>, billed: u64, bill_pid: i32, asked: u64, ask_pid: i32, read_at: u64, read_pid: i32, looked_at: u64, scan_pid: i32, login_at: u64, login_pid: i32, pub runs_n: u64, runs_seen: i64, runs_at: u64, runs_pid: i32, ask_at: u64, bapi_pid: i32, pub book: bleet.outage.Book,
 }
 
 fn token(slot: u64, gen: u64) -> u64 { 256 + slot + (gen & 0xff_ffff) * (1 << 32) }
@@ -116,7 +120,7 @@ pub fn run() needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys }
         groups, others: 0, steal: 0, jobs_us: 0, sampled: 0, boot: bleet.sys.text("/proc/sys/kernel/random/boot_id").trim().clone(),
         history, self_path: std.sys.Process.self_path() ?? "", crowded: false, changed: false,
         teller: bleet.alert.Teller.load("${cfg.dir}/told.json"), began: bleet.alert.Began.new(), born: now,
-        vessels: [], passages: [], billed: 0, bill_pid: 0, asked: 0, ask_pid: 0, read_at: 0, read_pid: 0, looked_at: 0, scan_pid: 0, login_at: 0, login_pid: 0, book: bleet.outage.load("${cfg.dir}/outages.json"),
+        vessels: [], passages: [], billed: 0, bill_pid: 0, asked: 0, ask_pid: 0, read_at: 0, read_pid: 0, looked_at: 0, scan_pid: 0, login_at: 0, login_pid: 0, runs_n: std.num.max(wall / 1_000_000, 0).to_u64(), runs_seen: 0, runs_at: 0, runs_pid: 0, ask_at: 0, bapi_pid: 0, book: bleet.outage.load("${cfg.dir}/outages.json"),
     }
     s.adopt()
     s.adopt_boats()
@@ -158,7 +162,7 @@ pub fn run() needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys }
 /// A machine not heard yet. Its history knows since when it is silent, also across a restart of ours.
 priv fn new_peer(h: bleet.history.History, i: u64, wall: i64) -> Peer {
     let last = h.lines[i].last()
-    Peer { state: .None, heard: 0, since: if last > 0 && last < wall { last } else { wall }, clock_off_s: 0, conn: NONE, dial_at: 0 }
+    Peer { state: .None, heard: 0, since: if last > 0 && last < wall { last } else { wall }, clock_off_s: 0, conn: NONE, dial_at: 0, runs: bleet.runs.Held { state: "absent", queued: 0, all: [] } }
 }
 
 priv fn listen(a: std.sys.SocketAddr) -> i32 needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { bleet.sys.Trouble } {
@@ -216,7 +220,7 @@ fn Serve.add(mut s: Serve, move w: bleet.wire.Wire, role: Role) -> u64 needs { s
     let gen = if slot < s.conns.len() { s.conns[slot].gen + 1 } else { 1 }
     let watching = w.interest(false)
     let _ = try std.sys.Poll.register(mut s.poller, w.fd, std.sys.Token { raw: token(slot, gen) }, watching)
-    let c = Conn { w, gen, watching, role, pair: NONE, pair_gen: 0, ask: .None, asked: 0, told: false, job: "", attached: false, log_at: 0, ended: false, kept: [] }
+    let c = Conn { w, gen, watching, role, pair: NONE, pair_gen: 0, ask: .None, asked: 0, told: false, job: "", attached: false, log_at: 0, ended: false, runs_told: 0, kept: [] }
     if slot < s.conns.len() { s.conns[slot] = c } else { s.conns.push(c) }
     slot
 }
@@ -401,6 +405,8 @@ priv fn Serve.measure(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Na
     s.measure_boats()
     s.measure_health()
     s.measure_threads()
+    s.measure_runs()
+    s.measure_accounts()
     s.measure_fills()
     s.measure_logins()
     s.keep_book()
@@ -438,6 +444,67 @@ priv fn Serve.measure_threads(mut s: Serve) needs { std.sys.Host, bleet.sys.C, m
         s.read_pid = start_alone(cmd)
     }
     s.state.threads = bleet.threads.last(file, s.wall / 1_000_000_000)
+}
+
+/// The runs of the last day. They are not part of the state that goes round every two seconds.
+priv fn Serve.measure_runs(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    let file = "${s.cfg.dir}/runs.json"
+    if s.runs_pid > 0 { let status: i32 = 0; if bleet.sys.C.waitpid(s.runs_pid, mut status, 1) != 0 { s.runs_pid = 0 } }
+    if s.runs_pid == 0 && (s.runs_at == 0 || s.now - s.runs_at > RUNS_MS) {
+        s.runs_at = s.now
+        let m = s.mine()
+        let cmd = std.sys.command(s.self_path)
+        for a in ["__runs", if m.t3.is_empty() { "${bleet.config.home()}/.t3/userdata/statev2.sqlite" } else { m.t3 }, file.clone()] { std.sys.arg(mut cmd, a) }
+        s.runs_pid = start_alone(cmd)
+    }
+    let .Some(st) = bleet.sys.look(file) else { return }
+    if st.modified.ns == s.runs_seen { return }
+    s.runs_seen = st.modified.ns
+    let d = bleet.runs.load(file)
+    let me = s.me
+    s.peers[me].runs.merge(d.state, d.queued, d.all, s.wall / 1_000_000, mut s.runs_n)
+}
+
+/// Tells a machine of the runs it has not heard of yet. Two machines can have a connection each way, and
+/// then only the one that we opened is used.
+priv fn Serve.tell_runs(mut s: Serve, i: u64, p: u64) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    if s.conns[i].role == .Called && s.peers[p].conn != NONE && s.conns[s.peers[p].conn].w.is_open() { return }
+    let told = s.conns[i].runs_told
+    if told >= s.runs_n { return }
+    let mine = s.peers[s.me].runs
+    let news = [r.clone() for r in mine.all if r.n > told]
+    s.conns[i].runs_told = s.runs_n
+    if news.is_empty() && told > 0 && !mine.fresh(told) { return }
+    let at: u64 = 0
+    loop {
+        let to = std.num.min(at + 1000, news.len())
+        s.conns[i].w.send_json(bleet.talk.RUNS, bleet.runs.News { state: mine.state.clone(), queued: mine.queued, runs: news.slice(at, to) })
+        at = to
+        if at >= news.len() { break }
+    }
+}
+
+priv fn Serve.hear_runs(mut s: Serve, i: u64, body: [u8]) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    let .Ok(news) = try std.json.decode_bytes<bleet.runs.News>(body) else { return }
+    let .Some(p) = s.cfg.at(s.conns[i].w.who) else { return }
+    if p == s.me { return }
+    let off = s.peers[p].clock_off_s * 1000
+    s.peers[p].runs.merge(news.state, news.queued, news.runs, s.wall / 1_000_000 + off, mut s.runs_n)
+}
+
+/// Asks bapi every two minutes how much is left on the accounts.
+priv fn Serve.measure_accounts(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    let file = "${s.cfg.dir}/accounts.json"
+    let url = s.mine().bapi.clone()
+    if url.is_empty() { s.state.accounts = bleet.accounts.Accounts {}; return }
+    if s.bapi_pid > 0 { let status: i32 = 0; if bleet.sys.C.waitpid(s.bapi_pid, mut status, 1) != 0 { s.bapi_pid = 0 } }
+    if s.bapi_pid == 0 && (s.ask_at == 0 || s.now - s.ask_at > BAPI_MS) {
+        s.ask_at = s.now
+        let cmd = std.sys.command(s.self_path)
+        for a in ["__accounts", url, "${bleet.config.folder()}/bapi-key", file.clone()] { std.sys.arg(mut cmd, a) }
+        s.bapi_pid = start_alone(cmd)
+    }
+    s.state.accounts = bleet.accounts.last(file, s.wall / 1_000_000_000)
 }
 
 /// Starts a scan when one is due: a single one at a time, and never right after a start.
@@ -547,6 +614,7 @@ priv fn Serve.tell_peers(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual
         } else if s.conns[c].w.is_open() && s.conns[c].w.waiting() < BACKLOG {
             let st = s.state_for(s.cfg.machines[p].name)
             s.conns[c].w.send_json(bleet.talk.STATE, st)
+            s.tell_runs(c, p)
         }
     }
 }
@@ -579,7 +647,7 @@ priv fn Serve.hear_state(mut s: Serve, i: u64, body: [u8]) needs { std.sys.Host,
     s.peers[p].state = .Some(st)
     s.peers[p].heard = s.now
     s.peers[p].clock_off_s = off
-    if s.conns[i].role == .Called && s.conns[i].w.waiting() < BACKLOG { let mine = s.state_for(who); s.conns[i].w.send_json(bleet.talk.STATE, mine) }
+    if s.conns[i].role == .Called && s.conns[i].w.waiting() < BACKLOG { let mine = s.state_for(who); s.conns[i].w.send_json(bleet.talk.STATE, mine); s.tell_runs(i, p) }
 }
 
 priv fn Serve.hear_all(mut s: Serve, i: u64) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
@@ -597,6 +665,7 @@ priv fn Serve.hear(mut s: Serve, i: u64, m: bleet.wire.Message) needs { std.sys.
         _ => {},
     }
     if m.kind == bleet.talk.STATE { s.hear_state(i, m.body) }
+    else if m.kind == bleet.talk.RUNS { s.hear_runs(i, m.body) }
     else if m.kind == bleet.talk.PING { s.conns[i].w.send(bleet.talk.OK, "") }
     else if s.conns[i].role != .Called { return }
     else if m.kind == bleet.talk.ALL { s.hear_all(i) }

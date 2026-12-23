@@ -1,0 +1,73 @@
+/// How much is left on the accounts that agents share, as [bapi](https://github.com/maria-rcks/bapi) tells
+/// it. bapi's own page data has neutral names such as `Claude 1`, and nothing else is taken from it.
+namespace bleet.accounts
+
+@derive(std.Json)
+pub struct Account {
+    pub name: str,
+    /// Thousandths of the week that are left, and when it starts again.
+    pub left: u64, pub back_s: i64 = 0,
+    /// It cannot serve, or wants something from its owner.
+    pub off: bool = false,
+}
+
+/// `state` is absent without bapi, unknown when it did not answer, or known.
+@derive(std.Json)
+pub struct Accounts { pub state: str = "absent", pub at_s: i64 = 0, pub all: Vec<Account> = [] }
+
+@derive(std.Json)
+priv struct Window { id: str, used: f64, resets_at: i64 = 0 }
+@derive(std.Json)
+priv struct View { label: str, enabled: bool = true, warning: str = "", windows: Vec<Window> = [] }
+@derive(std.Json)
+priv struct Told { accounts: Vec<View> }
+
+const OLD_S: i64 = 900
+
+fn read(text: str) -> Option<Vec<Account>> {
+    let t = std.json.decode<Told>(text) catch { _ => return .None }
+    let out: Vec<Account> = []
+    for a in t.accounts {
+        if out.len() == 40 { break }
+        for w in a.windows {
+            if w.id != "7d" { continue }
+            let used = if w.used > 0.0 && w.used < 1.0 { (w.used * 1000.0).to_u64() } else if w.used >= 1.0 { 1000 } else { 0 }
+            // Milliseconds or seconds, whichever it says.
+            let back = if w.resets_at > 100_000_000_000 { w.resets_at / 1000 } else { w.resets_at }
+            out.push(Account { name: bleet.talk.plain_words(a.label), left: 1000 - used, back_s: back, off: !a.enabled || !a.warning.is_empty() })
+        }
+    }
+    .Some(out)
+}
+
+/// `bleet __accounts <address> <key file> <answer>`: asks once. The key goes to `curl` in a file that
+/// only the owner can read, and not on its command line.
+pub fn ask(url: str, key: str, path: str) -> u8 needs { std.sys.Host, bleet.sys.C } {
+    let said = Accounts { state: "unknown", at_s: std.sys.Clock.wall().ns / 1_000_000_000 }
+    let cmd = std.sys.command("curl")
+    let note = "$path.ask"
+    let secret = bleet.sys.text(key).trim().clone()
+    let plain = !secret.is_empty() && std.bytes.of_str(secret).view_of().all({ b => b > 32 && b < 127 && b != '"' && b != '\\' })
+    if !bleet.sys.replace_private(note, if plain { "header = \"Authorization: Bearer $secret\"\n" } else { "" }) { return 1 }
+    for a in ["-sS", "--fail", "--max-time", "10", "--max-filesize", "2000000", "-K", note.clone(), "--", "$url/api/state"] { std.sys.arg(mut cmd, a) }
+    cmd.timeout_ns = 15_000_000_000
+    if (try std.sys.run_bytes(cmd, 4 << 20)) is .Ok(got) && got.status is .Code(0) && read(std.text.from_utf8_lossy(got.stdout)) is .Some(all) { said.state = "known"; said.all = all }
+    let _ = try std.sys.Fs.remove(note)
+    let old = last(path, said.at_s)
+    if said.state == "unknown" && old.state == "known" { return 0 }
+    if bleet.sys.replace_private(path, std.json.encode(said)) { 0 } else { 1 }
+}
+
+pub fn last(path: str, wall_s: i64) -> Accounts needs { std.sys.Fs } {
+    let a = std.json.decode<Accounts>(bleet.sys.text(path)) catch { _ => return Accounts {} }
+    if a.state == "known" && (wall_s - a.at_s > OLD_S || a.at_s - wall_s > OLD_S) { return Accounts { state: "unknown" } }
+    a
+}
+
+test "what is left of the week, by neutral names" {
+    let text = "{\"accounts\":[{\"id\":\"claude-someone@example.test.json\",\"label\":\"Claude 1\",\"provider\":\"claude\",\"enabled\":true,\"warning\":\"\",\"windows\":[{\"id\":\"5h\",\"used\":0.9,\"resets_at\":1},{\"id\":\"7d\",\"used\":0.24,\"resets_at\":1798000000}]},{\"label\":\"Codex 1\",\"warning\":\"Sign in again\",\"windows\":[{\"id\":\"7d\",\"used\":1.2,\"resets_at\":1798000000000}]},{\"label\":\"New\",\"windows\":[]}],\"live\":[]}"
+    let .Some(all) = read(text) else { assert false; return }
+    assert all.len() == 2 && all[0].name == "Claude 1" && all[0].left == 760 && all[0].back_s == 1798000000 && !all[0].off
+    assert all[1].left == 0 && all[1].back_s == 1798000000 && all[1].off && !std.json.encode(all).contains("example")
+    assert read("{}") is .None && read("") is .None
+}

@@ -3,6 +3,8 @@ namespace bleet.talk
 
 // Both ways.
 pub const STATE: u8 = 1
+/// Runs of agents that the other side has not heard of.
+pub const RUNS: u8 = 6
 pub const PING: u8 = 2
 /// File contents, as they are or compressed.
 pub const DATA: u8 = 3
@@ -101,6 +103,8 @@ pub struct State {
     pub name: str, pub os: str = "", pub up_s: u64 = 0, pub cores: u64 = 0,
     /// Thousandths of the whole machine.
     pub cpu: u64 = 0, pub cpu_jobs: u64 = 0,
+    /// And of each core.
+    pub loads: Vec<u64> = [],
     /// What the machine wanted and its provider gave to others.
     pub steal: u64 = 0,
     pub memory_mb: u64 = 0, pub used_mb: u64 = 0, pub jobs_mb: u64 = 0, pub swap_mb: u64 = 0, pub swap_used_mb: u64 = 0,
@@ -115,6 +119,7 @@ pub struct State {
     /// Whether it is fit for use, on machines that bloodos runs.
     pub system: bleet.health.System = bleet.health.System {},
     pub threads: bleet.threads.Threads = bleet.threads.Threads {},
+    pub accounts: bleet.accounts.Accounts = bleet.accounts.Accounts {},
     pub fills: Vec<bleet.disk.Fill> = [], pub logins: bleet.logins.Logins = bleet.logins.Logins {},
     /// Outages this machine saw, and what the owner has clicked away on its page.
     pub outages: Vec<bleet.outage.Outage> = [], pub marks: Vec<bleet.outage.Mark> = [],

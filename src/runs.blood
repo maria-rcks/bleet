@@ -1,0 +1,174 @@
+/// Every run of an agent in the last day, from T3 Code's own database, which `sqlite3` opens for reading
+/// only. That database can be tens of gigabytes. So the last day is read once, and after that only rows
+/// that are new, that are still at work, or that were at work the time before.
+namespace bleet.runs
+
+@derive(std.Json)
+pub struct Run {
+    /// Ten digits made from T3's ids. By `thread` the page can ask for a title.
+    pub id: str, pub thread: str, pub project: str = "", pub model: str = "",
+    /// Milliseconds since 1970 by this machine's clock. `to` is 0 while it runs.
+    pub from: i64, pub to: i64 = 0,
+    /// It ended by itself, and not because somebody or something stopped it.
+    pub ok: bool = true,
+    /// Whoever holds the run counts up with each change, to tell others only what they have not heard.
+    pub n: u64 = 0,
+}
+
+/// What one reading leaves for the next. `state` is absent without T3, unknown when it could not be read,
+/// or known.
+@derive(std.Json)
+pub struct Day { pub state: str = "absent", pub at_s: i64 = 0, pub queued: u64 = 0, pub top: i64 = 0, pub open: Vec<str> = [], pub all: Vec<Run> = [] }
+
+/// To another machine: runs it has not heard of, or that changed.
+@derive(std.Json)
+pub struct News { pub state: str, pub queued: u64, pub runs: Vec<Run> }
+
+@derive(std.Json)
+priv struct Row { n: i64, id: str, thread: str, project: Option<str> = .None, model: Option<str> = .None, status: str, a: Option<i64> = .None, b: Option<i64> = .None }
+
+pub const DAY_MS: i64 = 86_400_000
+/// The most that are kept, the newest ones.
+pub const MOST: u64 = 5_000
+const OLD_S: i64 = 300
+
+fn query(top: i64, open: Vec<str>, since: str) -> str {
+    let again = std.text.join(["'$id'" for id in open], ",")
+    """
+select r.rowid as n, r.run_id as id, r.thread_id as thread, p.title as project, json_extract(r.payload_json, '$$.modelSelection.model') as model, r.status as status,
+  cast((julianday(json_extract(r.payload_json, '$$.startedAt')) - 2440587.5) * 86400000 as integer) as a, cast((julianday(r.completed_at) - 2440587.5) * 86400000 as integer) as b
+from (
+  select rowid as k from orchestration_v2_projection_runs where rowid > $top and rowid > (select max(rowid) from orchestration_v2_projection_runs) - 20000 and requested_at > '$since'
+  union select rowid from orchestration_v2_projection_runs where status in ('queued', 'preparing', 'starting', 'running', 'waiting')
+  union select rowid from orchestration_v2_projection_runs where run_id in ($again)
+) x cross join orchestration_v2_projection_runs r on r.rowid = x.k
+left join orchestration_v2_projection_threads t on t.thread_id = r.thread_id
+left join projection_projects p on p.project_id = t.project_id
+order by r.rowid;
+"""
+}
+
+fn is_open(status: str) -> bool { status == "running" || status == "starting" || status == "preparing" || status == "waiting" }
+
+/// Only what an id is made of goes into a question to the database.
+fn is_plain(id: str) -> bool { !id.is_empty() && id.len() <= 80 && std.bytes.of_str(id).view_of().all({ b => b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '-' || b == '_' || b == ':' }) }
+
+pub fn short(id: str) -> str { std.enc.hex_str(std.hash.blake3(id)[0..5]) }
+
+/// Puts the rows of one answer into the day. False when they are not what we know.
+fn take(mut d: Day, text: str, now_ms: i64) -> bool {
+    // Without a row `sqlite3 -json` prints nothing at all.
+    let rows = if text.trim().is_empty() { let none: Vec<Row> = []; none } else { std.json.decode<Vec<Row>>(text) catch { _ => return false } }
+    let at: Map<str, u64> = Map.new()
+    for i in 0..d.all.len() { at.insert(d.all[i].id.clone(), i) }
+    let was = std.mem.replace(mut d.open, [])
+    let told: Set<str> = Set.new()
+    d.queued = 0
+    for r in rows {
+        d.top = std.num.max(d.top, r.n)
+        let id = short(r.id)
+        told.insert(id.clone())
+        if r.status == "queued" { d.queued += 1; if is_plain(r.id) { d.open.push(r.id.clone()) }; continue }
+        // One that was called off before it began never ran.
+        let .Some(a) = r.a else { if is_open(r.status) && is_plain(r.id) { d.open.push(r.id.clone()) }; continue }
+        let live = is_open(r.status)
+        if live && is_plain(r.id) { d.open.push(r.id.clone()) }
+        let run = Run {
+            id: id.clone(), thread: short(r.thread), project: bleet.talk.plain_words(r.project ?? ""), model: bleet.talk.plain_name(r.model ?? ""),
+            from: std.num.min(a, now_ms), to: if live { 0 } else { std.num.max(r.b ?? a, a) }, ok: live || r.status == "completed",
+        }
+        if at.get_cloned(id) is .Some(i) { d.all[i] = run } else { at.insert(id, d.all.len()); d.all.push(run) }
+    }
+    // One that is not in the table any more is over.
+    for id in was { let s = short(id); if !told.contains(s) && at.get_cloned(s) is .Some(i) && d.all[i].to == 0 { d.all[i].to = now_ms; d.all[i].ok = false } }
+    d.all = recent(d.all, now_ms)
+    true
+}
+
+/// Those that ran in the last day.
+pub fn recent(all: Vec<Run>, now_ms: i64) -> Vec<Run> {
+    let out = [r.clone() for r in all if r.to == 0 || r.to > now_ms - DAY_MS]
+    if out.len() <= MOST { return out }
+    out.sort_by { a, b => a.from.cmp(b.from) }
+    out.slice(out.len() - MOST, out.len())
+}
+
+/// `bleet __runs <database> <file>`: asks once and writes the day down, for the owner alone.
+pub fn ask(db: str, path: str) -> u8 needs { std.sys.Host, bleet.sys.C } {
+    let now = std.sys.Clock.wall().ns / 1_000_000
+    let d = load(path)
+    if bleet.sys.look(db) is .Some(_) {
+        // T3 and its agents come first.
+        let _ = bleet.sys.C.nice(19)
+        bleet.sys.rest_disk()
+        // After a long time off, or with another database in its place, the day is read again.
+        if d.state != "known" || now / 1000 - d.at_s > 3_600 || d.at_s > now / 1000 + 60 { d = Day {} }
+        let first = d.top == 0
+        let day = std.time.format_rfc3339(std.time.Timestamp { ns: (now - DAY_MS) * 1_000_000 })
+        let cmd = std.sys.command("sqlite3")
+        for a in ["-readonly", "-json", "-cmd", ".timeout 2000", db.clone(), query(d.top, d.open, day[0..19].clone())] { std.sys.arg(mut cmd, a) }
+        cmd.timeout_ns = if first { 120_000_000_000 } else { 15_000_000_000 }
+        let good = if (try std.sys.run_bytes(cmd, 16 << 20)) is .Ok(got) && got.status is .Code(0) { take(mut d, std.text.from_utf8_lossy(got.stdout), now) } else { false }
+        if good { d.state = "known"; d.at_s = now / 1000 } else if now / 1000 - d.at_s > OLD_S { d = Day { state: "unknown", at_s: now / 1000 } }
+    } else { d = Day { at_s: now / 1000 } }
+    if bleet.sys.replace_private(path, std.json.encode(d)) { 0 } else { 1 }
+}
+
+pub fn load(path: str) -> Day needs { std.sys.Fs } { std.json.decode<Day>(bleet.sys.text(path)) catch { _ => Day {} } }
+
+/// One machine's runs, as they are held by an agent.
+pub struct Held { pub state: str, pub queued: u64, pub all: Vec<Run>, at: u64 = 0 }
+
+/// Whether its state or its queue changed after `n`.
+pub fn Held.fresh(h: Held, n: u64) -> bool { h.at > n }
+
+/// Takes in a whole reading or a piece of news. `n` counts on for each run that is new or changed.
+pub fn Held.merge(mut h: Held, state: str, queued: u64, runs: Vec<Run>, now_ms: i64, mut n: u64) {
+    if h.state != state || h.queued != queued { h.state = state.clone(); h.queued = queued; n += 1; h.at = n }
+    if runs.is_empty() { return }
+    let at: Map<str, u64> = Map.new()
+    for i in 0..h.all.len() { at.insert(h.all[i].id.clone(), i) }
+    let news = false
+    for r in runs {
+        let known = at.get_cloned(r.id)
+        if known is .Some(i) && h.all[i].to == r.to && h.all[i].from == r.from && h.all[i].ok == r.ok { continue }
+        n += 1
+        news = true
+        let mine = Run { n, ..r.clone() }
+        if known is .Some(i) { h.all[i] = mine } else { at.insert(r.id.clone(), h.all.len()); h.all.push(mine) }
+    }
+    if news { h.all = recent(h.all, now_ms) }
+}
+
+priv const ROWS: str = "[{\"n\":5,\"id\":\"run:1\",\"thread\":\"t1\",\"project\":\"shop\",\"model\":\"claude-opus-5-6\",\"status\":\"running\",\"a\":1000000,\"b\":null},{\"n\":6,\"id\":\"run:2\",\"thread\":\"t2\",\"project\":\"mail a@example.test\",\"model\":null,\"status\":\"completed\",\"a\":500000,\"b\":900000},{\"n\":7,\"id\":\"run:3\",\"thread\":\"t2\",\"project\":null,\"model\":null,\"status\":\"queued\",\"a\":null,\"b\":null},{\"n\":8,\"id\":\"run:4\",\"thread\":\"t2\",\"project\":null,\"model\":null,\"status\":\"cancelled\",\"a\":null,\"b\":2}]"
+
+test "a day is read once, and then only what is new or still open" {
+    let d = Day {}
+    assert take(mut d, ROWS, 2_000_000)
+    assert d.top == 8 && d.queued == 1 && d.open == ["run:1", "run:3"] && d.all.len() == 2
+    assert d.all[0].to == 0 && d.all[0].project == "shop" && d.all[1].to == 900000 && !std.json.encode(d.all).contains("example")
+    // The open one ended, the queued one began.
+    assert take(mut d, "[{\"n\":5,\"id\":\"run:1\",\"thread\":\"t1\",\"status\":\"failed\",\"a\":1000000,\"b\":2100000},{\"n\":7,\"id\":\"run:3\",\"thread\":\"t2\",\"status\":\"running\",\"a\":2100000,\"b\":null}]", 2_200_000)
+    assert d.all.len() == 3 && d.all[0].to == 2100000 && !d.all[0].ok && d.all[2].to == 0 && d.queued == 0 && d.open == ["run:3"]
+    // T3 deleted it while it ran.
+    assert take(mut d, "", 2_300_000) && d.all[2].to == 2_300_000 && d.open.is_empty()
+    assert take(mut d, "", 2_300_000 + DAY_MS) && d.all.is_empty()
+    assert !take(mut d, "Error: no such column", 1) && !take(mut d, "[{\"x\":1}]", 1)
+    assert is_plain("run:0a-B_1") && !is_plain("x') or 1=1 --") && !is_plain("")
+    assert query(7, ["run:1", "run:3"], "2026-01-01T00:00:00").contains("in ('run:1','run:3')") && query(0, [], "x").contains("in ()")
+}
+
+test "only what changed gets a new number" {
+    let d = Day {}
+    let _ = take(mut d, ROWS, 2_000_000)
+    let h = Held { state: "absent", queued: 0, all: [] }
+    let n: u64 = 100
+    h.merge("known", 1, d.all, 2_000_000, mut n)
+    assert n == 103 && h.all[0].n == 102 && h.all[1].n == 103
+    h.merge("known", 1, d.all, 2_000_000, mut n)
+    assert n == 103
+    let ended = d.all.clone()
+    ended[0].to = 2_000_000
+    h.merge("known", 1, ended, 2_000_001, mut n)
+    assert n == 104 && h.all.len() == 2 && h.all[0].n == 104 && h.all[1].n == 103
+}

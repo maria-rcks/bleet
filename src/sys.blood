@@ -31,6 +31,9 @@ pub shareable extern service C {
     @target(os: "macos") fn mac_disk_policy(kind: i32, scope: i32, policy: i32) -> i32 = "setiopolicy_np";
     @target(os: "linux") fn linux_bell(flags: i32) -> i32 = "inotify_init1";
     @target(os: "linux") fn linux_listen(bell: i32, @ptr path: [u8], what: u32) -> i32 = "inotify_add_watch";
+    @target(os: "macos") fn mac_cores(host: u32, flavor: i32, mut cores: u32, mut at: u64, mut words: u32) -> i32 = "host_processor_info";
+    @target(os: "macos") fn mac_copy(from: u64, @ptr mut out: [u8], n: u64) = "bcopy";
+    @target(os: "macos") fn mac_unmap(at: u64, n: u64) -> i32 = "munmap";
     fn flock(fd: i32, how: i32) -> i32 = "flock";
     fn socketpair(family: i32, kind: i32, protocol: i32, mut fds: std.sys.PipePair) -> i32 = "socketpair";
     fn waitpid(pid: i32, mut status: i32, flags: i32) -> i32 = "waitpid";

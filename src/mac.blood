@@ -5,7 +5,7 @@ namespace bleet.mac
 /// One running program. `pages` are 4 KB each, `ticks` hundredths of a second, as on Linux.
 pub struct Program { pub pid: u64, pub parent: u64, pub name: str, pub ticks: u64, pub pages: u64 }
 
-pub struct Look { pub cores: u64, pub busy: u64, pub total: u64, pub memory_mb: u64, pub used_mb: u64, pub swap_mb: u64, pub swap_used_mb: u64 }
+pub struct Look { pub each: Vec<(u64, u64)>, pub cores: u64, pub busy: u64, pub total: u64, pub memory_mb: u64, pub used_mb: u64, pub swap_mb: u64, pub swap_used_mb: u64 }
 
 const CPU_LOAD: i32 = 3
 const VM_INFO: i32 = 4
@@ -70,6 +70,23 @@ priv fn sysctl(name: [u8], mut out: [u8], mut len: u64) -> i32 needs { bleet.sys
 priv fn host() -> u32 needs { bleet.sys.C } { if std.os.linux() { 0 } else { bleet.sys.C.mac_host() } }
 priv fn statistics(host: u32, flavor: i32, mut out: [u8], mut count: u32) -> i32 needs { bleet.sys.C } { if std.os.linux() { -1 } else { bleet.sys.C.mac_statistics(host, flavor, mut out, mut count) } }
 
+/// Busy and all ticks of each core. The kernel answers with a page of its own, which has to be given back.
+priv fn each() -> Vec<(u64, u64)> needs { bleet.sys.C } {
+    let out: Vec<(u64, u64)> = []
+    if std.os.linux() { return out } else {
+        let n: u32 = 0
+        let at: u64 = 0
+        let words: u32 = 0
+        if bleet.sys.C.mac_cores(host(), 2, mut n, mut at, mut words) != 0 || at == 0 { return out }
+        let b: [u8; 4096] = [0; 4096]
+        let bytes = words.to_u64() * 4
+        if bytes <= 4096 { bleet.sys.C.mac_copy(at, mut b, bytes) }
+        let _ = bleet.sys.C.mac_unmap(at, bytes)
+        for i in 0..std.num.min(n.to_u64(), 256) { if (i + 1) * 16 <= bytes && bytes <= 4096 { out.push(load(b[i * 16..i * 16 + 16])) } }
+        out
+    }
+}
+
 priv fn ask(name: str) -> std.bytes.Bytes needs { bleet.sys.C } {
     let b: [u8; 64] = [0; 64]
     let n: u64 = 64
@@ -91,6 +108,7 @@ pub fn look() -> Look needs { bleet.sys.C } {
     let swap = ask("vm.swapusage")
     let (busy, total) = load(cpu)
     Look {
+        each: each(),
         cores: std.num.max(word(ask("hw.logicalcpu"), 0), 1), busy, total,
         memory_mb: long(ask("hw.memsize"), 0) >> 20, used_mb: used_pages(vm) * page >> 20,
         // total, free, used

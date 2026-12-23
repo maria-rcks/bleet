@@ -3,7 +3,12 @@
 namespace bleet.page
 
 @derive(std.Json)
-struct Page { at: i64, me: str, machines: Vec<Machine>, warnings: Vec<Warning>, cloud: Option<Cloud>, outages: Vec<Outage> }
+struct Page { at: i64, me: str, runs_n: u64, accounts: Option<Accounts>, machines: Vec<Machine>, warnings: Vec<Warning>, cloud: Option<Cloud>, outages: Vec<Outage> }
+
+@derive(std.Json)
+struct Accounts { known: bool, all: Vec<Account> }
+@derive(std.Json)
+struct Account { name: str, left: u64, back: i64, off: bool }
 
 /// What fills one disk. Growth is since the scan before.
 @derive(std.Json)
@@ -30,7 +35,7 @@ struct Vm { name: str, size: str, state: str, mine: bool, born: i64, cores: u64,
 
 @derive(std.Json)
 struct Machine {
-    name: str, down: bool, sleeps: bool, known: bool, heard_at: i64, os: str, up_s: u64, cores: u64, cpu: u64, cpu_jobs: u64, steal: u64,
+    name: str, down: bool, sleeps: bool, known: bool, heard_at: i64, os: str, up_s: u64, cores: u64, loads: Vec<u64>, runs_state: str, queued: u64, cpu: u64, cpu_jobs: u64, steal: u64,
     memory_mb: u64, used_mb: u64, jobs_mb: u64, swap_mb: u64, swap_used_mb: u64, heat: u64,
     disks: Vec<bleet.talk.Disk>, eaters: Vec<bleet.talk.Eater>, agents: Vec<bleet.talk.Eater>, jobs: Vec<Job>, queue: Vec<Waiting>,
     services: Vec<bleet.talk.Service>, others_failed: Vec<str>, system: bleet.health.System, threads_state: str, threads: Vec<Thread>, fills: Vec<Fill>, logins: Vec<Login>, clock_off_s: i64, services_running: u64, services_known: bool, takes: bool, limit_cores: u64, limit_mb: u64, cap_cores: u64,
@@ -66,7 +71,7 @@ fn one(x: bleet.talk.Seen, at: i64, names: Vec<str>) -> Machine {
     // What a silent machine said last still counts from when it said it.
     let heard = at - x.silent_ms.to_i64()
     Machine {
-        name: x.name.clone(), down: x.down, sleeps: x.sleeps, known: x.state is .Some(_), heard_at: heard, os: if s.os == "macos" { "macos" } else { "linux" }, up_s: s.up_s, cores: s.cores, cpu: s.cpu, cpu_jobs: s.cpu_jobs, steal: s.steal,
+        name: x.name.clone(), down: x.down, sleeps: x.sleeps, known: x.state is .Some(_), heard_at: heard, os: if s.os == "macos" { "macos" } else { "linux" }, up_s: s.up_s, cores: s.cores, loads: s.loads.clone(), runs_state: "absent", queued: 0, cpu: s.cpu, cpu_jobs: s.cpu_jobs, steal: s.steal,
         memory_mb: s.memory_mb, used_mb: s.used_mb, jobs_mb: s.jobs_mb, swap_mb: s.swap_mb, swap_used_mb: s.swap_used_mb, heat: s.heat,
         disks: [bleet.talk.Disk { at: disk_name(d.at), total_mb: d.total_mb, free_mb: d.free_mb } for d in s.disks],
         eaters: [eater(e) for e in s.eaters], agents: [eater(e) for e in s.agents],
@@ -114,14 +119,50 @@ fn cloud(all: Vec<bleet.talk.Seen>, at: i64) -> Option<Cloud> {
     .None
 }
 
+/// From the first machine that knows.
+fn accounts(all: Vec<bleet.talk.Seen>) -> Option<Accounts> {
+    let asked = false
+    for x in all {
+        let .Some(s) = x.state else { continue }
+        if s.accounts.state == "absent" { continue }
+        asked = true
+        if s.accounts.state != "known" || x.down { continue }
+        return .Some(Accounts { known: true, all: [Account { name: bleet.talk.plain_words(a.name), left: std.num.min(a.left, 1000), back: a.back_s * 1000, off: a.off } for a in s.accounts.all] })
+    }
+    if asked { .Some(Accounts { known: false, all: [] }) } else { .None }
+}
+
+/// Runs that changed after `since`: machine, run, thread, project, model, start, end or 0, and whether it
+/// ended by itself. A whole day of them would be too much for every two seconds.
+fn runs(peers: Vec<bleet.serve.Peer>, since: u64, n: u64) -> str {
+    let out = "{\"n\":$n,\"runs\":["
+    let first = true
+    for i in 0..peers.len() {
+        let off = peers[i].clock_off_s * 1000
+        for r in peers[i].runs.all {
+            if r.n <= since || !is_id(r.id) || !is_id(r.thread) { continue }
+            if !first { out.push(",") }
+            first = false
+            out.push("[$i,\"${r.id}\",\"${r.thread}\",${std.json.encode(bleet.talk.plain_words(r.project))},${std.json.encode(bleet.talk.plain_name(r.model))},${r.from - off},${if r.to == 0 { r.to } else { r.to - off }},${if r.ok { "1" } else { "0" }}]")
+        }
+    }
+    out.push("]}")
+    out
+}
+
 pub fn state(s: bleet.serve.Serve) -> str {
     let at = s.wall / 1_000_000
     let names = [m.name.clone() for m in s.cfg.machines]
     let machines = [one(x, at, names) for x in s.all()]
+    for i in 0..machines.len() {
+        let h = s.peers[i].runs
+        machines[i].runs_state = if h.state == "known" || h.state == "unknown" { h.state.clone() } else { "absent" }
+        machines[i].queued = h.queued
+    }
     let warnings: Vec<Warning> = []
     for m in machines { for w in warn(m, at) { warnings.push(w.clone()) } }
     if !s.wrong.is_empty() { warnings.push(Warning { kind: "config", machine: s.state.name.clone(), text: "The changed list of machines is wrong, so the old one is used" }) }
-    std.json.encode(Page { at, me: s.state.name.clone(), machines, warnings, cloud: cloud(s.all(), at), outages: [Outage { name: o.name.clone(), from: o.from_s * 1000, to: o.to_s * 1000 } for o in s.outages()] })
+    std.json.encode(Page { at, me: s.state.name.clone(), runs_n: s.runs_n, accounts: accounts(s.all()), machines, warnings, cloud: cloud(s.all(), at), outages: [Outage { name: o.name.clone(), from: o.from_s * 1000, to: o.to_s * 1000 } for o in s.outages()] })
 }
 
 @derive(std.Json)
@@ -201,6 +242,11 @@ pub fn answer(mut s: bleet.serve.Serve, web: bleet.web.Web, q: bleet.web.Query) 
         for x in s.all() { if x.state is .Some(st) { for j in st.jobs { if j.id == id { return json(200, std.json.encode(Shown { text: "${j.line}\n${j.place}" })) } } } }
         return refuse(404, "That job is gone.")
     }
+    if q.path == "/api/runs" {
+        // A number from before our own start is from another count.
+        let since = std.num.parse_u64(q.param("since")) ?? 0
+        return json(200, runs(s.peers, if since > s.runs_n { 0 } else { since }, s.runs_n))
+    }
     if q.path == "/api/folder" || q.path == "/api/login" {
         let id = q.param("id")
         for x in s.all() {
@@ -229,11 +275,19 @@ test "nothing personal passes, whatever a machine says" {
     st.system = bleet.health.System { state: "known", problems: ["/home/someone is odd"] }
     st.threads = bleet.threads.Threads { state: bad.clone(), all: [bleet.threads.Thread { id: "0123456789", project: bad.clone(), model: bad.clone(), title: bad.clone() }] }
     st.fills = [bleet.disk.Fill { at: "/home/someone", kinds: [bleet.disk.Kind { name: "someone", places: 1, mb: 1 }], spots: [bleet.disk.Spot { id: "0123456789", mb: 1, path: "/home/someone/x" }] }]
+    st.accounts = bleet.accounts.Accounts { state: "known", all: [bleet.accounts.Account { name: bad.clone(), left: 5 }] }
     st.logins = bleet.logins.Logins { all: [bleet.logins.Login { id: "0123456789", kind: bad.clone(), expires_s: 5, label: bad.clone() }] }
     st.queue = [bleet.talk.Waiting { from: bad.clone(), what: "x /home/someone someone@example.test", cores: 1, memory_mb: 1, age_ms: 0 }]
-    let m = one(bleet.talk.Seen { name: "box", state: .Some(st) }, 1000, ["box"])
-    let text = std.json.encode(Page { at: 0, me: "box", warnings: warn(m, 0), machines: [m], cloud: .None, outages: [] })
+    let x = bleet.talk.Seen { name: "box", state: .Some(st) }
+    let m = one(x, 1000, ["box"])
+    let text = std.json.encode(Page { runs_n: 0, accounts: accounts([x]), at: 0, me: "box", warnings: warn(m, 0), machines: [m], cloud: .None, outages: [] })
     assert !text.contains("example") && !text.contains("home/someone")  && text.contains("0123456789")
+    let run = bleet.runs.Run { id: "0123456789", thread: "abcdefabcd", project: "a \"b\" someone@example.test", model: bad.clone(), from: 5000, to: 0, n: 7 }
+    let p = bleet.serve.Peer { state: .None, heard: 0, since: 0, clock_off_s: 2, conn: 0, dial_at: 0, runs: bleet.runs.Held { state: "known", queued: 0, all: [run.clone(), bleet.runs.Run { id: bad.clone(), ..run.clone() }] } }
+    let one: Vec<bleet.serve.Peer> = [p]
+    let text = runs(one, 6, 7)
+    assert text == "{\"n\":7,\"runs\":[[0,\"0123456789\",\"abcdefabcd\",\"a \\\"b\\\"\",\"${bleet.talk.plain_name(bad)}\",3000,0,1]]}" && !text.contains("example")
+    assert runs(one, 7, 7) == "{\"n\":7,\"runs\":[]}"
 }
 
 test "a page token opens until it expires, and only for its key" {
