@@ -1,0 +1,2 @@
+namespace bleet.ui
+pub fn page() -> str { "soon" }

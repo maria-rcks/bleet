@@ -1,0 +1,167 @@
+/// Everything the page is ever sent. Text from machines passes only in a form that cannot hold
+/// personal data. Commands and folders are not in it: a click asks for one of them.
+namespace bleet.page
+
+@derive(std.Json)
+struct Page { at: i64, me: str, machines: Vec<Machine>, warnings: Vec<Warning> }
+
+@derive(std.Json)
+struct Machine {
+    name: str, down: bool, sleeps: bool, known: bool, heard_at: i64, os: str, up_s: u64, cores: u64, cpu: u64, cpu_jobs: u64,
+    memory_mb: u64, used_mb: u64, jobs_mb: u64, swap_mb: u64, swap_used_mb: u64, heat: u64,
+    disks: Vec<bleet.talk.Disk>, eaters: Vec<bleet.talk.Eater>, agents: Vec<bleet.talk.Eater>, jobs: Vec<Job>, queue: Vec<Waiting>,
+    services: Vec<bleet.talk.Service>, services_running: u64, services_known: bool, takes: bool, limit_cores: u64, limit_mb: u64, cap_cores: u64,
+}
+
+@derive(std.Json)
+struct Job { id: str, from: str, what: str, state: str, cores: u64, memory_mb: u64, since: i64, cpu: u64, mb: u64, code: u64, why: str }
+
+@derive(std.Json)
+struct Waiting { from: str, what: str, cores: u64, memory_mb: u64, since: i64 }
+
+/// `kind` is down, disk, memory, heat, service or job.
+@derive(std.Json)
+struct Warning { kind: str, machine: str, text: str }
+
+const HOT: u64 = 90
+
+fn is_id(s: str) -> bool { s.len() == 10 && std.bytes.of_str(s).view_of().all({ b => b >= '0' && b <= '9' || b >= 'a' && b <= 'f' }) }
+
+/// Only the reasons the agent itself writes.
+fn reason(s: str) -> str {
+    for start in ["ran out of the ", "its output was cut", "it went down while the job ran"] { if s.starts_with(start) { return s.clone() } }
+    ""
+}
+
+fn eater(e: bleet.talk.Eater) -> bleet.talk.Eater { bleet.talk.Eater { name: bleet.talk.plain_name(e.name), n: e.n, cpu: e.cpu, mb: e.mb } }
+
+/// What a machine's disk may be called.
+fn disk_name(s: str) -> str { if s == "/" { "/" } else { "/${bleet.talk.plain_name(s)}" } }
+
+fn one(x: bleet.talk.Seen, at: i64, names: Vec<str>) -> Machine {
+    let s = x.state ?? bleet.talk.State { name: x.name.clone() }
+    // What a silent machine said last still counts from when it said it.
+    let heard = at - x.silent_ms.to_i64()
+    Machine {
+        name: x.name.clone(), down: x.down, sleeps: x.sleeps, known: x.state is .Some(_), heard_at: heard, os: if s.os == "macos" { "macos" } else { "linux" }, up_s: s.up_s, cores: s.cores, cpu: s.cpu, cpu_jobs: s.cpu_jobs,
+        memory_mb: s.memory_mb, used_mb: s.used_mb, jobs_mb: s.jobs_mb, swap_mb: s.swap_mb, swap_used_mb: s.swap_used_mb, heat: s.heat,
+        disks: [bleet.talk.Disk { at: disk_name(d.at), total_mb: d.total_mb, free_mb: d.free_mb } for d in s.disks],
+        eaters: [eater(e) for e in s.eaters], agents: [eater(e) for e in s.agents],
+        jobs: [Job { id: j.id.clone(), from: known(names, j.from), what: bleet.talk.plain_name(j.what), state: bleet.talk.plain_name(j.state), cores: j.cores, memory_mb: j.memory_mb, since: heard - j.age_ms.to_i64(), cpu: j.cpu, mb: j.mb, code: j.code, why: reason(j.why) } for j in s.jobs if is_id(j.id)],
+        queue: [Waiting { from: known(names, q.from), what: bleet.talk.plain_name(q.what), cores: q.cores, memory_mb: q.memory_mb, since: heard - q.age_ms.to_i64() } for q in s.queue],
+        services: [bleet.talk.Service { name: bleet.talk.plain_name(v.name), state: if v.state == "failed" { "failed" } else { "restarting" } } for v in s.services],
+        services_running: s.services_running, services_known: s.services_known, takes: s.takes, limit_cores: s.limit_cores, limit_mb: s.limit_mb, cap_cores: s.cap_cores,
+    }
+}
+
+fn known(names: Vec<str>, n: str) -> str { if names.contains(n) { n.clone() } else { "" } }
+
+fn warn(m: Machine) -> Vec<Warning> {
+    let out: Vec<Warning> = []
+    if m.down { if !m.sleeps { out.push(Warning { kind: "down", machine: m.name.clone(), text: "" }) }; return out }
+    for d in m.disks { if d.free_mb.saturating_mul(100) < d.total_mb.saturating_mul(7) { out.push(Warning { kind: "disk", machine: m.name.clone(), text: "${d.free_mb / 1024} GB left on ${d.at}" }) } }
+    if m.memory_mb > 0 && m.used_mb.saturating_mul(100) > m.memory_mb.saturating_mul(94) { out.push(Warning { kind: "memory", machine: m.name.clone(), text: "Memory is nearly full" }) }
+    if m.heat >= HOT { out.push(Warning { kind: "heat", machine: m.name.clone(), text: "${m.heat}\u{b0}" }) }
+    for v in m.services { out.push(Warning { kind: "service", machine: m.name.clone(), text: if v.state == "failed" { "${v.name} failed" } else { "${v.name} keeps restarting" } }) }
+    out
+}
+
+pub fn state(s: bleet.serve.Serve) -> str {
+    let at = s.wall / 1_000_000
+    let names = [m.name.clone() for m in s.cfg.machines]
+    let machines = [one(x, at, names) for x in s.all()]
+    let warnings: Vec<Warning> = []
+    for m in machines { for w in warn(m) { warnings.push(w.clone()) } }
+    std.json.encode(Page { at, me: s.state.name.clone(), machines, warnings })
+}
+
+@derive(std.Json)
+struct Past { to: i64, step: i64, points: u64, machines: Vec<Line> }
+/// Thousandths, and nothing where no word came.
+@derive(std.Json)
+struct Line { name: str, cpu: Vec<Option<u64>>, jobs: Vec<Option<u64>>, memory: Vec<Option<u64>>, disk: Vec<Option<u64>> }
+
+priv fn history(s: bleet.serve.Serve, range: str) -> str {
+    let (step, points): (u64, u64) = if range == "week" { (30, 336) } else if range == "day" { (5, 288) } else { (1, 60) }
+    let to = std.num.max(s.wall / 60_000_000_000 - 1, 0).to_u64()
+    // Whole steps, so that the graph does not shiver from one minute to the next.
+    let end = to / step * step
+    let lines: Vec<Line> = []
+    for i in 0..s.cfg.machines.len() {
+        let l = Line { name: s.cfg.machines[i].name.clone(), cpu: [], jobs: [], memory: [], disk: [] }
+        for p in s.history.lines[i].over(end, step, points) {
+            match p {
+                .Some(m) => { l.cpu.push(.Some(m.cpu)); l.jobs.push(.Some(m.jobs)); l.memory.push(.Some(m.memory)); l.disk.push(.Some(m.disk)) },
+                .None => { l.cpu.push(.None); l.jobs.push(.None); l.memory.push(.None); l.disk.push(.None) },
+            }
+        }
+        lines.push(l)
+    }
+    std.json.encode(Past { to: end.to_i64() * 60_000, step: step.to_i64() * 60_000, points, machines: lines })
+}
+
+@derive(std.Json)
+struct Shown { text: str }
+
+priv fn json(status: u64, move body: str) -> bleet.web.Answer { bleet.web.Answer { status, kind: "application/json", body } }
+priv fn refuse(status: u64, why: str) -> bleet.web.Answer { json(status, std.json.encode(bleet.talk.Why { why: why.clone() })) }
+
+const SIGNED_IN_S: i64 = 30 * 86_400
+
+/// A token that says until when it is good. It needs no memory, and a new key ends all of them.
+fn token_for(key: str, until: i64) -> str { "page.$until.${std.enc.hex_str(std.crypto.hmac_sha256(key, "bleet page $until"))}" }
+
+fn token_ok(key: str, token: str, now: i64) -> bool {
+    let p = token.split(".")
+    if key.is_empty() || p.len() != 3 || p[0] != "page" { return false }
+    let until = std.num.parse_i64(p[1]) ?? 0
+    until > now && std.crypto.ct_eq(token_for(key, until), token)
+}
+
+@derive(std.Json)
+struct SignIn { key: str }
+@derive(std.Json)
+struct SignedIn { token: str }
+
+pub fn answer(mut s: bleet.serve.Serve, web: bleet.web.Web, q: bleet.web.Query) -> bleet.web.Answer needs { std.sys.Env, std.sys.Fs } {
+    if q.method == "GET" && q.path == "/" { return bleet.web.Answer { status: 200, kind: "text/html; charset=utf-8", body: bleet.ui.page() } }
+    if !q.path.starts_with("/api/") { return bleet.web.Answer { status: 404, kind: "text/plain", body: "not here\n" } }
+    let key = bleet.sys.text("${bleet.config.folder()}/page-key").trim().clone()
+    let now = s.wall / 1_000_000_000
+    if q.path == "/api/sign-in" && q.method == "POST" {
+        let .Ok(asked) = try std.json.decode_bytes<SignIn>(q.body) else { return refuse(400, "bad request") }
+        if key.len() < 16 || !std.crypto.ct_eq(key, asked.key.trim()) { return refuse(401, "That key is not right.") }
+        return json(200, std.json.encode(SignedIn { token: token_for(key, now + SIGNED_IN_S) }))
+    }
+    let given = q.only("authorization") ?? ""
+    let signed = given.starts_with("Bearer ") && token_ok(key, given[7..given.len()], now)
+    if !signed && !bleet.web.is_trusted(s.cfg.trusted, s.cfg.trusted_hosts, q) { return refuse(401, "signed out") }
+    if q.method != "GET" { return refuse(405, "only GET") }
+    if q.path == "/api/state" { return json(200, state(s)) }
+    if q.path == "/api/history" { return json(200, history(s, q.param("range"))) }
+    if q.path == "/api/events" { return bleet.web.Answer { status: 200, kind: "text/event-stream", body: "data: ${state(s)}\n\n", stream: true } }
+    if q.path == "/api/job" {
+        let id = q.param("id")
+        for x in s.all() { if x.state is .Some(st) { for j in st.jobs { if j.id == id { return json(200, std.json.encode(Shown { text: "${j.line}\n${j.place}" })) } } } }
+        return refuse(404, "That job is gone.")
+    }
+    refuse(404, "not here")
+}
+
+test "nothing personal passes, whatever a machine says" {
+    let bad = "someone@example.test"
+    let st = bleet.talk.State { name: bad.clone(), os: bad.clone(), cores: 1 }
+    st.eaters = [bleet.talk.Eater { name: "/home/someone/x", n: 1, cpu: 1, mb: 1 }]
+    st.disks = [bleet.talk.Disk { at: "/home/someone", total_mb: 100, free_mb: 1 }]
+    st.services = [bleet.talk.Service { name: "sync someone", state: bad.clone() }]
+    st.jobs = [bleet.talk.Job { id: "0123456789", from: bad.clone(), what: "/home/someone/run", state: "running", cores: 1, memory_mb: 1, why: bad.clone(), line: bad.clone(), place: "/home/someone" }, bleet.talk.Job { id: bad.clone(), from: "", what: "", state: "", cores: 1, memory_mb: 1 }]
+    st.queue = [bleet.talk.Waiting { from: bad.clone(), what: "x --user someone", cores: 1, memory_mb: 1, age_ms: 0 }]
+    let m = one(bleet.talk.Seen { name: "box", state: .Some(st) }, 1000, ["box"])
+    let text = std.json.encode(Page { at: 0, me: "box", warnings: warn(m), machines: [m] })
+    assert !text.contains("example") && !text.contains("home/someone") && !text.contains("user someone") && text.contains("0123456789")
+}
+
+test "a page token opens until it expires, and only for its key" {
+    let t = token_for("0123456789abcdef", 100)
+    assert token_ok("0123456789abcdef", t, 99) && !token_ok("0123456789abcdef", t, 100) && !token_ok("another", t, 1) && !token_ok("", token_for("", 100), 1)
+}

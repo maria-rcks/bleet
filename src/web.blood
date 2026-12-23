@@ -1,0 +1,200 @@
+/// A small HTTP/1.1 server for the page: one request per connection, and a stream of news.
+namespace bleet.web
+
+pub struct Header { pub name: str, pub value: str }
+pub struct Query { pub method: str, pub path: str, pub query: str, pub headers: Vec<Header>, pub body: std.bytes.Bytes, pub peer: str }
+pub struct Answer { pub status: u64, pub kind: str, pub body: str, pub stream: bool = false }
+
+@derive(Copy)
+pub struct Change { pub fd: i32, pub token: u64, pub writing: bool, pub gone: bool }
+
+priv struct Http { fd: i32, gen: u64, rx: std.bytes.Bytes, tx: std.bytes.Bytes, at: u64, stream: bool, writing: bool, last: bool, asked: bool, moved: u64, peer: str }
+
+pub struct Web { priv all: Vec<Http>, priv told: u64 }
+
+const HEAD_MAX: u64 = 16384
+const BODY_MAX: u64 = 4096
+const NEWS_MS: u64 = 2_000
+const MOST: u64 = 64
+
+pub fn Web.empty() -> Web { Web { all: [], told: 0 } }
+pub fn Web.new(_cfg: bleet.config.Config) -> Web { Web.empty() }
+
+priv fn token(slot: u64, gen: u64) -> u64 { (1 << 31) + slot + (gen & 0xff_ffff) * (1 << 32) }
+
+/// The address at the other end, or empty when the kernel does not tell.
+priv fn peer_of(fd: i32) -> str needs { bleet.sys.C } {
+    let b: [u8; 128] = [0; 128]
+    let n: u32 = 128
+    if bleet.sys.C.getpeername(fd, mut b, mut n) != 0 { return "" }
+    // macOS keeps a length in the first byte, and the family in the second.
+    let family = if std.os.linux() { b[0] } else { b[1] }
+    if family == 2 { return std.sys.Ipv4Addr.from_octets([b[4], b[5], b[6], b[7]]).text() }
+    if family != 10 && family != 30 { return "" }
+    let o: [u8; 16] = [0; 16]
+    for i in 0..16 { o[i] = b[8 + i] }
+    if o[0] == 0xfe { return "" }
+    std.sys.Ipv6Addr.from_octets(o).text()
+}
+
+pub fn Web.add(mut w: Web, fd: i32, now: u64) -> Option<u64> needs { bleet.sys.C } {
+    let slot = w.all.len()
+    for i in 0..w.all.len() { if w.all[i].fd < 0 { slot = i; break } }
+    if slot >= MOST { return .None }
+    let gen = if slot < w.all.len() { w.all[slot].gen + 1 } else { 1 }
+    let h = Http { fd, gen, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), at: 0, stream: false, writing: false, last: false, asked: false, moved: now, peer: peer_of(fd) }
+    if slot < w.all.len() { w.all[slot] = h } else { w.all.push(h) }
+    .Some(token(slot, gen))
+}
+
+priv fn Web.slot(w: Web, t: u64) -> Option<u64> {
+    let i = t & 0x7fff_ffff
+    if i < w.all.len() && w.all[i].fd >= 0 && (w.all[i].gen & 0xff_ffff) == t >> 32 { .Some(i) } else { .None }
+}
+
+pub fn Web.read(mut w: Web, t: u64, now: u64) -> Option<Query> needs { bleet.sys.C } {
+    let .Some(i) = w.slot(t) else { return .None }
+    let b: [u8; 8192] = [0; 8192]
+    let n: i64 = try { bleet.sys.C.recv(w.all[i].fd, mut b, bleet.sys.NONBLOCK)? } catch { e => if bleet.sys.is_later(e) { -1 } else { 0 } }
+    if n < 0 { return .None }
+    if n == 0 { w.all[i].last = true; w.all[i].tx.clear(); w.all[i].at = 0; return .None }
+    if w.all[i].asked { return .None }
+    w.all[i].moved = now
+    w.all[i].rx.push_bytes(b[0..n.to_u64()])
+    match parse(w.all[i].rx, w.all[i].peer) {
+        .Whole { q } => { w.all[i].asked = true; .Some(q) },
+        .More => .None,
+        .Bad => { w.all[i].asked = true; w.reply(t, Answer { status: 400, kind: "text/plain", body: "bad request\n" }); .None },
+    }
+}
+
+priv enum Parsed { Whole { q: Query }, More, Bad }
+
+fn parse(d: [u8], peer: str) -> Parsed {
+    let end = std.bytes.find(d, 0, d.len, "\r\n\r\n")
+    if end >= d.len { return if d.len > HEAD_MAX { .Bad } else { .More } }
+    if end > HEAD_MAX { return .Bad }
+    let head = std.text.from_utf8_slice(d[0..end]) catch { _ => return .Bad }
+    let lines = head.split("\r\n")
+    let first = lines[0].split(" ")
+    if first.len() != 3 || !first[2].starts_with("HTTP/1.") || !first[1].starts_with("/") { return .Bad }
+    let headers: Vec<Header> = []
+    let length: u64 = 0
+    for i in 1..lines.len() {
+        let l = lines[i].clone()
+        let c = std.bytes.find_byte(l, 0, l.len(), ':')
+        if c == 0 || c >= l.len() || headers.len() >= 100 { return .Bad }
+        let value: str = l[c + 1..l.len()].clone()
+        let h = Header { name: std.text.ascii_lower_str(l[0..c].clone()).clone(), value: value.trim().clone() }
+        if h.name == "transfer-encoding" { return .Bad }
+        if h.name == "content-length" { length = std.num.parse_u64(h.value) catch { _ => return .Bad } }
+        headers.push(h)
+    }
+    if length > BODY_MAX { return .Bad }
+    if d.len < end + 4 + length { return .More }
+    let q = std.bytes.find_byte(first[1], 0, first[1].len(), '?')
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(d[end + 4..end + 4 + length])
+    .Whole { q: Query { method: first[0].clone(), path: first[1][0..q].clone(), query: if q < first[1].len() { first[1][q + 1..first[1].len()].clone() } else { "" }, headers, body, peer: peer.clone() } }
+}
+
+/// A header that is there exactly once.
+pub fn Query.only(q: Query, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for h in q.headers { if h.name == name { if found is .Some(_) { return .None }; found = .Some(h.value.clone()) } }
+    found
+}
+
+/// A plain value from the query string: letters, digits and dashes.
+pub fn Query.param(q: Query, key: str) -> str {
+    for part in q.query.split("&") {
+        if !part.starts_with("$key=") { continue }
+        let v = part[key.len() + 1..part.len()].clone()
+        for b in std.bytes.of_str(v) { if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-') { return "" } }
+        return v
+    }
+    ""
+}
+
+const REASON: str = "OK"
+
+pub fn Web.reply(mut w: Web, t: u64, a: Answer) {
+    let .Some(i) = w.slot(t) else { return }
+    let out = "HTTP/1.1 ${a.status} $REASON\r\nContent-Type: ${a.kind}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n"
+    if !a.stream { out.push("Content-Length: ${a.body.len()}\r\n") }
+    out.push("\r\n")
+    w.all[i].tx.push_str(out)
+    w.all[i].tx.push_str(a.body)
+    w.all[i].stream = a.stream
+}
+
+pub fn Web.wants_news(w: Web, now: u64) -> bool { now - w.told >= NEWS_MS && w.all.any({ h => h.fd >= 0 && h.stream }) }
+
+pub fn Web.news(mut w: Web, text: str, now: u64) {
+    w.told = now
+    for h in mut w.all {
+        // A reader that lags skips news instead of piling it up.
+        if h.fd >= 0 && h.stream && h.tx.len() == h.at { h.tx.push_str("data: "); h.tx.push_str(text); h.tx.push_str("\n\n") }
+    }
+}
+
+/// Sends what waits. Tells which connections ended, or want to hear when they can take more.
+pub fn Web.flush(mut w: Web, now: u64) -> Vec<Change> needs { bleet.sys.C } {
+    let out: Vec<Change> = []
+    for i in 0..w.all.len() {
+        if w.all[i].fd < 0 { continue }
+        while w.all[i].at < w.all[i].tx.len() {
+            let from = w.all[i].at
+            let n: i64 = try { bleet.sys.C.send(w.all[i].fd, w.all[i].tx.view_of()[from..w.all[i].tx.len()], bleet.sys.NONBLOCK | bleet.sys.NOSIGNAL)? } catch { e => if bleet.sys.is_later(e) { -1 } else { 0 } }
+            if n == 0 { w.all[i].last = true; w.all[i].at = w.all[i].tx.len(); break }
+            if n < 0 { break }
+            w.all[i].at = from + n.to_u64()
+            w.all[i].moved = now
+        }
+        let empty = w.all[i].at == w.all[i].tx.len()
+        if empty { w.all[i].tx.clear(); w.all[i].at = 0 }
+        let t = token(i, w.all[i].gen)
+        let stuck = now - w.all[i].moved > 30_000 && (!w.all[i].stream || !empty)
+        if w.all[i].last && empty || w.all[i].asked && !w.all[i].stream && empty || stuck {
+            out.push(Change { fd: w.all[i].fd, token: t, writing: false, gone: true })
+            w.all[i].fd = -1
+            w.all[i].stream = false
+            w.all[i].rx = std.bytes.Bytes.new()
+            w.all[i].tx = std.bytes.Bytes.new()
+            continue
+        }
+        if w.all[i].writing == empty { w.all[i].writing = !empty; out.push(Change { fd: w.all[i].fd, token: t, writing: !empty, gone: false }) }
+    }
+    out
+}
+
+/// Whether this request may go without a key. The address alone is not enough: any open website can
+/// make the browser on that device ask. Only our own page can send the header, a name the owner
+/// listed must be in the address bar, and an origin must be that same name.
+pub fn is_trusted(addresses: Vec<str>, hosts: Vec<str>, q: Query) -> bool {
+    if q.peer.is_empty() || !addresses.contains(q.peer) || q.only("x-bleet") != .Some("page") { return false }
+    let .Some(said) = q.only("host") else { return false }
+    let host = std.text.ascii_lower_str(said)
+    if host.is_empty() || !hosts.any({ h => std.text.ascii_lower_str(h) == host }) { return false }
+    for h in q.headers { if h.name == "origin" { let o = std.text.ascii_lower_str(h.value); if o != "http://$host" && o != "https://$host" { return false } } }
+    true
+}
+
+priv fn asks(peer: str, head: str) -> bool {
+    match parse("GET /api/state HTTP/1.1\r\n$head\r\n\r\n", peer) { .Whole { q } => is_trusted(["100.64.0.7"], ["box:7118"], q), _ => false }
+}
+
+test "only the page itself, on a listed device and under a listed name, goes without a key" {
+    assert asks("100.64.0.7", "Host: BOX:7118\r\nX-Bleet: page")
+    assert asks("100.64.0.7", "Host: box:7118\r\nX-Bleet: page\r\nOrigin: http://box:7118")
+    for bad in ["Host: box:7118", "X-Bleet: page", "Host: evil.test\r\nX-Bleet: page", "Host: box:7118\r\nHost: evil.test\r\nX-Bleet: page", "Host: box:7118\r\nX-Bleet: page\r\nOrigin: http://evil.test", "Host: box:7118\r\nX-Bleet: page\r\nOrigin: null"] { assert !asks("100.64.0.7", bad) }
+    assert !asks("100.64.0.8", "Host: box:7118\r\nX-Bleet: page") && !asks("", "Host: box:7118\r\nX-Bleet: page")
+}
+
+test "a request in pieces waits, and nonsense is refused without a trap" {
+    let whole = "POST /a?range=day&x=%00 HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\nabc"
+    for n in 0..whole.len() { assert parse(whole[0..n], "") is .More }
+    let .Whole { q } = parse(whole, "") else { assert false; return }
+    assert q.path == "/a" && q.param("range") == "day" && q.param("x") == "" && q.body.to_str()? == "abc"
+    for bad in ["\r\n\r\n", "GET\r\n\r\n", "GET x HTTP/1.1\r\n\r\n", "GET / HTTP/1.1\r\n:\r\n\r\n", "GET / HTTP/1.1\r\nContent-Length: 99999999999999999999999\r\n\r\n", "GET / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n", "\u{e9} / HTTP/1.1\r\n\u{e9}\r\n\r\n"] { assert parse(bad, "") is .Bad }
+}

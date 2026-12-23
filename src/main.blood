@@ -1,2 +1,79 @@
+/// One program: the agent on every machine, and the commands that use it.
 namespace bleet
-pub fn main() -> u8 { 0 }
+
+const HELP: str = """
+bleet run [options] -- <command>   run a command on a machine with room
+bleet ps                           jobs on all machines
+bleet logs <job>                   what a job has printed, and prints
+bleet stop <job>                   end a job
+bleet serve                        the agent, one per machine
+bleet key                          this machine's public key
+
+run:
+  --cores <n>      cores it may use (default 2)
+  --memory <size>  memory it may use, such as 8g (default 4g)
+  --on <machine>   only there
+  --with <path>    send this too, though it is ignored or looks secret
+  --back <path>    bring this back afterwards; . is every changed file
+  --env <NAME>     pass this variable on
+  --stdin          pass standard input on
+  --again          start over elsewhere if the machine dies
+  --quiet          print only what the command prints
+"""
+
+priv fn usage(why: str) -> bleet.sys.Trouble { bleet.sys.Trouble { why: "$why. See bleet --help" } }
+
+priv fn options(args: Vec<str>) -> bleet.run.Options fails { bleet.sys.Trouble } {
+    let o = bleet.run.Options { cores: 2, memory_mb: 4096, on: "", with: [], back: [], env: [], stdin: false, again: false, quiet: false, argv: [] }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--" { while i < args.len() { o.argv.push(args[i].clone()); i += 1 }; break }
+        if a == "--stdin" { o.stdin = true; continue }
+        if a == "--again" { o.again = true; continue }
+        if a == "--quiet" { o.quiet = true; continue }
+        if !a.starts_with("--") { fail usage("put -- before the command") }
+        let cut = std.bytes.find_byte(a, 0, a.len(), '=')
+        let name = a[0..cut].clone()
+        let value = if cut < a.len() { a[cut + 1..a.len()].clone() } else if i < args.len() { i += 1; args[i - 1].clone() } else { fail usage("$name needs a value") }
+        if name == "--cores" { o.cores = std.num.parse_u64(value) ?? 0; if o.cores == 0 || o.cores > 1024 { fail usage("--cores is a number of cores") } }
+        else if name == "--memory" { o.memory_mb = bleet.run.parse_memory(value) ?? fail usage("--memory is a size such as 8g") }
+        else if name == "--on" { o.on = value }
+        else if name == "--with" { o.with.push(value) }
+        else if name == "--back" { o.back.push(value) }
+        else if name == "--env" { o.env.push(value) }
+        else { fail usage("run has no option $name") }
+    }
+    if o.argv.is_empty() { fail usage("which command?") }
+    o
+}
+
+priv fn go(args: Vec<str>) -> u8 needs { std.sys.Host, bleet.sys.C, std.sys.ProcSys } fails { bleet.sys.Trouble } {
+    let verb = if args.is_empty() { "--help" } else { args[0].clone() }
+    let rest = if args.len() > 1 { args.slice(1, args.len()) } else { [] }
+    if verb == "run" { return bleet.run.run(options(rest)?)? }
+    if verb == "ps" { return bleet.fleet.ps()? }
+    if verb == "logs" || verb == "stop" {
+        if rest.len() != 1 { fail usage("$verb takes one job") }
+        return if verb == "logs" { bleet.fleet.logs(rest[0])? } else { bleet.fleet.stop(rest[0])? }
+    }
+    if verb == "serve" { bleet.serve.run()?; return 0 }
+    if verb == "key" { let _ = try std.sys.Stdio.write_out("${bleet.config.public(bleet.config.secret()?)}\n"); return 0 }
+    if verb == "__keep" && rest.len() == 1 { return bleet.keeper.keep(rest[0]) }
+    if verb == "__enter" { return bleet.keeper.enter(rest) }
+    if verb == "--help" || verb == "help" || verb == "-h" { let _ = try std.sys.Stdio.write_out(HELP); return 0 }
+    fail usage("there is no command $verb")
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { bleet.sys.C, std.sys.ProcSys } {
+        try { go(std.os.args())? } catch { bleet.sys.Trouble { why } => { std.sys.Stdio.eprintln("bleet: $why"); bleet.run.FAILED } }
+    }
+}
+
+test "options are read, and mistakes are named" {
+    let o = options(["--cores", "4", "--memory=8g", "--back", "dist", "--", "make", "--cores", "9"])?
+    assert o.cores == 4 && o.memory_mb == 8192 && o.back == ["dist"] && o.argv == ["make", "--cores", "9"]
+    for bad in ["--cores x -- a", "make", "--cores", "--nope 1 -- a", "--"] { assert (try options(bad.split(" "))) is .Err(_) }
+}

@@ -1,0 +1,454 @@
+/// Which files a job needs, and how a folder on another machine is made equal to this one.
+namespace bleet.files
+
+@derive(Copy, Eq, Show)
+pub enum Kind { File, Program, Link }
+
+/// One file as it should be. A link keeps its target in `link` and has no content.
+pub struct Item { pub path: str, pub kind: Kind, pub size: u64, pub hash: [u8; 32], pub link: str = "" }
+
+/// What a folder holds and what was left out of it.
+pub struct Listing { pub items: Vec<Item>, pub secrets: Vec<str>, pub odd: u64, pub bytes: u64 }
+
+const LINK_MAX: u64 = 4096
+
+/// A path that stays inside its folder: relative, in its shortest form, and text without controls.
+pub fn is_inside(path: str) -> bool {
+    if path.is_empty() || path.len() > 4096 { return false }
+    for b in std.bytes.of_str(path) { if b < 32 || b == 127 || b == '\\' { return false } }
+    for part in path.split("/") { if part.is_empty() || part == "." { return false } }
+    bleet.tree.safe(path)
+}
+
+/// Names that usually hold a password, a key or a login. An example file is not one.
+pub fn is_secret(path: str) -> bool {
+    let parts = std.text.ascii_lower_str(path).split("/")
+    let name = parts[parts.len() - 1].clone()
+    for i in 0..parts.len() - 1 { for private in [".ssh", ".aws", ".gnupg", ".kube", ".docker", ".azure", ".gcloud"] { if parts[i] == private { return true } } }
+    for end in [".example", ".sample", ".template", ".dist", ".pub"] { if name.ends_with(end) { return false } }
+    if name == ".env" || name.starts_with(".env.") || name.ends_with(".env") || name == ".envrc" || name == ".dev.vars" { return true }
+    for start in ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "service-account", "client_secret"] { if name.starts_with(start) { return true } }
+    for end in [".pem", ".key", ".p12", ".pfx", ".keystore", ".jks", ".kdbx", ".p8", ".mobileprovision", ".tfstate", ".tfvars"] { if name.ends_with(end) { return true } }
+    for whole in [".npmrc", ".netrc", "_netrc", ".pypirc", ".pgpass", ".git-credentials", ".htpasswd", "credentials", "credentials.json", "auth.json", "secrets.json", "secrets.yaml", "secrets.yml", "secrets.toml", ".vault-token", "kubeconfig"] { if name == whole { return true } }
+    false
+}
+
+/// The folder a command belongs to: the top of its git checkout, or the folder itself.
+pub fn root_of(cwd: str) -> str needs { bleet.sys.C } {
+    let at = cwd.clone()
+    loop {
+        if bleet.sys.look("$at/.git") is .Some(_) { return at }
+        let up = std.path.parent(at) ?? ""
+        if up.is_empty() || up == at || up == "/" { return cwd.clone() }
+        at = up
+    }
+}
+
+/// Every path git would show, or every path no ignore file names.
+priv fn paths(root: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process, bleet.sys.C } fails { bleet.sys.Trouble } {
+    if bleet.sys.look("$root/.git") is .Some(_) {
+        let cmd = std.sys.command("git")
+        for a in ["-C", root.clone(), "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--deduplicate"] { std.sys.arg(mut cmd, a) }
+        let got = std.sys.run_bytes(cmd, 256 << 20) catch { std.sys.IoError { .. } => fail bleet.sys.Trouble { why: "cannot run git" } }
+        if !(got.status is .Code(0)) || got.truncated { fail bleet.sys.Trouble { why: "git cannot list this folder" } }
+        let raw = std.bytes.Bytes.new()
+        raw.push_bytes(got.stdout)
+        let names = bleet.tree.Names.split(move raw)
+        let out: Vec<str> = []
+        for i in 0..names.at.len() {
+            let n = names.get(i)
+            // A checkout inside this one is listed as a folder.
+            out.push(std.text.from_utf8_lossy(if n.len > 1 && n[n.len - 1] == '/' { n[0..n.len - 1] } else { n }))
+        }
+        return out
+    }
+    walked(root, false)
+}
+
+/// Every file below `root` that no ignore file inside it names; with `all`, the ignored ones too.
+pub fn walked(root: str, all: bool) -> Vec<str> needs { std.sys.Fs } {
+    let o = walk.Options.new([root.clone()])
+    o.hidden = true
+    o.no_ignore = all
+    o.gitignore = .Always
+    o.sorted = false
+    o.ignore.no_ignore_parent = true
+    o.ignore.no_ignore_global = true
+    o.ignore.no_ignore_dot = true
+    let w = walk.Walk.new(o)
+    let out: Vec<str> = []
+    while w.next() is .Some(e) { if e.kind != .Dir { out.push(e.rel.clone()) } }
+    out
+}
+
+/// Reads the folder. `with` names paths that go although they are ignored or look like secrets.
+pub fn list(root: str, with: Vec<str>, mut memory: Memory) -> Listing needs { std.sys.Fs, std.sys.Process, std.sys.Clock, bleet.sys.C } fails { bleet.sys.Trouble } {
+    let out = Listing { items: [], secrets: [], odd: 0, bytes: 0 }
+    let skip = walk.Ignore.empty()
+    let own = bleet.sys.text("$root/.bleetignore")
+    if !own.is_empty() { skip.add(own, "") }
+    let seen: Set<str> = Set.new()
+    let all = paths(root)?
+    let asked = all.len()
+    for w in with {
+        let rel = w.trim()
+        let .Some(st) = bleet.sys.look("$root/$rel") else { fail bleet.sys.Trouble { why: "--with $rel: there is no such file" } }
+        if st.kind == .Dir { for p in walked("$root/$rel", true) { all.push("$rel/$p") } } else { all.push(rel.clone()) }
+    }
+    for i in 0..all.len() {
+        let path = all[i].clone()
+        if !is_inside(path) || path.contains("\u{fffd}") { out.odd += 1; continue }
+        let named = i >= asked
+        if !named && skip.ignored(path, .File) { continue }
+        if !named && is_secret(path) {
+            if bleet.sys.look("$root/$path") is .Some(_) && !with.contains(path) { out.secrets.push(path.clone()) }
+            continue
+        }
+        if !seen.insert(path.clone()) { continue }
+        let .Some(st) = bleet.sys.look("$root/$path") else { continue }
+        // A checkout inside this one: git names only its folder.
+        if st.kind == .Dir {
+            for p in walked("$root/$path", false) { if is_inside(p) && !is_secret(p) { all.push("$path/$p") } }
+            continue
+        }
+        if item(root, path, st, mut memory) is .Some(it) { out.bytes += it.size; out.items.push(it) } else { out.odd += 1 }
+    }
+    out
+}
+
+/// One file as it is now, or `.None` for what cannot be sent: a socket, a device, an unreadable file.
+pub fn item(root: str, path: str, st: std.sys.Stat, mut memory: Memory) -> Option<Item> needs { std.sys.Fs, std.sys.Clock, bleet.sys.C } {
+    if st.kind == .Symlink {
+        let to = std.sys.Fs.read_link("$root/$path") catch { _ => return .None }
+        if to.len() > LINK_MAX { return .None }
+        return .Some(Item { path: path.clone(), kind: .Link, size: 0, hash: std.hash.blake3(to), link: to })
+    }
+    if st.kind != .File { return .None }
+    let kind: Kind = if (st.mode & 0o111) != 0 { .Program } else { .File }
+    if memory.recall(path, st) is .Some(hash) { return .Some(Item { path: path.clone(), kind, size: st.len, hash }) }
+    let .Some(hash) = hash_of("$root/$path") else { return .None }
+    if std.sys.Clock.wall().ns - st.changed.ns > SETTLED_NS { memory.note(path, st, hash) }
+    .Some(Item { path: path.clone(), kind, size: st.len, hash })
+}
+
+pub fn hash_of(path: str) -> Option<[u8; 32]> needs { bleet.sys.C } {
+    let fd = bleet.sys.C.open(bleet.sys.cpath(path), std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { _ => return .None }
+    defer { let _ = bleet.sys.C.close(fd) }
+    let h = std.hash.Blake3.new()
+    let b = std.bytes.Bytes.zeroed(1 << 20)
+    loop {
+        let n = bleet.sys.C.read(fd, mut b.slice_mut(0, 1 << 20)) catch { _ => return .None }
+        if n == 0 { return .Some(h.finish()) }
+        h.update(b.view_of()[0..n.to_u64()])
+    }
+}
+
+/// Hashes of files that have not changed since they were read: same size, times, inode.
+pub struct Memory { priv of: Map<str, Known>, pub changed: bool }
+
+@derive(Copy)
+priv struct Known { size: u64, mtime: u64, ctime: u64, inode: u64, hash: [u8; 32] }
+
+priv fn stamp(ns: i64) -> u64 { if ns < 0 { 0 } else { ns.to_u64() } }
+
+pub fn Memory.new() -> Memory { Memory { of: Map.new(), changed: false } }
+pub fn Memory.len(m: Memory) -> u64 { m.of.len() }
+
+pub fn Memory.recall(m: Memory, path: str, st: std.sys.Stat) -> Option<[u8; 32]> {
+    let .Some(k) = m.of.get_view(path) else { return .None }
+    if k.size == st.len && k.mtime == stamp(st.modified.ns) && k.ctime == stamp(st.changed.ns) && k.inode == st.inode { .Some(k.hash) } else { .None }
+}
+
+/// Two changes within one tick of the file system's clock look the same, so what is younger than
+/// this is not remembered.
+const SETTLED_NS: i64 = 2_000_000_000
+
+pub fn Memory.note(mut m: Memory, path: str, st: std.sys.Stat, hash: [u8; 32]) {
+    m.of.insert(path.clone(), Known { size: st.len, mtime: stamp(st.modified.ns), ctime: stamp(st.changed.ns), inode: st.inode, hash })
+    m.changed = true
+}
+
+pub fn Memory.drop(mut m: Memory, path: str) { if m.of.remove(path) is .Some(_) { m.changed = true } }
+pub fn Memory.paths(m: Memory) -> Vec<str> { m.of.keys() }
+
+/// Reads what `save` wrote. A damaged file is an empty memory: it only saves work.
+pub fn Memory.load(path: str) -> Memory needs { std.sys.Fs } {
+    let m = Memory.new()
+    let raw = std.sys.Fs.read(path) catch { _ => return m }
+    let r = std.bytes.Reader.new(raw)
+    loop {
+        let .Some(size) = r.u64_le() else { break }
+        let .Some(mtime) = r.u64_le() else { break }
+        let .Some(ctime) = r.u64_le() else { break }
+        let .Some(inode) = r.u64_le() else { break }
+        if r.remaining() < 36 { break }
+        let hash: [u8; 32] = [0; 32]
+        for i in 0..32 { hash[i] = r.u8() ?? 0 }
+        let n = r.u32_le() ?? 0
+        let .Some(name) = word(mut r, n.to_u64()) else { break }
+        m.of.insert(name, Known { size, mtime, ctime, inode, hash })
+    }
+    m
+}
+
+pub fn Memory.save(mut m: Memory, path: str) needs { std.sys.Fs } {
+    let b = std.bytes.Bytes.new()
+    m.of.for_each({ k, v =>
+        b.push_u64_le(v.size)
+        b.push_u64_le(v.mtime)
+        b.push_u64_le(v.ctime)
+        b.push_u64_le(v.inode)
+        b.push_bytes(v.hash)
+        b.push_u32_le(k.len().to_u32())
+        b.push_str(k)
+    })
+    let beside = "$path.new"
+    let done = try { std.sys.Fs.write(beside, b.into_vec())?; std.sys.Fs.rename(beside, path)? }
+    if done is .Ok(_) { m.changed = false }
+}
+
+/// The list as it travels.
+pub fn pack(items: Vec<Item>) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for it in items {
+        b.push_byte(match it.kind { .File => 0, .Program => 1, .Link => 2 })
+        b.push_u64_le(it.size)
+        b.push_bytes(it.hash)
+        b.push_u16_le(it.path.len().to_u16())
+        b.push_str(it.path)
+        b.push_u16_le(it.link.len().to_u16())
+        b.push_str(it.link)
+    }
+    b
+}
+
+priv fn word(mut r: std.bytes.Reader, n: u64) -> Option<str> {
+    let .Some(d) = r.take(n) else { return .None }
+    let t = std.text.from_utf8_slice(d) catch { _ => return .None }
+    .Some(t)
+}
+
+/// Reads a list from another machine. One path that would leave the folder spoils all of it.
+pub fn unpack(d: [u8]) -> Option<Vec<Item>> {
+    let out: Vec<Item> = []
+    let r = std.bytes.Reader.new(d)
+    let total: u64 = 0
+    while r.remaining() > 0 {
+        let .Some(k) = r.u8() else { return .None }
+        let .Some(size) = r.u64_le() else { return .None }
+        let hash: [u8; 32] = [0; 32]
+        for i in 0..32 { hash[i] = r.u8() ?? return .None }
+        let .Some(n) = r.u16_le() else { return .None }
+        let .Some(path) = word(mut r, n.to_u64()) else { return .None }
+        let .Some(l) = r.u16_le() else { return .None }
+        let .Some(link) = word(mut r, l.to_u64()) else { return .None }
+        let kind: Kind = if k == 0 { .File } else if k == 1 { .Program } else if k == 2 { .Link } else { return .None }
+        if !is_inside(path) || kind == .Link && (link.is_empty() || size != 0) || size > 1 << 40 { return .None }
+        total += size
+        if total > 1 << 42 { return .None }
+        out.push(Item { path, kind, size, hash, link })
+    }
+    .Some(out)
+}
+
+/// Whether every folder above `path` is a real one, not a link that leads elsewhere.
+pub fn is_reached_plainly(root: str, path: str) -> bool needs { bleet.sys.C } {
+    let at = root.clone()
+    let parts = path.split("/")
+    for i in 0..parts.len() - 1 {
+        at.push("/")
+        at.push(parts[i])
+        if bleet.sys.look(at) is .Some(st) && st.kind != .Dir { return false }
+    }
+    true
+}
+
+/// Makes way for a file: real folders above it, and nothing in its place.
+pub fn clear_way(root: str, path: str) needs { std.sys.Fs, bleet.sys.C } fails { std.sys.IoError } {
+    let at = root.clone()
+    let parts = path.split("/")
+    for i in 0..parts.len() - 1 {
+        at.push("/")
+        at.push(parts[i])
+        match bleet.sys.look(at) {
+            .Some(st) => if st.kind != .Dir { std.sys.Fs.remove(at)?; std.sys.Fs.make_dir_all(at)? },
+            .None => std.sys.Fs.make_dir_all(at)?,
+        }
+    }
+    let whole = "$root/$path"
+    if bleet.sys.look(whole) is .Some(st) { if st.kind == .Dir { std.sys.Fs.remove_tree(whole)? } else { std.sys.Fs.remove(whole)? } }
+}
+
+/// Contents that go out one after another, in the order the other side asked for them.
+pub struct Sender {
+    priv root: str, priv items: Vec<Item>, priv want: Vec<u32>, priv next: u64, priv fd: i32, priv left: u64,
+    pub sent: u64, pub total: u64,
+}
+
+pub fn Sender.new(root: str, items: Vec<Item>, want: Vec<u32>) -> Sender {
+    let total: u64 = 0
+    let ok: Vec<u32> = []
+    for w in want { if w.to_u64() < items.len() { total += items[w.to_u64()].size; ok.push(w) } }
+    Sender { root: root.clone(), items: items.clone(), want: ok, next: 0, fd: -1, left: 0, sent: 0, total }
+}
+
+pub fn Sender.is_done(s: Sender) -> bool { s.sent == s.total }
+
+pub fn Sender.close(mut s: Sender) needs { bleet.sys.C } { if s.fd >= 0 { let _ = bleet.sys.C.close(s.fd); s.fd = -1 } }
+
+/// Adds up to `max` bytes. A file that shrank or vanished meanwhile is filled up with zeros, and
+/// its hash then shows the difference on the next run.
+pub fn Sender.read(mut s: Sender, max: u64, mut out: std.bytes.Bytes) needs { bleet.sys.C } {
+    let from = out.len()
+    while out.len() - from < max && s.sent < s.total {
+        if s.left == 0 {
+            s.close()
+            let it = s.items[s.want[s.next].to_u64()]
+            s.next += 1
+            s.left = it.size
+            if it.size == 0 { continue }
+            s.fd = bleet.sys.C.open(bleet.sys.cpath("${s.root}/${it.path}"), std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { _ => -1 }
+        }
+        let n = std.num.min(s.left, max - (out.len() - from))
+        let at = out.len()
+        out.resize(at + n, 0)
+        let got: i64 = if s.fd < 0 { 0 } else { bleet.sys.C.read(s.fd, mut out.slice_mut(at, at + n)) catch { _ => 0 } }
+        let took = if got <= 0 { n } else { got.to_u64() }
+        if got <= 0 { s.close() }
+        out.resize(at + took, 0)
+        s.left -= took
+        s.sent += took
+    }
+}
+
+/// The other end of a `Sender`: writes the contents where they belong.
+pub struct Receiver {
+    pub root: str, pub items: Vec<Item>, pub want: Vec<u32>,
+    priv next: u64, priv fd: i32, priv left: u64, priv hash: std.hash.Blake3, pub got: u64, pub total: u64,
+}
+
+pub fn Receiver.new(root: str, items: Vec<Item>, want: Vec<u32>) -> Receiver {
+    let total: u64 = 0
+    for w in want { total += items[w.to_u64()].size }
+    Receiver { root: root.clone(), items: items.clone(), want: want.clone(), next: 0, fd: -1, left: 0, hash: std.hash.Blake3.new(), got: 0, total }
+}
+
+pub fn Receiver.close(mut r: Receiver) needs { bleet.sys.C } { if r.fd >= 0 { let _ = bleet.sys.C.close(r.fd); r.fd = -1 } }
+
+/// Takes bytes in the order they were asked for, and notes each finished file in `memory`.
+pub fn Receiver.write(mut r: Receiver, data: [u8], mut memory: Memory) needs { std.sys.Fs, bleet.sys.C } fails { bleet.sys.Trouble } {
+    let at: u64 = 0
+    loop {
+        // Empty files and links have no bytes to wait for.
+        while r.left == 0 && r.fd < 0 && r.next < r.want.len() { r.begin(mut memory)? }
+        if at == data.len { return }
+        if r.fd < 0 { fail bleet.sys.Trouble { why: "more bytes came than were asked for" } }
+        let n = std.num.min(r.left, data.len - at)
+        bleet.sys.write_all(r.fd, data[at..at + n]) catch { e => fail bleet.sys.Trouble { why: if e.code == std.os.ENOSPC { "the disk is full" } else { "cannot write a file" } } }
+        r.hash.update(data[at..at + n])
+        at += n
+        r.left -= n
+        r.got += n
+        if r.left == 0 { r.finish(mut memory) }
+    }
+}
+
+priv fn Receiver.begin(mut r: Receiver, mut memory: Memory) needs { std.sys.Fs, bleet.sys.C } fails { bleet.sys.Trouble } {
+    let i = r.want[r.next].to_u64()
+    let it = r.items[i].clone()
+    r.next += 1
+    clear_way(r.root, it.path) catch { std.sys.IoError { .. } => fail bleet.sys.Trouble { why: "cannot make a folder; the disk may be full" } }
+    if it.kind == .Link {
+        if bleet.sys.C.symlink(bleet.sys.cpath(it.link), bleet.sys.cpath("${r.root}/${it.path}")) != 0 { fail bleet.sys.Trouble { why: "cannot make a link" } }
+        return
+    }
+    let mode: u32 = if it.kind == .Program { 0o755 } else { 0o644 }
+    r.fd = bleet.sys.C.open(bleet.sys.cpath("${r.root}/${it.path}"), std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, mode) catch { _ => fail bleet.sys.Trouble { why: "cannot write a file; the disk may be full" } }
+    let _ = bleet.sys.C.fchmod(r.fd, mode)
+    r.left = it.size
+    r.hash = std.hash.Blake3.new()
+    if it.size == 0 { r.finish(mut memory) }
+}
+
+priv fn Receiver.finish(mut r: Receiver, mut memory: Memory) needs { bleet.sys.C } {
+    r.close()
+    let it = r.items[r.want[r.next - 1].to_u64()]
+    if bleet.sys.look("${r.root}/${it.path}") is .Some(st) { memory.note(it.path, st, r.hash.finish()) }
+}
+
+/// Whether the file at `it.path` already is `it`.
+pub fn is_there(root: str, it: Item, memory: Memory) -> bool needs { std.sys.Fs, bleet.sys.C } {
+    let .Some(st) = bleet.sys.look("$root/${it.path}") else { return false }
+    if it.kind == .Link { return st.kind == .Symlink && (std.sys.Fs.read_link("$root/${it.path}") ?? "") == it.link }
+    if st.kind != .File || st.len != it.size || ((st.mode & 0o111) != 0) != (it.kind == .Program) { return false }
+    memory.recall(it.path, st) == .Some(it.hash)
+}
+
+test "paths that would leave the folder are refused" {
+    for p in ["a", "a/b.txt", ".github/x", "a..b", "\u{e9}t\u{e9}"] { assert is_inside(p) }
+    for p in ["", "/a", "../a", "a/../b", "a//b", "./a", "a/", ".git/config", "a/.git/x", "a\nb"] { assert !is_inside(p) }
+    let bad = pack([Item { path: "../x", kind: .File, size: 0, hash: [0; 32] }])
+    assert unpack(bad) is .None
+}
+
+test "secrets are known by name, and examples are not secrets" {
+    for p in [".env", "app/.env.local", "x/ID_RSA", "certs/server.pem", ".npmrc", "home/.ssh/config", "prod.env", ".env.production", "terraform.tfstate"] { assert is_secret(p) }
+    for p in [".env.example", "src/env.ts", "keys.ts", "id_rsa.pub", "environment.md", "src/monkey.ts", "package.json"] { assert !is_secret(p) }
+}
+
+test "a list survives its trip, and no cut or changed one stops the reader" {
+    let items: Vec<Item> = [Item { path: "a/b", kind: .Program, size: 7, hash: [3; 32] }, Item { path: "l", kind: .Link, size: 0, hash: [4; 32], link: "a/b" }]
+    let b = pack(items)
+    let .Some(back) = unpack(b) else { assert false; return }
+    assert back.len() == 2 && back[0].path == "a/b" && back[0].kind == .Program && back[0].size == 7 && back[1].link == "a/b"
+    for n: u64 in 1..b.len() { let _ = unpack(b.view_of()[0..n]) }
+    for i: u64 in 0..b.len() {
+        for v: u8 in [0u8, 1, 46, 47, 127, 128, 255] {
+            let c = b.clone()
+            c.clear()
+            c.push_bytes(b.view_of()[0..i])
+            c.push_byte(v)
+            c.push_bytes(b.view_of()[i + 1..b.len()])
+            if unpack(c) is .Some(got) { for it in got { assert is_inside(it.path) } }
+        }
+    }
+}
+
+test "a folder arrives as it left, again after a change, and a link never leads outside" {
+    provide { std.sys.Host, bleet.sys.C } {
+        let t = std.r#test.TempDir.with_prefix("bleet")?
+        defer std.r#test.TempDir.close(move t)?
+        let from = t.join("from")?
+        let to = t.join("to")?
+        std.sys.Fs.make_dir_all("$from/sub/deep")?
+        std.sys.Fs.make_dir_all(to)?
+        std.sys.write_text("$from/a.txt", "one")?
+        std.sys.write_text("$from/sub/deep/b.txt", "")?
+        std.sys.write_text("$from/.gitignore", "built/\n")?
+        std.sys.write_text("$from/.env", "TOKEN=made-up")?
+        std.sys.Fs.make_dir_all("$from/built")?
+        std.sys.write_text("$from/built/x", "ignored")?
+        let here = Memory.new()
+        let there = Memory.new()
+        for round in 0..2 {
+            let l = list(from, [], mut here)?
+            assert l.secrets == [".env"] && l.items.len() == 3
+            let want: Vec<u32> = []
+            for i in 0..l.items.len() { if !is_there(to, l.items[i], there) { want.push(i.to_u32()) } }
+            assert want.len() == if round == 0 { 3 } else { 1 }
+            let s = Sender.new(from, l.items, want)
+            let r = Receiver.new(to, l.items, want)
+            loop {
+                let b = std.bytes.Bytes.new()
+                s.read(2, mut b)
+                r.write(b, mut there)?
+                if s.is_done() { break }
+            }
+            for it in l.items { assert is_there(to, it, there) }
+            assert std.sys.Fs.read_text("$to/a.txt")? == if round == 0 { "one" } else { "three" }
+            std.sys.write_text("$from/a.txt", "three")?
+        }
+        assert bleet.sys.C.symlink(bleet.sys.cpath("/tmp"), bleet.sys.cpath("$to/out")) == 0
+        assert !is_reached_plainly(to, "out/x") && is_reached_plainly(to, "sub/deep/x")
+    }
+}

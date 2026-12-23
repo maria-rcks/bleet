@@ -1,0 +1,143 @@
+// Copied from remote/tree.blood in maria-rcks/bloodtools at c9d0dd5, with the names of this package.
+/// The files to sync, as this side has them now.
+namespace bleet.tree
+
+pub shareable extern service LookSys {
+    fn lstat(@ptr path: [u8], mut st: std.sys.CStat) -> i32 = "lstat";
+    fn readlink(@ptr path: [u8], mut buf: [u8]) -> i64 = "readlink";
+}
+
+pub const DIR: i64 = 0x4000
+pub const LINK: i64 = 0xA000
+pub const FILE: i64 = 0x8000
+
+/// What the record keeps of one path: mode, size, times, inode, device and link target.
+pub struct Look { pub there: bool, pub nums: [i64; 6], pub link: std.bytes.Bytes }
+
+pub fn Look.kind(l: Look) -> i64 { l.nums[0] & 0xF000 }
+
+pub fn Look.none() -> Look { Look { there: false, nums: [0i64; 6], link: std.bytes.Bytes.new() } }
+
+priv fn ns(t: std.os.Timespec) -> i64 { t.sec * 1000000000 + t.nsec }
+
+/// `path` is relative to the repository and ends in a NUL.
+pub fn look(path: [u8]) -> Look needs { LookSys } {
+    let st: std.sys.CStat = std.sys.zero_stat()
+    if LookSys.lstat(path, mut st) != 0 { return Look.none() }
+    let mode: i64 = std.sys.stat_mode(st).to_i64()
+    let link = std.bytes.Bytes.new()
+    if mode & 0xF000 == LINK {
+        link.resize(4096, 0)
+        let n: i64 = LookSys.readlink(path, mut link.slice_mut(0, 4096))
+        link.truncate(if n > 0 { n.to_u64() } else { 0 })
+    }
+    Look {
+        there: true
+        nums: [mode, std.sys.stat_size(st), ns(std.sys.stat_mtime(st)), ns(std.sys.stat_ctime(st)), std.sys.stat_ino(st).to_i64(), std.sys.stat_dev(st).to_i64()]
+        link: move link
+    }
+}
+
+/// Names that each end in a NUL, as git lists them. The list only points into the text.
+pub struct Names { pub text: std.bytes.Bytes, pub at: Vec<Span> }
+
+pub fn Names.get(n: Names, i: u64) -> [u8] from { n } { n.at[i].of(n.text.view_of()) }
+
+/// The name with its NUL, for C.
+pub fn Names.c(n: Names, i: u64) -> [u8] from { n } { n.text.view_of()[n.at[i].from..n.at[i].to + 1] }
+
+pub fn Names.add(mut n: Names, name: [u8]) {
+    let from: u64 = n.text.len()
+    n.text.push_bytes(name)
+    n.text.push_byte(0)
+    n.at.push(Span { from, to: from + name.len })
+}
+
+pub fn Names.empty() -> Names { Names { text: std.bytes.Bytes.new(), at: [] } }
+
+/// Splits text at its NULs, and sorts by bytes.
+pub fn Names.split(move text: std.bytes.Bytes) -> Names {
+    let at: Vec<Span> = []
+    let from: u64 = 0
+    let d: [u8] = text.view_of()
+    while from < d.len {
+        let to: u64 = std.bytes.find_byte(d, from, d.len, 0)
+        if to >= d.len { break }
+        at.push(Span { from, to })
+        from = to + 1
+    }
+    let n = Names { text: move text, at: move at }
+    n.sort()
+    n
+}
+
+pub fn before(a: [u8], b: [u8]) -> i64 {
+    let n: u64 = if a.len < b.len { a.len } else { b.len }
+    for i in 0..n { if a[i] != b[i] { return if a[i] < b[i] { -1 } else { 1 } } }
+    if a.len == b.len { 0 } else if a.len < b.len { -1 } else { 1 }
+}
+
+pub fn Names.sort(mut n: Names) {
+    let ordered: bool = true
+    for i in 1..n.at.len() { if before(n.get(i - 1), n.get(i)) > 0 { ordered = false; break } }
+    if ordered { return }
+    let d: [u8] = n.text.view_of()
+    let order: Vec<Span> = n.at.clone()
+    order.sort_by { a, b => before(a.of(d), b.of(d)).cmp(0) }
+    n.at = move order
+}
+
+/// Where `name` is in the sorted list.
+pub fn Names.find(n: Names, name: [u8]) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = n.at.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        let c: i64 = before(n.get(mid), name)
+        if c == 0 { return .Some(mid) }
+        if c < 0 { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+/// A path that stays inside the repository and out of `.git`.
+pub fn safe(path: [u8]) -> bool {
+    if path.len == 0 || path[0] == '/' { return false }
+    let from: u64 = 0
+    while from <= path.len {
+        let to: u64 = std.bytes.find_byte(path, from, path.len, '/')
+        let part: [u8] = path[from..to]
+        if std.bytes.eq(part, b"..") || std.bytes.eq(part, b".git") { return false }
+        from = to + 1
+    }
+    true
+}
+
+/// Every folder above a sorted list of files, once each and parents first.
+pub fn folders(files: Names) -> Names {
+    let out = Names.empty()
+    for i in 0..files.at.len() {
+        let p: [u8] = files.get(i)
+        let last: [u8] = if i == 0 { b"" } else { files.get(i - 1) }
+        for k in 0..p.len {
+            if p[k] != '/' { continue }
+            if k < last.len && std.bytes.eq(p[..k + 1], last[..k + 1]) { continue }
+            out.add(p[..k])
+        }
+    }
+    out.sort()
+    out
+}
+
+/// `path` as C reads it.
+pub fn c_text(path: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(path.len() + 1)
+    out.push_str(path)
+    out.push_byte(0)
+    out
+}
+
+@derive(Copy)
+pub struct Span { pub from: u64, pub to: u64 }
+
+pub fn Span.of(s: Span, d: [u8]) -> [u8] from { d } { d[s.from..s.to] }

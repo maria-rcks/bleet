@@ -1,0 +1,60 @@
+/// Whether a job fits on this machine, and how far the lid over all jobs opens.
+namespace bleet.room
+
+/// What the decision looks at. Cores are in thousandths, memory in megabytes.
+@derive(Copy)
+pub struct Room {
+    pub cores: u64, pub others: u64, pub limit_cores: u64, pub given_cores: u64,
+    pub memory: u64, pub used: u64, pub jobs_used: u64, pub limit_mb: u64, pub given_mb: u64,
+    pub disk_free: u64, pub min_free: u64, pub wait_memory: u64,
+}
+
+pub enum Verdict { Fits, Later { why: str }, Never { why: str } }
+
+/// Cores still to give, in thousandths.
+pub fn Room.cores_left(r: Room) -> u64 { std.num.min(r.limit_cores.saturating_sub(r.given_cores), r.cores.saturating_sub(r.others).saturating_sub(r.given_cores)) }
+
+/// Memory still to give. What a job asked for and has not touched yet is already spoken for.
+pub fn Room.memory_left(r: Room) -> u64 {
+    let promised = r.given_mb.saturating_sub(r.jobs_used)
+    std.num.min(r.limit_mb.saturating_sub(r.given_mb), r.memory.saturating_sub(r.used).saturating_sub(promised).saturating_sub(r.memory / 20))
+}
+
+pub fn Room.judge(r: Room, cores: u64, memory_mb: u64, bytes_mb: u64) -> Verdict {
+    if cores == 0 || memory_mb == 0 { return .Never { why: "a job needs at least one core and some memory" } }
+    if cores > r.limit_cores / 1000 { return .Never { why: "it gives at most ${r.limit_cores / 1000} cores" } }
+    if memory_mb > r.limit_mb { return .Never { why: "it gives at most ${r.limit_mb / 1024} GB of memory" } }
+    if r.disk_free < r.min_free.saturating_add(bytes_mb) { return .Later { why: "its disk is nearly full" } }
+    if r.wait_memory > 200 { return .Later { why: "it is short of memory" } }
+    if memory_mb > r.memory_left() { return .Later { why: "${r.memory_left() / 1024} GB of memory free" } }
+    if cores * 1000 > r.cores_left() { return .Later { why: "${r.cores_left() / 1000} cores free" } }
+    .Fits
+}
+
+/// Thousandths of a core that all jobs together may use now: what the rest of the machine leaves,
+/// less half a core, and never less than a tenth of the limit, so that no job stands still.
+pub fn Room.lid(r: Room) -> u64 {
+    std.num.clamp(r.cores.saturating_sub(r.others).saturating_sub(500), std.num.max(r.limit_cores / 10, 200), std.num.max(r.limit_cores, 200))
+}
+
+fn example() -> Room {
+    Room { cores: 16000, others: 1000, limit_cores: 12000, given_cores: 0, memory: 32000, used: 4000, jobs_used: 0, limit_mb: 24000, given_mb: 0, disk_free: 100000, min_free: 10000, wait_memory: 0 }
+}
+
+test "the same cores are never given twice, and the owner's work comes first" {
+    let r = example()
+    assert r.judge(8, 8000, 0) is .Fits
+    assert Room { given_cores: 8000, given_mb: 8000, ..r }.judge(8, 8000, 0) is .Later { .. }
+    assert Room { others: 12000, ..r }.judge(8, 8000, 0) is .Later { .. }
+    assert r.judge(13, 1000, 0) is .Never { .. } && r.judge(1, 25000, 0) is .Never { .. } && r.judge(0, 1, 0) is .Never { .. }
+    assert Room { disk_free: 10500, ..r }.judge(1, 100, 600) is .Later { .. }
+    // 20 GB promised and 1 GB of it used: only what is left beyond the promise counts.
+    assert Room { given_mb: 20000, jobs_used: 1000, used: 5000, ..r }.memory_left() == 4000
+}
+
+test "the lid closes as the machine fills up, and never shuts" {
+    let r = example()
+    assert r.lid() == 12000
+    assert Room { others: 10000, ..r }.lid() == 5500
+    assert Room { others: 16000, ..r }.lid() == 1200
+}

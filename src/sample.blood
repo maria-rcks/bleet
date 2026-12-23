@@ -1,0 +1,243 @@
+/// How this machine is doing, read from `/proc`, `/sys` and `systemctl`.
+namespace bleet.sample
+
+pub struct Sampler {
+    priv busy: u64, priv total: u64, priv procs_at: u64,
+    priv procs: Map<u64, u64>,
+    priv eaters: Vec<bleet.talk.Eater>, priv agents: Vec<bleet.talk.Eater>,
+    priv services: Vec<bleet.talk.Service>, priv running: u64, priv known: bool, priv services_at: u64,
+    priv disks: Vec<str>, priv heat_at: str,
+}
+
+const PROCS_MS: u64 = 10_000
+const SERVICES_MS: u64 = 30_000
+/// Clock ticks per second in `/proc`. Linux fixes it at 100 for every program.
+const TICK: u64 = 100
+const AGENTS: [str; 11] = ["claude", "codex", "opencode", "gemini", "cursor-agent", "agy", "pi", "grok", "amp", "aider", "goose"]
+
+pub fn Sampler.new() -> Sampler needs { std.sys.Fs } {
+    Sampler { busy: 0, total: 0, procs_at: 0, procs: Map.new(), eaters: [], agents: [], services: [], running: 0, known: false, services_at: 0, disks: mounts(bleet.sys.text("/proc/self/mounts")), heat_at: heat_file() }
+}
+
+/// The words of a line, however many spaces lie between them.
+pub fn words(line: str) -> Vec<str> { [w.clone() for w in line.replace("\t", " ").split(" ") if !w.is_empty()] }
+
+fn num(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
+
+/// The number behind `key` in a file of `key value` lines.
+pub fn field(text: str, key: str) -> u64 {
+    for line in text.lines() {
+        if !line.starts_with(key) { continue }
+        let w = words(line)
+        if w.len() > 1 && (w[0] == key || w[0] == "$key:") { return num(w[1]) }
+    }
+    0
+}
+
+/// Busy and all ticks since the start, from the first line of `/proc/stat`.
+fn ticks(stat: str) -> (u64, u64) {
+    let lines = stat.lines()
+    if lines.is_empty() { return (0, 0) }
+    let w = words(lines[0])
+    if w.len() < 9 || w[0] != "cpu" { return (0, 0) }
+    let all: u64 = 0
+    for i in 1..9 { all = all.saturating_add(num(w[i])) }
+    (all.saturating_sub(num(w[4])).saturating_sub(num(w[5])), all)
+}
+
+/// `avg10` of the `some` line, in thousandths.
+fn pressure(text: str) -> u64 {
+    for line in text.lines() {
+        if !line.starts_with("some ") { continue }
+        for w in words(line) {
+            if !w.starts_with("avg10=") { continue }
+            let f = std.num.parse_f64(w[6..w.len()].clone()) ?? 0.0
+            return if f > 0.0 && f <= 100.0 { (f * 10.0).to_u64() } else { 0 }
+        }
+    }
+    0
+}
+
+/// One place for every real disk, the shortest path first.
+fn mounts(text: str) -> Vec<str> {
+    let devices: Vec<str> = []
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let w = words(line)
+        if w.len() < 3 || !w[0].starts_with("/dev/") || w[0].starts_with("/dev/loop") || w[1].starts_with("/boot") || w[1].contains("\\") { continue }
+        let seen: Option<u64> = .None
+        for i in 0..devices.len() { if devices[i] == w[0] { seen = .Some(i) } }
+        if seen is .Some(i) { if w[1].len() < out[i].len() { out[i] = w[1].clone() } } else { devices.push(w[0].clone()); out.push(w[1].clone()) }
+    }
+    out
+}
+
+/// A disk's place without the name of whoever owns it.
+fn place(at: str) -> str { if at.starts_with("/home/") { "/home" } else if at == "/" { "/" } else { "/${bleet.talk.plain_name(at)}" } }
+
+priv fn heat_file() -> str needs { std.sys.Fs } {
+    for e in std.sys.Fs.list("/sys/class/hwmon") ?? [] {
+        let dir = "/sys/class/hwmon/${e.name}"
+        let name = bleet.sys.text("$dir/name").trim().clone()
+        if name == "coretemp" || name == "k10temp" || name == "zenpower" || name == "cpu_thermal" { return "$dir/temp1_input" }
+    }
+    for e in std.sys.Fs.list("/sys/class/thermal") ?? [] {
+        let dir = "/sys/class/thermal/${e.name}"
+        if bleet.sys.text("$dir/type").trim() == "x86_pkg_temp" { return "$dir/temp" }
+    }
+    ""
+}
+
+/// Name, parent, processor ticks and pages of one `/proc/<pid>/stat`.
+fn process(stat: str) -> Option<(str, u64, u64, u64)> {
+    let d = std.bytes.of_str(stat)
+    let open = std.bytes.find_byte(d, 0, d.len(), '(')
+    let close = d.len()
+    while close > open && close > 0 && d[close - 1] != ')' { close -= 1 }
+    if open >= d.len() || close <= open + 1 { return .None }
+    let w = words(std.text.from_utf8_lossy(d[close..d.len()]))
+    if w.len() < 22 { return .None }
+    .Some((std.text.from_utf8_lossy(d[open + 1..close - 1]), num(w[1]), num(w[11]).saturating_add(num(w[12])), num(w[21])))
+}
+
+priv struct Seen { name: str, parent: u64, cpu: u64, mb4: u64 }
+
+priv fn Sampler.programs(mut s: Sampler, now: u64) needs { std.sys.Fs } {
+    let ms = now - s.procs_at
+    let first = s.procs_at == 0
+    s.procs_at = now
+    let next: Map<u64, u64> = Map.new()
+    let seen: Map<u64, Seen> = Map.new()
+    for e in std.sys.Fs.list("/proc") ?? [] {
+        let pid = std.num.parse_u64(e.name) ?? continue
+        let .Some(p) = process(bleet.sys.text("/proc/${e.name}/stat")) else { continue }
+        let before = s.procs.get(pid) ?? if first { p.2 } else { 0 }
+        next.insert(pid, p.2)
+        seen.insert(pid, Seen { name: bleet.talk.plain_name(p.0), parent: p.1, cpu: p.2.saturating_sub(before).saturating_mul(1_000_000 / TICK) / std.num.max(ms, 1), mb4: p.3 })
+    }
+    s.procs = move next
+    let by: Map<str, bleet.talk.Eater> = Map.new()
+    let agents: Map<str, bleet.talk.Eater> = Map.new()
+    for pid in seen.keys() {
+        let .Some(p) = seen.get_view(pid) else { continue }
+        add(mut by, p.name, 1, p.cpu, p.mb4)
+        for a in AGENTS {
+            if p.name != a { continue }
+            // One agent is often several processes of the same name.
+            let top = if seen.get_view(p.parent) is .Some(up) { up.name != a } else { true }
+            add(mut agents, a, if top { 1 } else { 0 }, p.cpu, p.mb4)
+        }
+    }
+    let all: Vec<bleet.talk.Eater> = by.values()
+    for x in mut all { x.mb = x.mb / 256 }
+    s.agents = agents.values()
+    for x in mut s.agents { x.mb = x.mb / 256 }
+    all.sort_by { a, b => b.cpu.cmp(a.cpu) }
+    let out: Vec<bleet.talk.Eater> = []
+    for x in all { if out.len() < 6 && x.cpu >= 10 { out.push(x.clone()) } }
+    all.sort_by { a, b => b.mb.cmp(a.mb) }
+    let big: u64 = 0
+    for x in all { if big < 6 && x.mb >= 64 { big += 1; if !out.any({ o => o.name == x.name }) { out.push(x.clone()) } } }
+    s.eaters = move out
+}
+
+priv fn add(mut to: Map<str, bleet.talk.Eater>, name: str, n: u64, cpu: u64, pages: u64) {
+    let e = to.get(name) ?? bleet.talk.Eater { name: name.clone(), n: 0, cpu: 0, mb: 0 }
+    e.n += n
+    e.cpu = e.cpu.saturating_add(cpu)
+    e.mb = e.mb.saturating_add(pages)
+    to.insert(name.clone(), e)
+}
+
+@derive(std.Json)
+priv struct Unit { unit: str, load: str = "", active: str = "", sub: str = "" }
+
+/// Services that failed or are starting, and how many run. The system manager judges, not we.
+fn read_units(text: str) -> Option<(Vec<bleet.talk.Service>, u64)> {
+    let units = std.json.decode<Vec<Unit>>(text) catch { _ => return .None }
+    let out: Vec<bleet.talk.Service> = []
+    let running: u64 = 0
+    for u in units {
+        if u.active == "active" && u.sub == "running" { running += 1 }
+        if u.active != "failed" && u.sub != "auto-restart" { continue }
+        // What follows `@` can be an account or a path.
+        out.push(bleet.talk.Service { name: bleet.talk.plain_name(u.unit.replace(".service", "")), state: if u.active == "failed" { "failed" } else { "restarting" } })
+    }
+    .Some((out, running))
+}
+
+priv fn Sampler.units(mut s: Sampler, now: u64) needs { std.sys.Process } {
+    s.services_at = now
+    let all: Vec<bleet.talk.Service> = []
+    s.known = false
+    s.running = 0
+    for user in [false, true] {
+        let cmd = std.sys.command("systemctl")
+        if user { std.sys.arg(mut cmd, "--user") }
+        for a in ["list-units", "--type=service", "--all", "--output=json", "--no-pager"] { std.sys.arg(mut cmd, a) }
+        cmd.timeout_ns = 3_000_000_000
+        let got = std.sys.run_bytes(cmd, 4 << 20) catch { _ => continue }
+        if !(got.status is .Code(0)) { continue }
+        if read_units(std.text.from_utf8_lossy(got.stdout)) is .Some(r) { s.known = true; s.running += r.1; all.append_cloned(r.0) }
+    }
+    s.services = move all
+}
+
+/// Fills in everything that is about the machine and not about jobs.
+pub fn Sampler.read(mut s: Sampler, now: u64, mut to: bleet.talk.State) needs { std.sys.Fs, std.sys.Process, bleet.sys.C } {
+    to.os = if std.os.linux() { "linux" } else { "macos" }
+    to.up_s = bleet.sys.boot_s()
+    let stat = bleet.sys.text("/proc/stat")
+    let cores: u64 = 0
+    for line in stat.lines() { if line.starts_with("cpu") && !line.starts_with("cpu ") { cores += 1 } }
+    to.cores = std.num.max(cores, 1)
+    let (busy, total) = ticks(stat)
+    if total > s.total && s.total > 0 { to.cpu = std.num.min(busy.saturating_sub(s.busy).saturating_mul(1000) / (total - s.total), 1000) }
+    s.busy = busy
+    s.total = total
+    let mem = bleet.sys.text("/proc/meminfo")
+    to.memory_mb = field(mem, "MemTotal") / 1024
+    to.used_mb = to.memory_mb.saturating_sub(field(mem, "MemAvailable") / 1024)
+    to.swap_mb = field(mem, "SwapTotal") / 1024
+    to.swap_used_mb = to.swap_mb.saturating_sub(field(mem, "SwapFree") / 1024)
+    to.wait_cpu = pressure(bleet.sys.text("/proc/pressure/cpu"))
+    to.wait_memory = pressure(bleet.sys.text("/proc/pressure/memory"))
+    to.wait_io = pressure(bleet.sys.text("/proc/pressure/io"))
+    let heat = num(bleet.sys.text(s.heat_at).trim()) / 1000
+    to.heat = if heat < 150 { heat } else { 0 }
+    to.disks = []
+    for d in s.disks { if bleet.sys.disk(d) is .Some(x) && x.0 >= 1 << 30 { to.disks.push(bleet.talk.Disk { at: place(d), total_mb: x.0 >> 20, free_mb: x.1 >> 20 }) } }
+    if s.procs_at == 0 || now - s.procs_at >= PROCS_MS { s.programs(now) }
+    if s.services_at == 0 || now - s.services_at >= SERVICES_MS { s.units(now) }
+    to.eaters = s.eaters.clone()
+    to.agents = s.agents.clone()
+    to.services = s.services.clone()
+    to.services_running = s.running
+    to.services_known = s.known
+}
+
+test "what the kernel writes is read, and damaged text is not fatal" {
+    assert ticks("cpu  10 0 10 70 10 0 0 0 0 0\ncpu0 1") == (20, 100)
+    assert pressure("some avg10=12.34 avg60=0.00 avg300=0.00 total=1\nfull avg10=9.00") == 123
+    let .Some(p) = process("42 (my (odd) name) S 7 1 1 0 -1 4 1 0 0 0 30 12 0 0 20 0 1 0 5 100 256 1 1") else { assert false; return }
+    assert p.0 == "my (odd) name" && p.1 == 7 && p.2 == 42 && p.3 == 256
+    assert mounts("/dev/a /data/x ext4\n/dev/a / ext4\n/dev/loop1 /snap s\n/dev/b /home/someone xfs\nproc /proc proc") == ["/", "/home/someone"]
+    assert place("/home/someone") == "/home" && field("MemTotal:   12 kB\nMemTotalX: 3", "MemTotal") == 12
+    for bad in ["", "cpu", "cpu 1 2", "some avg10=x", "some avg10=-1", ")(", "1 (a", "1 () S", "\u{e9}"] { let _ = ticks(bad); let _ = pressure(bad); let _ = process(bad); let _ = mounts(bad); let _ = read_units(bad) }
+}
+
+test "a failed service is shown without its instance" {
+    let .Some(r) = read_units("[{\"unit\":\"web.service\",\"active\":\"active\",\"sub\":\"running\",\"x\":1},{\"unit\":\"mail@someone.service\",\"active\":\"failed\",\"sub\":\"failed\"}]") else { assert false; return }
+    assert r.1 == 1 && r.0.len() == 1 && r.0[0].name == "mail" && r.0[0].state == "failed"
+}
+
+test "this machine can be read" {
+    provide { std.sys.Host, bleet.sys.C } {
+        let s = Sampler.new()
+        let st = bleet.talk.State { name: "x" }
+        s.read(1000, mut st)
+        std.sys.Clock.sleep(std.time.millis(120))
+        s.read(12000, mut st)
+        assert st.cores > 0 && st.memory_mb > 100 && st.cpu <= 1000 && !st.disks.is_empty() && !st.eaters.is_empty()
+    }
+}

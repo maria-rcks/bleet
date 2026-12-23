@@ -1,0 +1,56 @@
+/// Control groups: a hard limit for each job, and one lid over all of them that moves.
+namespace bleet.groups
+
+/// `base/agent` holds the agent and the supervisors, `base/jobs/<id>` one job each.
+pub struct Groups { pub base: str, pub why_not: str }
+
+priv fn put(path: str, text: str) -> bool needs { bleet.sys.C } {
+    let fd = bleet.sys.C.open(bleet.sys.cpath(path), std.os.O_WRONLY | std.os.O_CLOEXEC, 0) catch { _ => return false }
+    let ok = (try bleet.sys.C.write(fd, text)).is_ok()
+    let _ = bleet.sys.C.close(fd)
+    ok
+}
+
+/// Takes over the group this process was started in, which its service manager must have delegated.
+pub fn open() -> Groups needs { std.sys.Fs, bleet.sys.C } {
+    let no = Groups { base: "", why_not: "no control groups here, so limits could not be kept" }
+    let own = ""
+    for line in bleet.sys.text("/proc/self/cgroup").lines() { if line.starts_with("0::/") { own = line[3..line.len()].clone() } }
+    if own.is_empty() || own == "/" { return no }
+    let base = "/sys/fs/cgroup$own"
+    if base.ends_with("/agent") { base = base[0..base.len() - 6].clone() }
+    let made = try { std.sys.Fs.make_dir_all("$base/agent")?; std.sys.Fs.make_dir_all("$base/jobs")? }
+    if made is .Err(_) || !put("$base/agent/cgroup.procs", "0") { return no }
+    if !put("$base/cgroup.subtree_control", "+cpu +memory +pids") || !put("$base/jobs/cgroup.subtree_control", "+cpu +memory +pids") { return no }
+    // Jobs run only on what the agent and its neighbours leave.
+    let _ = put("$base/jobs/cpu.weight", "1")
+    let _ = put("$base/agent/memory.low", "67108864")
+    Groups { base, why_not: "" }
+}
+
+pub fn Groups.ok(g: Groups) -> bool { g.why_not.is_empty() }
+pub fn Groups.of(g: Groups, id: str) -> str { "${g.base}/jobs/$id" }
+
+pub fn Groups.make(g: Groups, id: str, cores: u64, memory_mb: u64) -> bool needs { std.sys.Fs, bleet.sys.C } {
+    let at = g.of(id)
+    if (try std.sys.Fs.make_dir_all(at)) is .Err(_) { return false }
+    let _ = put("$at/memory.swap.max", "0")
+    let _ = put("$at/memory.oom.group", "1")
+    put("$at/cpu.max", "${cores * 100_000} 100000") && put("$at/memory.max", "${memory_mb << 20}") && put("$at/pids.max", "16384")
+}
+
+/// Moves the lid: thousandths of a core for all jobs together.
+pub fn Groups.lid(g: Groups, milli: u64) needs { bleet.sys.C } { let _ = put("${g.base}/jobs/cpu.max", "${std.num.max(milli, 100) * 100} 100000") }
+
+pub fn Groups.is_busy(g: Groups, id: str) -> bool needs { std.sys.Fs } { bleet.sample.field(bleet.sys.text("${g.of(id)}/cgroup.events"), "populated") == 1 }
+
+/// Microseconds of processor time and bytes of memory, for a job or, with an empty id, for all.
+pub fn Groups.used(g: Groups, id: str) -> (u64, u64) needs { std.sys.Fs } {
+    let at = if id.is_empty() { "${g.base}/jobs" } else { g.of(id) }
+    (bleet.sample.field(bleet.sys.text("$at/cpu.stat"), "usage_usec"), std.num.parse_u64(bleet.sys.text("$at/memory.current").trim()) ?? 0)
+}
+
+pub fn Groups.peak(g: Groups, id: str) -> u64 needs { std.sys.Fs } { std.num.parse_u64(bleet.sys.text("${g.of(id)}/memory.peak").trim()) ?? 0 }
+pub fn Groups.ran_out(g: Groups, id: str) -> bool needs { std.sys.Fs } { bleet.sample.field(bleet.sys.text("${g.of(id)}/memory.events"), "oom_kill") > 0 }
+pub fn Groups.kill(g: Groups, id: str) needs { bleet.sys.C } { let _ = put("${g.of(id)}/cgroup.kill", "1") }
+pub fn Groups.remove(g: Groups, id: str) -> bool needs { bleet.sys.C } { bleet.sys.C.rmdir(bleet.sys.cpath(g.of(id))) == 0 }

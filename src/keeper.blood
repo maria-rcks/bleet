@@ -1,0 +1,149 @@
+/// The small process beside every job. It starts the command, writes what it prints to a log, and
+/// notes how it ended. It needs neither the agent nor a connection, so both may come and go.
+namespace bleet.keeper
+
+/// What the agent leaves in a job's folder for its keeper, and for itself after a restart.
+@derive(std.Json)
+pub struct Spec {
+    pub id: str, pub from: str, pub argv: Vec<str>, pub cwd: str, pub env: Vec<str>, pub group: str, pub stdin: bool = false,
+    pub cores: u64, pub memory_mb: u64, pub what: str, pub line: str, pub place: str, pub work: str, pub boot: str,
+}
+
+/// The log is a row of records: 1 or 2 for the stream, four bytes of length, the bytes.
+pub const HEAD: u64 = 5
+const LOG_MAX: u64 = 1 << 30
+/// The note about the end is written over blanks that are there from the start, so that a full disk
+/// cannot swallow it.
+const NOTE: u64 = 256
+/// How long output may still come after the command ended, from what it left running.
+const AFTER_MS: u64 = 2_000
+
+@derive(std.Json)
+pub struct Note { pub code: u64, pub signal: u64, pub cut: bool = false }
+
+pub fn read_note(dir: str) -> Option<Note> needs { std.sys.Fs } {
+    let t = bleet.sys.text("$dir/end").trim().clone()
+    if t.is_empty() { return .None }
+    let n = std.json.decode<Note>(t) catch { _ => return .None }
+    .Some(n)
+}
+
+/// `bleet __keep <folder>`
+pub fn keep(dir: str) -> u8 needs { std.sys.Host, bleet.sys.C } {
+    let spec = std.json.decode<Spec>(bleet.sys.text("$dir/spec.json")) catch { _ => return 125 }
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC | std.os.O_CLOEXEC
+    let end = bleet.sys.C.open(bleet.sys.cpath("$dir/end"), flags, 0o600) catch { _ => return 125 }
+    let blank = std.bytes.Bytes.new()
+    blank.resize(NOTE, ' ')
+    let _ = try bleet.sys.write_all(end, blank)
+    let log = bleet.sys.C.open(bleet.sys.cpath("$dir/log"), flags, 0o600) catch { _ => return 125 }
+    let note = watch(dir, spec, log)
+    let text = std.json.encode(note)
+    let _ = try bleet.sys.C.pwrite(end, text, 0)
+    0
+}
+
+priv fn say(log: i32, why: str) -> Note needs { bleet.sys.C } {
+    let kept = Log { fd: log, size: 0, cut: false }
+    kept.add(2, "bleet: $why\n")
+    Note { code: 127, signal: 0 }
+}
+
+priv struct Log { fd: i32, size: u64, cut: bool }
+
+priv fn Log.add(mut l: Log, stream: u8, data: [u8]) needs { bleet.sys.C } {
+    if data.len == 0 || l.cut { return }
+    if l.size + data.len + HEAD > LOG_MAX { l.cut = true; return }
+    let b = std.bytes.Bytes.with_capacity(data.len + HEAD)
+    b.push_byte(stream)
+    b.push_u32_le(data.len.to_u32())
+    b.push_bytes(data)
+    // The command goes on when its output no longer fits on the disk.
+    if (try bleet.sys.write_all(l.fd, b)) is .Err(_) { l.cut = true; return }
+    l.size += b.len()
+}
+
+priv fn watch(dir: str, spec: Spec, log: i32) -> Note needs { std.sys.Host, bleet.sys.C } {
+    let me = std.sys.Process.self_path() catch { _ => return say(log, "cannot find myself") }
+    let cmd = std.sys.command(me)
+    for a in ["__enter", spec.group.clone(), spec.cwd.clone()] { std.sys.arg(mut cmd, a) }
+    for a in spec.argv { std.sys.arg(mut cmd, a) }
+    let env: Vec<str> = ["BLEET_JOB=${spec.id}"]
+    for name in ["HOME", "USER", "LOGNAME", "PATH", "LANG", "TMPDIR", "XDG_RUNTIME_DIR", "SHELL"] { if std.sys.Env.var(name) is .Some(v) { env.push("$name=$v") } }
+    for e in spec.env { env.push(e.clone()) }
+    cmd.env = .Some(move env)
+    let options = std.sys.SpawnOptions { stdin: if spec.stdin { .Pipe } else { .Null }, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+    let child = std.sys.spawn_io(cmd, options) catch { std.sys.IoError { .. } => return say(log, "cannot start the command") }
+    let _ = try std.sys.write_text("$dir/pid", "${child.pid()}")
+    let out = Log { fd: log, size: 0, cut: false }
+    let b = std.bytes.Bytes.new()
+    let open: [bool; 2] = [true, true]
+    let ended: Option<std.sys.Exit> = .None
+    let until: u64 = 0
+    let fed: u64 = 0
+    let typing = spec.stdin
+    loop {
+        let moved = false
+        for k in 0..2 {
+            if !open[k] { continue }
+            b.clear()
+            // One of the two waits; the other only looks, so neither can fill up.
+            let wait: u64 = if k == 0 && !typing { 20_000_000 } else if !open[0] { 20_000_000 } else { 2_000_000 }
+            let got = if k == 0 { try child.read_stdout_within(mut b, wait) } else { try child.read_stderr_within(mut b, if open[0] { 0 } else { wait }) }
+            match got {
+                .Ok(n) => if n == 0 { open[k] = false } else { moved = true; out.add(if k == 0 { 1 } else { 2 }, b) },
+                .Err(e) => if !(e.kind is .TimedOut) && !(e.kind is .WouldBlock) { open[k] = false },
+            }
+        }
+        if typing {
+            let (n, last) = feed(dir, fed, mut child)
+            fed += n
+            if n > 0 { moved = true }
+            if last { typing = false; child.close_stdin() }
+        }
+        let now = std.sys.Clock.now() / 1_000_000
+        if ended is .None { if (child.try_wait() ?? .None) is .Some(e) { ended = .Some(e); until = now + AFTER_MS } }
+        if ended is .Some(_) && (!open[0] && !open[1] || now >= until && !moved) { break }
+        if !open[0] && !open[1] && ended is .None { std.sys.Clock.sleep(std.time.millis(10)) }
+    }
+    std.sys.IoChild.abort(move child)
+    let cut = out.cut
+    match ended {
+        .Some(.Code { code }) => Note { code: code.to_u64(), signal: 0, cut },
+        .Some(.Signal { number }) => Note { code: 128 + number.to_u64(), signal: number.to_u64(), cut },
+        _ => Note { code: 125, signal: 0, cut },
+    }
+}
+
+/// Passes on what the agent put in `stdin`. The file `stdin.end` says that nothing more comes.
+priv fn feed(dir: str, from: u64, mut child: std.sys.IoChild) -> (u64, bool) needs { bleet.sys.C } {
+    let last = bleet.sys.look("$dir/stdin.end") is .Some(_)
+    let fd = bleet.sys.C.open(bleet.sys.cpath("$dir/stdin"), std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { _ => return (0, last) }
+    let b: [u8; 65536] = [0; 65536]
+    let n = bleet.sys.C.pread(fd, mut b, from.to_i64()) catch { _ => 0 }
+    let _ = bleet.sys.C.close(fd)
+    if n <= 0 { return (0, last) }
+    let took = child.write_some(b[0..n.to_u64()]) catch { std.sys.IoError { kind, .. } => return (0, !(kind is .WouldBlock)) }
+    (took, false)
+}
+
+/// `bleet __enter <group> <folder> <command>...`: becomes the command inside its limits.
+pub fn enter(args: Vec<str>) -> u8 needs { std.sys.Host, bleet.sys.C, std.sys.ProcSys } {
+    if args.len() < 3 { return 125 }
+    let fd = bleet.sys.C.open(bleet.sys.cpath("${args[0]}/cgroup.procs"), std.os.O_WRONLY | std.os.O_CLOEXEC, 0) catch { _ => -1 }
+    // Outside its limits it does not run at all.
+    if fd < 0 || (try bleet.sys.C.write(fd, "0")) is .Err(_) { std.sys.Stdio.eprintln("bleet: cannot enter the job's limits"); return 125 }
+    let _ = bleet.sys.C.close(fd)
+    let _ = bleet.sys.C.nice(10)
+    if bleet.sys.C.chdir(bleet.sys.cpath(args[1])) != 0 { std.sys.Stdio.eprintln("bleet: the job's folder is gone"); return 125 }
+    // A login shell sets up the owner's PATH. One word with spaces is a line for the shell itself.
+    let argv: Vec<str> = ["sh", "-lc"]
+    if args.len() == 3 && args[2].contains(" ") { argv.push(args[2].clone()) } else {
+        argv.push("exec \"$$@\"")
+        argv.push("sh")
+        for i in 2..args.len() { argv.push(args[i].clone()) }
+    }
+    let _ = try std.sys.exec_replace("/bin/sh", argv, std.sys.EnvMap.from_entries_in(.Exact, std.sys.Env.vars_bytes()) ?? std.sys.EnvMap.empty())
+    std.sys.Stdio.eprintln("bleet: cannot start a shell")
+    127
+}

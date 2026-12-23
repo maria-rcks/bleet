@@ -1,0 +1,139 @@
+/// What machines say to each other: the kind of each message, and the ones that are JSON.
+namespace bleet.talk
+
+// Both ways.
+pub const STATE: u8 = 1
+pub const PING: u8 = 2
+/// File contents, as they are or compressed.
+pub const DATA: u8 = 3
+pub const ZDATA: u8 = 4
+/// A list of files, and which of them the other side wants.
+pub const FILES: u8 = 5
+pub const WANT: u8 = 6
+/// Asks for every machine's state, and carries the answer.
+pub const ALL: u8 = 7
+// To the machine that runs the job.
+pub const ASK: u8 = 10
+pub const TAKE: u8 = 11
+pub const STDIN: u8 = 12
+pub const STDIN_END: u8 = 13
+pub const SIGNAL: u8 = 14
+pub const ATTACH: u8 = 15
+pub const BACK: u8 = 16
+pub const STOP: u8 = 17
+// And from it.
+pub const OFFER: u8 = 20
+pub const WAIT: u8 = 21
+pub const NO: u8 = 22
+pub const STARTED: u8 = 23
+/// Eight bytes that say where in the log this is, then the log.
+pub const LOG: u8 = 24
+pub const END: u8 = 25
+pub const OK: u8 = 26
+
+@derive(std.Json)
+pub struct Ask {
+    pub cores: u64, pub memory_mb: u64,
+    /// The folder's name for the machine that asks, so that the next job finds its files again.
+    pub folder: str,
+    pub what: str,
+    /// Bytes in the folder, to judge how long sending takes.
+    pub bytes: u64 = 0,
+}
+
+@derive(std.Json)
+pub struct Take {
+    pub argv: Vec<str>,
+    /// Where inside the folder the command runs.
+    pub at: str = "",
+    pub env: Vec<str> = [],
+    pub stdin: bool = false,
+    /// The folder's path on the machine that asks. Shown only on a click.
+    pub place: str = "",
+}
+
+@derive(std.Json)
+pub struct Offer { pub id: str, pub known: bool, pub busy: u64, pub cores_free: u64, pub memory_free_mb: u64 }
+
+@derive(std.Json)
+pub struct Why { pub why: str }
+
+@derive(std.Json)
+pub struct Attach { pub id: str, pub at: u64 }
+
+@derive(std.Json)
+pub struct Signal { pub id: str, pub number: u64 }
+
+@derive(std.Json)
+pub struct Back { pub id: str, pub paths: Vec<str> }
+
+/// How a job ended. `lost` means nobody knows: the machine went down under it.
+@derive(std.Json)
+pub struct End { pub code: u64, pub signal: u64 = 0, pub why: str = "", pub lost: bool = false, pub ran_ms: u64 = 0, pub peak_mb: u64 = 0, pub cpu_ms: u64 = 0 }
+
+/// A machine as it is now. Ages are durations, because clocks may disagree.
+@derive(std.Json)
+pub struct State {
+    pub name: str, pub os: str = "", pub up_s: u64 = 0, pub cores: u64 = 0,
+    /// Thousandths of the whole machine.
+    pub cpu: u64 = 0, pub cpu_jobs: u64 = 0,
+    pub memory_mb: u64 = 0, pub used_mb: u64 = 0, pub jobs_mb: u64 = 0, pub swap_mb: u64 = 0, pub swap_used_mb: u64 = 0,
+    /// Thousandths of the last ten seconds in which something had to wait.
+    pub wait_cpu: u64 = 0, pub wait_memory: u64 = 0, pub wait_io: u64 = 0,
+    /// Degrees, or 0 when the machine does not tell.
+    pub heat: u64 = 0,
+    pub disks: Vec<Disk> = [], pub eaters: Vec<Eater> = [], pub agents: Vec<Eater> = [],
+    pub jobs: Vec<Job> = [], pub queue: Vec<Waiting> = [],
+    pub services: Vec<Service> = [], pub services_running: u64 = 0, pub services_known: bool = false,
+    /// What jobs may use at most, and right now.
+    pub takes: bool = false, pub limit_cores: u64 = 0, pub limit_mb: u64 = 0, pub cap_cores: u64 = 0, pub why_not: str = "",
+}
+
+@derive(std.Json)
+pub struct Disk { pub at: str, pub total_mb: u64, pub free_mb: u64 }
+
+/// One machine as another one sees it. `silent_ms` counts from the last word heard.
+@derive(std.Json)
+pub struct Seen { pub name: str, pub state: Option<State> = .None, pub silent_ms: u64 = 0, pub down: bool = false, pub sleeps: bool = false }
+
+/// Programs of one name together. `cpu` is thousandths of one core.
+@derive(std.Json)
+pub struct Eater { pub name: str, pub n: u64, pub cpu: u64, pub mb: u64 }
+
+@derive(std.Json)
+pub struct Job {
+    pub id: str, pub from: str, pub what: str, pub state: str, pub cores: u64, pub memory_mb: u64,
+    pub age_ms: u64 = 0, pub cpu: u64 = 0, pub mb: u64 = 0, pub code: u64 = 0, pub why: str = "",
+    /// The whole command and its folder. Machines tell each other; the page asks for them on a click.
+    pub line: str = "", pub place: str = "",
+}
+
+@derive(std.Json)
+pub struct Waiting { pub from: str, pub what: str, pub cores: u64, pub memory_mb: u64, pub age_ms: u64 }
+
+@derive(std.Json)
+pub struct Service { pub name: str, pub state: str }
+
+/// A program's name as it may be shown: a few plain characters, never a path or an argument.
+pub fn plain_name(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let from: u64 = 0
+    for i in 0..b.len() { if b[i] == '/' { from = i + 1 } }
+    let out = ""
+    for i in from..b.len() {
+        if out.len() == 24 { break }
+        let c = b[i]
+        if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.' || c == '+' { out.push(std.text.from_utf8_lossy(b[i..i + 1])) } else if !out.is_empty() { break }
+    }
+    if out.is_empty() { "program" } else { out }
+}
+
+test "a shown name never carries a path, an address or an argument" {
+    assert plain_name("/home/someone/bin/cargo") == "cargo" && plain_name("node --token=x") == "node" && plain_name("a@example.test") == "a"
+    assert plain_name("") == "program" && plain_name("\u{e9}") == "program" && plain_name("/x/") == "program"
+}
+
+test "a state from a newer machine is still read" {
+    let s = std.json.decode<State>("{\"name\":\"a\",\"future\":[1,{\"x\":2}],\"cores\":4}")?
+    assert s.name == "a" && s.cores == 4 && s.jobs.is_empty()
+}

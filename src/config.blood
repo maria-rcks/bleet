@@ -18,6 +18,8 @@ pub struct Machine {
     pub min_free_gb: u64 = 10,
     /// How many seconds the owner would rather wait than use this machine.
     pub cost: u64 = 0,
+    /// It may be off or asleep without that being a problem, as a laptop is.
+    pub sleeps: bool = false,
 }
 
 @derive(std.Json)
