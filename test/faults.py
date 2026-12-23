@@ -384,13 +384,14 @@ def cut_result():
         shutil.rmtree(d)
 
 
-def page(path, token=None, body=None):
+def page(path, token=None, body=None, whole=True):
     """What the worker's page answers: a code, and the text."""
     host = next(m for m in json.load(open(os.path.expanduser("~/.config/bleet/bleet.json")))["machines"] if m["name"] == ON)["address"].split(":")[0]
     q = urllib.request.Request(f"http://{host}:7118{path}", data=body and json.dumps(body).encode(), headers={"content-type": "application/json", **({"authorization": "Bearer " + token} if token else {})})
     try:
         with urllib.request.urlopen(q, timeout=10) as r:
-            return r.status, r.read().decode()
+            # Events never end.
+            return r.status, r.read().decode() if whole else ""
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode()
 
@@ -401,7 +402,7 @@ def signed_in():
 
 def page_key():
     """Nobody gets anything from the page without its key."""
-    asked = {p: page(p)[0] for p in ("/api/state", "/api/history", "/api/events", "/api/job", "/api/runs", "/api/folder", "/api/login", "/api/thread")}
+    asked = {p: page(p, whole=False)[0] for p in ("/api/state", "/api/history", "/api/events", "/api/job", "/api/runs", "/api/folder", "/api/login", "/api/thread")}
     wrong = page("/api/state", token="page.99999999999." + "0" * 64)[0], page("/api/sign-in", body={"key": "not the key, but long"})[0]
     right = page("/api/state", token=signed_in())[0]
     check("page-key", set(asked.values()) == {401} and wrong == (401, 401) and right == 200, f"without a key {asked}, with a wrong one {wrong}, with the right one {right}")
@@ -458,6 +459,15 @@ def restarts():
         # systemd gives up on a service that starts too often.
         there(f"{CTL} reset-failed bleet")
     check("restarts", not wrong, f"{len(wrong)} of 24: {wrong[:3]}")
+    # The keeper takes its time to write down how it ended, as on a full disk. The agent that starts again
+    # meanwhile finds no note and nothing that runs, and must not call the job lost.
+    p = subprocess.Popen([*RUN, "--", "sleep 5; echo out; exit 7"], cwd=folder(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    time.sleep(4)
+    there("sudo pkill -STOP -f '[b]leet __keep'")
+    time.sleep(1.5)
+    there(f"{CTL} restart bleet; sleep 4; sudo pkill -CONT -f '[b]leet __keep'")
+    out, err = p.communicate(timeout=60)
+    check("restarts-late", (p.returncode, out) == (7, "out\n"), f"code {p.returncode}, {out!r}: {err[-160:]}")
 
 
 def as_whom():
