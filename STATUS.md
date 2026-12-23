@@ -43,9 +43,18 @@ Between four VMs in different places on a private WireGuard network that stands 
 | Logins from made-up files | shown by when they end. A file with a token field and a link to another file were refused. Names only on a click |
 | The agent in a container on a Tailscale network, its host passing the port on | jobs both ways, each seen with its caller's own address, also after Tailscale restarted. Without the host's rule for that, the caller was refused |
 | OpenSSL cut down to what bleet uses, as in the Mac's program | jobs with every other machine, tried on Linux |
-| The agent | 0.08% of one core idle, 0.8% with jobs, 11 to 15 MB |
+| The agent | 0.11 to 0.24% of one core idle, up to 0.33% with its helpers. 11 MB after its start, 23 to 31 MB after heavy use |
 
 `blood test`: 46 pass. `blood test src/files.blood -k "random edits" --seeds 5000:45` tries new random edits.
+
+## Known faults
+
+Found by an independent check on December 23, 2026.
+
+- `--stdin`: lines that are on their way when the network breaks are lost, and the job still ends with 0.
+- `--back`: when the network breaks or the agent restarts while results are copied home, they are lost.
+- `--again`: what the first, broken run had printed stays in the output of the second.
+- The page adds memory that programs share once per process, so many processes of one program look far too big.
 
 ## Not done
 

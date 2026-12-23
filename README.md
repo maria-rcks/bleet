@@ -17,20 +17,27 @@ bleet: 3 files came back
 
 `bleet --help` lists every option.
 
+## Not ready for real jobs
+
+Two faults can lose data when the network breaks at the wrong moment: lines piped into a job with `--stdin`, and files on their way home with `--back`. Until this note is gone, use bleet for its page, and for jobs you can afford to run again.
+
 ## In numbers
 
 | | |
 |---|---|
-| A small job on another machine, start to finish | 0.33 s |
-| Checking 41,001 files when nothing changed, whole call | 0.55 s |
+| A small job on another machine 3 ms away, start to finish | 0.05 s |
+| Checking 41,001 files when nothing changed, whole call, on one machine | 0.55 s |
 | A job on a new cloud machine, when no other has room | 16 s |
-| The agent while idle | 0.08% of one core, 11 to 15 MB |
+| The agent and its helpers while idle | 0.1 to 0.3% of one core |
+| Memory of the agent | 11 MB after its start, up to 31 MB after heavy use |
 
-Measured between virtual machines in different places. bleet hasn't been compared with other job runners yet. [Everything tested](STATUS.md#tested).
+Measured on rented virtual machines. [Everything tested](STATUS.md#tested), and [what was tried to make it faster](docs/climb.md).
 
 ## Set it up
 
-Build it with `blood build bleet.main -o ./bleet` (Blood 0.0.19, clang 16 or newer, lld). It needs OpenSSL 3 where it runs. For a Mac, run `docs/build-mac.sh DIR` on Linux: that program has OpenSSL inside and needs nothing installed.
+Build it with `blood pkg fetch` and then `blood build bleet.main -o ./bleet` (Blood 0.0.19, clang 16 or newer, lld).
+
+A machine that takes jobs needs Linux with systemd, `sudo` and OpenSSL 3. One that sends them needs OpenSSL 3, and `git` for folders that are git checkouts. The page shows more where there are `sqlite3` and `curl`. For a Mac, run `docs/build-mac.sh DIR` on Linux: that program has OpenSSL inside and needs nothing installed.
 
 1. Put it at `/usr/local/bin/bleet` on every machine.
 2. On each machine that takes jobs, run `docs/setup-user.sh <your user>` as root. It makes the user `bleet-jobs`, which jobs run as, and lets you start bleet's helpers as that user. Then close your home folder to others: `chmod o-rwx ~`.
