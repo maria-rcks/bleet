@@ -1,0 +1,223 @@
+/// One encrypted connection over a non-blocking socket. Every message is a kind and bytes; long
+/// ones are cut into Noise messages and put together again.
+namespace bleet.wire
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Dialing, Asking, Listening, Open, Dead }
+
+pub struct Wire {
+    pub fd: i32,
+    pub phase: Phase,
+    /// The other side's key once it is proven, as hex.
+    pub who: str = "",
+    /// When something last arrived, in monotonic milliseconds.
+    pub heard: u64,
+    pub sent: u64,
+    priv secret: [u8; 32],
+    priv caller: Option<bleet.noise.Caller> = .None,
+    priv out: bleet.noise.Cipher,
+    priv in_: bleet.noise.Cipher,
+    priv rx: std.bytes.Bytes,
+    priv rx_at: u64 = 0,
+    priv tx: std.bytes.Bytes,
+    priv tx_at: u64 = 0,
+    priv part: std.bytes.Bytes,
+    priv plain: std.bytes.Bytes,
+}
+
+pub struct Message { pub kind: u8, pub body: std.bytes.Bytes }
+
+/// Marks a message that goes on in the next one.
+const MORE: u8 = 0x80
+const PIECE: u64 = bleet.noise.MAX - bleet.noise.TAG - 1
+/// No message grows larger than this. A list of 300,000 files fits.
+const LONGEST: u64 = 64 << 20
+
+priv fn none() -> bleet.noise.Cipher { bleet.noise.Cipher { key: [0; 32], n: 0 } }
+
+priv fn blank(fd: i32, phase: Phase, secret: [u8; 32], now: u64) -> Wire {
+    Wire { fd, phase, heard: now, sent: now, secret, out: none(), in_: none(), rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), part: std.bytes.Bytes.new(), plain: std.bytes.Bytes.new() }
+}
+
+/// Starts to call the machine with the key `to`.
+pub fn dial(address: str, to: str, secret: [u8; 32], now: u64) -> Wire needs { std.sys.Net, std.sys.Random } fails { bleet.sys.Trouble } {
+    let a = std.sys.SocketAddr.parse(address) catch { _ => fail bleet.sys.Trouble { why: "$address is not an address" } }
+    let .Some(key) = bleet.config.key_of(to) else { fail bleet.sys.Trouble { why: "bad key" } }
+    let started = std.sys.Net.connect_start(a) catch { std.sys.IoError { kind, .. } => fail bleet.sys.Trouble { why: "${kind.message()}" } }
+    let fd = match move started { std.os.TcpConnectStart.Connected { fd } => std.os.into_raw(move fd), std.os.TcpConnectStart.InProgress { fd } => std.os.into_raw(move fd) }
+    let w = blank(fd, .Dialing, secret, now)
+    w.who = to.clone()
+    let hello = std.bytes.Bytes.new()
+    w.caller = .Some(bleet.noise.call(secret, key, bleet.sys.random32()?, bleet.noise.PROLOGUE, "", mut hello) catch { _ => fail bleet.sys.Trouble { why: "bad key" } })
+    w.tx.push_u16_be(hello.len().to_u16())
+    w.tx.push_bytes(hello)
+    w
+}
+
+/// A connection that was accepted. Nothing goes out before the caller has proven a known key.
+pub fn hear(fd: i32, secret: [u8; 32], now: u64) -> Wire { blank(fd, .Listening, secret, now) }
+
+pub fn Wire.close(mut w: Wire) needs { bleet.sys.C } {
+    if w.fd >= 0 { let _ = bleet.sys.C.close(w.fd) }
+    w.fd = -1
+    w.phase = .Dead
+    w.rx = std.bytes.Bytes.new()
+    w.tx = std.bytes.Bytes.new()
+    w.part = std.bytes.Bytes.new()
+    w.rx_at = 0
+    w.tx_at = 0
+}
+
+pub fn Wire.is_open(w: Wire) -> bool { w.phase == .Open }
+pub fn Wire.is_dead(w: Wire) -> bool { w.phase == .Dead }
+/// Bytes that wait for the network.
+pub fn Wire.waiting(w: Wire) -> u64 { w.tx.len() - w.tx_at }
+
+pub fn Wire.interest(w: Wire) -> std.sys.Interest {
+    let i = std.sys.Interest.of(.Readable)
+    if w.waiting() > 0 { i.with(.Writable) } else { i }
+}
+
+/// Queues a message. It is encrypted at once, so messages leave in the order they were given.
+pub fn Wire.send(mut w: Wire, kind: u8, body: [u8]) {
+    if w.phase != .Open { return }
+    let at: u64 = 0
+    loop {
+        let n = std.num.min(PIECE, body.len - at)
+        let last = at + n == body.len
+        w.plain.clear()
+        w.plain.push_byte(if last { kind } else { kind | MORE })
+        w.plain.push_bytes(body[at..at + n])
+        w.tx.push_u16_be((n + 1 + bleet.noise.TAG).to_u16())
+        let sealed = try w.out.seal("", w.plain, mut w.tx)
+        if sealed is .Err(_) { w.phase = .Dead; return }
+        at += n
+        if last { return }
+    }
+}
+
+pub fn Wire.send_json<T: std.Json>(mut w: Wire, kind: u8, value: T) { w.send(kind, std.json.encode(value)) }
+
+/// Moves bytes both ways. Complete messages land in `got`. `known` says whether a caller's key
+/// belongs to the fleet.
+pub fn Wire.pump(mut w: Wire, now: u64, known: Vec<str>, mut got: Vec<Message>) needs { bleet.sys.C, std.sys.Random } {
+    if w.phase == .Dead { return }
+    w.flush(now)
+    let more = true
+    // A turn takes a few megabytes at most, so that one fast sender leaves time for the others.
+    for _ in 0..32 {
+        if !more || w.phase == .Dead { break }
+        more = w.fill(now)
+        w.take(known, mut got)
+    }
+    w.flush(now)
+}
+
+priv fn Wire.fill(mut w: Wire, now: u64) -> bool needs { bleet.sys.C } {
+    if w.rx_at > 0 { w.rx.consume(w.rx_at); w.rx_at = 0 }
+    let at = w.rx.len()
+    w.rx.resize(at + 131072, 0)
+    let n: i64 = try { bleet.sys.C.recv(w.fd, mut w.rx.slice_mut(at, at + 131072), bleet.sys.NONBLOCK)? } catch { e => if bleet.sys.is_later(e) { -1 } else { 0 } }
+    w.rx.resize(at + if n > 0 { n.to_u64() } else { 0 }, 0)
+    if n == 0 {
+        // What came before the end still counts.
+        w.phase = if w.phase == .Open && at > 0 { w.phase } else { .Dead }
+        if at == 0 { return false }
+        w.phase = .Dead
+        return false
+    }
+    if n > 0 { w.heard = now }
+    n >= 65536
+}
+
+pub fn Wire.flush(mut w: Wire, now: u64) needs { bleet.sys.C } {
+    while w.phase != .Dead && w.waiting() > 0 {
+        let n: i64 = try { bleet.sys.C.send(w.fd, w.tx.view_of()[w.tx_at..w.tx.len()], bleet.sys.NONBLOCK | bleet.sys.NOSIGNAL)? } catch {
+            e => if bleet.sys.is_later(e) || e.code == std.os.ENOTCONN && w.phase == .Dialing { -1 } else { 0 }
+        }
+        if n == 0 { w.phase = .Dead; return }
+        if n < 0 { break }
+        if w.phase == .Dialing { w.phase = .Asking }
+        w.tx_at += n.to_u64()
+        w.sent = now
+    }
+    if w.tx_at == w.tx.len() { w.tx.clear(); w.tx_at = 0 } else if w.tx_at > 1 << 20 { w.tx.consume(w.tx_at); w.tx_at = 0 }
+}
+
+priv fn Wire.take(mut w: Wire, known: Vec<str>, mut got: Vec<Message>) needs { std.sys.Random } {
+    loop {
+        if w.phase == .Dead || w.rx.len() - w.rx_at < 2 { return }
+        let d = w.rx.view_of()
+        let n = d[w.rx_at].to_u64() * 256 + d[w.rx_at + 1].to_u64()
+        // A stranger may not make us keep more than a hello.
+        if w.phase != .Open && n > bleet.noise.HELLO { w.phase = .Dead; return }
+        if w.rx.len() - w.rx_at < 2 + n { return }
+        let from = w.rx_at + 2
+        w.rx_at = from + n
+        w.plain.clear()
+        match w.phase {
+            .Open => {
+                let opened = try w.in_.open("", w.rx.view_of()[from..from + n], mut w.plain)
+                if opened is .Err(_) || w.plain.is_empty() { w.phase = .Dead; return }
+                let kind = w.plain.view_of()[0]
+                if w.part.len() + w.plain.len() > LONGEST { w.phase = .Dead; return }
+                w.part.push_bytes(w.plain.view_of()[1..w.plain.len()])
+                if (kind & MORE) == 0 { got.push(Message { kind, body: std.mem.replace(mut w.part, std.bytes.Bytes.new()) }) }
+            },
+            .Dialing | .Asking => {
+                let .Some(c) = w.caller else { w.phase = .Dead; return }
+                let done = try c.finish(w.rx.view_of()[from..from + n], mut w.plain)
+                if done is .Ok(pair) { w.out = pair.0; w.in_ = pair.1; w.caller = .None; w.phase = .Open } else { w.phase = .Dead }
+            },
+            .Listening => {
+                let heard = try bleet.noise.hear(w.secret, bleet.noise.PROLOGUE, w.rx.view_of()[from..from + n], mut w.plain)
+                let .Ok(called) = heard else { w.phase = .Dead; return }
+                let who = std.enc.hex_str(called.who)
+                if !known.contains(who) { w.phase = .Dead; return }
+                let .Ok(fresh) = try bleet.sys.random32() else { w.phase = .Dead; return }
+                let back = std.bytes.Bytes.new()
+                let answered = try called.answer(fresh, "", mut back)
+                let .Ok(pair) = answered else { w.phase = .Dead; return }
+                w.tx.push_u16_be(back.len().to_u16())
+                w.tx.push_bytes(back)
+                w.out = pair.0
+                w.in_ = pair.1
+                w.who = who
+                w.phase = .Open
+            },
+            .Dead => return,
+        }
+    }
+}
+
+test "two ends talk, long messages arrive whole, and a stranger gets nothing" {
+    provide { std.sys.Host, bleet.sys.C } {
+        let a: [u8; 32] = [7; 32]
+        let b: [u8; 32] = [9; 32]
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        for stranger in [false, true] {
+            let c = dial("127.0.0.1:$port", bleet.config.public(b), a, 0)?
+            let s = hear(std.os.into_raw(std.sys.Net.accept(listener)?), b, 0)
+            let known: Vec<str> = if stranger { [bleet.config.public(b)] } else { [bleet.config.public(a)] }
+            let at_c: Vec<Message> = []
+            let at_s: Vec<Message> = []
+            for _ in 0..50 { c.pump(1, [], mut at_c); s.pump(1, known, mut at_s) }
+            if stranger { assert s.is_dead() && !c.is_open(); c.close(); s.close(); continue }
+            assert c.is_open() && s.is_open() && s.who == bleet.config.public(a)
+            let long = std.bytes.Bytes.new()
+            for i in 0..300000 { long.push_byte((i % 251).to_u8()) }
+            c.send(1, long)
+            c.send(2, "")
+            s.send(3, "back")
+            for _ in 0..50 { c.pump(1, [], mut at_c); s.pump(1, known, mut at_s) }
+            assert at_s.len() == 2 && at_s[0].kind == 1 && at_s[0].body.view_of() == long.view_of() && at_s[1].kind == 2 && at_s[1].body.is_empty()
+            assert at_c.len() == 1 && at_c[0].body.to_str()? == "back"
+            c.close()
+            for _ in 0..3 { s.pump(1, known, mut at_s) }
+            assert s.is_dead()
+            s.close()
+        }
+    }
+}

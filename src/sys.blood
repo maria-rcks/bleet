@@ -1,0 +1,97 @@
+/// The libc calls std has no word for. Descriptors are plain numbers here: the event loop keeps
+/// them in tables and closes them itself.
+namespace bleet.sys
+
+pub shareable extern service C {
+    fn recv(fd: i32, mut buf: [u8], flags: i32) -> i64 fails { std.os.Errno } = "recv";
+    fn send(fd: i32, buf: [u8], flags: i32) -> i64 fails { std.os.Errno } = "send";
+    fn close(fd: i32) -> i32 = "close";
+    fn open(@ptr path: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open";
+    fn read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read";
+    fn write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write";
+    fn pread(fd: i32, mut buf: [u8], at: i64) -> i64 fails { std.os.Errno } = "pread";
+    fn kill(pid: i32, sig: i32) -> i32 = "kill";
+    fn statvfs(@ptr path: [u8], @ptr mut out: [u64]) -> i32 = "statvfs";
+    fn getuid() -> u32 = "getuid";
+    fn clock_gettime(id: i32, mut t: std.os.Timespec) -> i32 = "clock_gettime";
+    fn nice(by: i32) -> i32 = "nice";
+    fn chdir(@ptr path: [u8]) -> i32 = "chdir";
+    fn getpeername(fd: i32, @ptr mut addr: [u8], mut len: u32) -> i32 = "getpeername";
+    fn fstat(fd: i32, mut st: std.sys.CStat) -> i32 = "fstat";
+    fn lstat(@ptr path: [u8], mut st: std.sys.CStat) -> i32 = "lstat";
+    fn fchmod(fd: i32, mode: u32) -> i32 = "fchmod";
+}
+
+/// A failure in words for whoever ran the command.
+@derive(Show)
+pub struct Trouble { pub why: str }
+
+pub const NONBLOCK: i32 = if std.os.linux() { 0x40 } else { 0x80 }
+pub const NOSIGNAL: i32 = if std.os.linux() { 0x4000 } else { 0x80000 }
+
+pub fn cpath(path: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(path.len() + 1)
+    b.push_str(path)
+    b.push_byte(0)
+    b
+}
+
+/// Seconds since this machine started, sleep included. bloodsys stamps its report with it.
+pub fn boot_s() -> u64 needs { C } {
+    let t = std.os.Timespec { sec: 0, nsec: 0 }
+    let _ = C.clock_gettime(if std.os.linux() { 7 } else { 4 }, mut t)
+    t.sec.to_u64()
+}
+
+/// Bytes in all and bytes an ordinary user can still write, for the disk that holds `path`.
+pub fn disk(path: str) -> Option<(u64, u64)> needs { C } {
+    let b: [u64; 32] = [0; 32]
+    if C.statvfs(cpath(path), mut b) != 0 { return .None }
+    // Linux: f_bsize, f_frsize, f_blocks, f_bfree, f_bavail as words. macOS: the counts are 32 bits.
+    if std.os.linux() { return .Some((b[2].saturating_mul(b[1]), b[4].saturating_mul(b[1]))) }
+    .Some(((b[2] & 0xffff_ffff).saturating_mul(b[1]), (b[3] & 0xffff_ffff).saturating_mul(b[1])))
+}
+
+/// How a file looks without following a link, or `.None` when nothing is there.
+pub fn look(path: str) -> Option<std.sys.Stat> needs { C } {
+    let st = std.sys.zero_stat()
+    if C.lstat(cpath(path), mut st) != 0 { return .None }
+    .Some(std.sys.stat_meta(st))
+}
+
+pub fn size_of(fd: i32) -> u64 needs { C } {
+    let st = std.sys.zero_stat()
+    if C.fstat(fd, mut st) != 0 { return 0 }
+    std.sys.stat_size(st).to_u64()
+}
+
+/// Whether the call only has to be made again later.
+pub fn is_later(e: std.os.Errno) -> bool { e.code == std.os.EAGAIN || e.code == std.os.EINTR }
+
+pub fn write_all(fd: i32, data: [u8]) needs { C } fails { std.os.Errno } {
+    let at: u64 = 0
+    while at < data.len {
+        let n: i64 = try { C.write(fd, data[at..data.len])? } catch {
+            std.os.Errno { code } if code == std.os.EINTR => 0
+            _ => ?
+        }
+        at += n.to_u64()
+    }
+}
+
+/// A small text file, or nothing. What `/proc` and `/sys` hold is read this way.
+pub fn text(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+
+/// Writes beside `path` and renames, so that a reader never sees half a file.
+pub fn replace(path: str, data: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let beside = "$path.new"
+    std.sys.write_text(beside, data)?
+    std.sys.Fs.rename(beside, path)?
+}
+
+pub fn random32() -> [u8; 32] needs { std.sys.Random } fails { Trouble } {
+    let v = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => fail Trouble { why: "the system gives no random numbers" } }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = v[i] }
+    out
+}

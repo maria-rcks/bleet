@@ -1,4 +1,3 @@
 .blood/
-out/
-dist/
-*.log
+.t3/
+/bleet

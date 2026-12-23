@@ -1,0 +1,15 @@
+Package {
+    name: "bleet"
+    version: "0.1.0"
+    entry: "bleet.main"
+    toolchain: "0.0.19"
+    ffi: Ffi {
+        symbols: [
+            "recv", "send", "close", "open", "read", "write", "pread", "kill", "statvfs", "getuid", "clock_gettime", "nice", "chdir",
+            "getpeername", "copy_file_range", "fstat", "lstat", "fchmod", "utimensat", "getpriority", "setpriority", "__errno_location", "__error",
+        ]
+    }
+    deps: [
+        Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
+    ]
+}

@@ -1,4 +1,4 @@
-# bloodfleet
+# bleet
 
 One command to run a job on whichever machine has room, and one page that shows them all.
 

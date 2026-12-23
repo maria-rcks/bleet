@@ -1,0 +1,131 @@
+/// The fleet as one JSON file, the same on every machine, and this machine's own key beside it.
+namespace bleet.config
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Machine {
+    pub name: str,
+    /// Its public key, as `bleet key` prints it.
+    pub key: str,
+    /// Where its agent listens, `address:port`. Empty for a machine that only calls others.
+    pub address: str = "",
+    /// `jobs` takes work, `never` only gives it away.
+    pub take: str = "jobs",
+    /// The most that all jobs together may use. 0 leaves two cores and a quarter of the memory.
+    pub cores: u64 = 0,
+    pub memory_gb: u64 = 0,
+    /// Below this much free disk it takes no jobs.
+    pub min_free_gb: u64 = 10,
+    /// How many seconds the owner would rather wait than use this machine.
+    pub cost: u64 = 0,
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Config {
+    pub machines: Vec<Machine>,
+    /// Port of the page, on the address the agent listens on. 0 turns it off.
+    pub page_port: u64 = 7118,
+    /// Devices that open the page without its key: single addresses, and the names in the address bar.
+    pub trusted: Vec<str> = [],
+    pub trusted_hosts: Vec<str> = [],
+    /// Where jobs, their folders and the history live. Empty: `~/.local/share/bleet`.
+    pub dir: str = "",
+}
+
+pub struct Self_ { pub at: u64, pub secret: [u8; 32], pub public: str }
+
+pub fn home() -> str needs { std.sys.Env } { std.sys.Env.var("HOME") ?? "/" }
+
+/// `$BLEET_CONFIG`, or `~/.config/bleet`. Holds `bleet.json`, `key` and `page-key`.
+pub fn folder() -> str needs { std.sys.Env } { std.sys.Env.var("BLEET_CONFIG") ?? "${home()}/.config/bleet" }
+
+pub fn read() -> Config needs { std.sys.Env, std.sys.Fs } fails { bleet.sys.Trouble } {
+    let path = "${folder()}/bleet.json"
+    let raw = std.sys.Fs.read_text(path) catch { _ => fail bleet.sys.Trouble { why: "cannot read $path" } }
+    let c = std.json.decode<Config>(raw) catch { e => fail bleet.sys.Trouble { why: "$path is wrong: $e" } }
+    if c.dir.is_empty() { c.dir = "${home()}/.local/share/bleet" }
+    if c.machines.is_empty() { fail bleet.sys.Trouble { why: "$path lists no machines" } }
+    for i in 0..c.machines.len() {
+        let m = c.machines[i]
+        if !is_name(m.name) { fail bleet.sys.Trouble { why: "a machine's name is 1 to 32 letters, digits and dashes, and this is not: ${m.name}" } }
+        if key_of(m.key) is .None { fail bleet.sys.Trouble { why: "${m.name}'s key is not 64 hex digits" } }
+        if m.take != "jobs" && m.take != "never" { fail bleet.sys.Trouble { why: "${m.name}'s `take` must be jobs or never" } }
+        if !m.address.is_empty() {
+            let a = std.sys.SocketAddr.parse(m.address) catch { _ => fail bleet.sys.Trouble { why: "${m.name}'s address is not address:port" } }
+            if !is_private(a) { fail bleet.sys.Trouble { why: "${m.name}'s address is public. Use its Tailscale address" } }
+        }
+        for j in 0..i { if c.machines[j].name == m.name || c.machines[j].key == m.key { fail bleet.sys.Trouble { why: "${m.name} is listed twice" } } }
+    }
+    c
+}
+
+fn is_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 32 { return false }
+    for b in std.bytes.of_str(s) { if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-') { return false } }
+    true
+}
+
+/// Nothing of bleet listens on, or dials, an address the internet can reach.
+pub fn is_private(a: std.sys.SocketAddr) -> bool {
+    match a.ip() {
+        .V4(v4) => {
+            let o = v4.octets()
+            o[0] == 127 || o[0] == 10 || o[0] == 192 && o[1] == 168 || o[0] == 172 && (o[1] & 0xf0) == 16 || o[0] == 100 && (o[1] & 0xc0) == 64
+        },
+        .V6(v6) => {
+            let o = v6.octets()
+            (o[0] & 0xfe) == 0xfc || a == std.sys.SocketAddr.localhost_v6(a.port())
+        },
+    }
+}
+
+pub fn key_of(hex: str) -> Option<[u8; 32]> {
+    let d = std.bytes.of_str(hex)
+    if d.len() != 64 { return .None }
+    let out: [u8; 32] = [0; 32]
+    for i: u64 in 0..32 {
+        let .Some(a) = std.enc.hex_nibble(d[2 * i]) else { return .None }
+        let .Some(b) = std.enc.hex_nibble(d[2 * i + 1]) else { return .None }
+        out[i] = a * 16 + b
+    }
+    .Some(out)
+}
+
+/// This machine's secret key, made on first use and readable by its owner alone.
+pub fn secret() -> [u8; 32] needs { std.sys.Env, std.sys.Fs, std.sys.Random, bleet.sys.C } fails { bleet.sys.Trouble } {
+    let path = "${folder()}/key"
+    if bleet.sys.look(path) is .Some(st) {
+        if (st.mode & 0o077) != 0 { fail bleet.sys.Trouble { why: "$path can be read by others. Run chmod 600 on it" } }
+        let .Some(k) = key_of(bleet.sys.text(path).trim()) else { fail bleet.sys.Trouble { why: "$path does not hold a key" } }
+        return k
+    }
+    std.sys.Fs.make_dir_all(folder()) catch { _ => fail bleet.sys.Trouble { why: "cannot make ${folder()}" } }
+    let k = bleet.sys.random32()?
+    let fd = bleet.sys.C.open(bleet.sys.cpath(path), std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, 0o600) catch { _ => fail bleet.sys.Trouble { why: "cannot write $path" } }
+    let done = try bleet.sys.write_all(fd, "${std.enc.hex_str(k)}\n")
+    let _ = bleet.sys.C.close(fd)
+    if done is .Err(_) { fail bleet.sys.Trouble { why: "cannot write $path" } }
+    k
+}
+
+pub fn public(secret: [u8; 32]) -> str { std.enc.hex_str(std.crypto.x25519_public(secret)) }
+
+/// Which of the listed machines this one is.
+pub fn me(c: Config) -> Self_ needs { std.sys.Env, std.sys.Fs, std.sys.Random, bleet.sys.C } fails { bleet.sys.Trouble } {
+    let s = secret()?
+    let p = public(s)
+    for i in 0..c.machines.len() { if c.machines[i].key == p { return Self_ { at: i, secret: s, public: p } } }
+    fail bleet.sys.Trouble { why: "this machine is not in ${folder()}/bleet.json. Its key is $p" }
+}
+
+test "only private addresses pass" {
+    for a in ["127.0.0.1:1", "10.77.1.2:7117", "100.64.0.1:1", "100.127.255.1:1", "192.168.1.1:1", "172.31.0.1:1", "[::1]:1", "[fd7a::1]:1"] { assert is_private(std.sys.SocketAddr.parse(a)?) }
+    for a in ["0.0.0.0:1", "8.8.8.8:1", "100.128.0.1:1", "100.63.0.1:1", "172.32.0.1:1", "11.0.0.1:1", "[::]:1", "[2a01::1]:1", "[fe80::1]:1"] { assert !is_private(std.sys.SocketAddr.parse(a)?) }
+}
+
+test "a key has one spelling and nothing else passes" {
+    let k: [u8; 32] = [171; 32]
+    assert key_of(std.enc.hex_str(k)) == .Some(k)
+    for bad in ["", "ab", "${std.enc.hex_str(k)}0", "\u{e9}", "zz"] { assert key_of(bad) is .None }
+}

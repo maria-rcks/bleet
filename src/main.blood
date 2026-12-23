@@ -1,0 +1,2 @@
+namespace bleet
+pub fn main() -> u8 { 0 }
