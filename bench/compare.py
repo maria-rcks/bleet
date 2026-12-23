@@ -450,7 +450,7 @@ def main():
                     elif k == "!netdata":
                         let("netdata")
                         time.sleep(60)
-                    else:
+                    elif len(wrong.get(k, [])) < 3 or got.get(k):
                         try:
                             got.setdefault(k, []).append(tools[k]())
                         except (Wrong, OSError, ValueError, subprocess.SubprocessError) as e:
