@@ -144,10 +144,27 @@ priv fn Serve.start_hands(mut s: Serve, role: Role) -> Option<u64> needs { std.s
     .Some(s.add(move w, role))
 }
 
+/// The helper of a job that is over waits for the next one, which saves a `sudo`. There are never more of
+/// them than cores.
+priv fn Serve.rest(mut s: Serve, j: u64, h: u64) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    let idle: u64 = 0
+    for c in s.conns { if c.w.fd >= 0 && (c.role == .Spare || c.role == .Resting) { idle += 1 } }
+    if idle >= s.state.cores { s.drop_conn(h); return }
+    s.jobs[j].hands = NONE
+    s.conns[h].role = .Resting
+    s.conns[h].job = ""
+    s.conns[h].pair = NONE
+    // Whoever had it may still be there, and must not reach it when it serves somebody else.
+    for c in mut s.conns { if c.pair == h { c.pair = NONE } }
+    s.conns[h].w.send(bleet.talk.REST, "")
+}
+
 /// Gives a job its helper, and the helper its folder.
 priv fn Serve.need_hands(mut s: Serve, j: u64) -> Option<u64> needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
     if s.jobs[j].hands != NONE { return .Some(s.jobs[j].hands) }
-    let .Some(h) = s.start_hands(.Hands) else { return .None }
+    let spare = NONE
+    for i in 0..s.conns.len() { if s.conns[i].role == .Spare && s.conns[i].w.fd >= 0 && !s.conns[i].w.is_dead() { spare = i; break } }
+    let h = if spare != NONE { s.conns[spare].role = .Hands; spare } else { s.start_hands(.Hands) ?? return .None }
     s.conns[h].job = s.jobs[j].spec.id.clone()
     s.jobs[j].hands = h
     let at = s.jobs[j].spec.at.clone()
@@ -364,7 +381,7 @@ fn Serve.follow_jobs(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Nat
             .Done => if s.jobs[j].free_at > 0 && s.now >= s.jobs[j].free_at {
                 s.jobs[j].free_at = 0
                 let h = s.jobs[j].hands
-                if h != NONE { s.drop_conn(h) }
+                if h != NONE { s.rest(j, h) }
             },
         }
         j += 1

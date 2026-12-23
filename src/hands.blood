@@ -68,6 +68,17 @@ priv fn Hands.hear(mut h: Hands, m: bleet.wire.Message) needs { std.sys.Host, bl
         while r.u32_le() is .Some(n) { want.push(n) }
         h.send = .Some(bleet.files.Sender.new("${h.at}/files", h.back, want))
     } else if m.kind == bleet.talk.SWEEP { h.sweep(m.body) }
+    else if m.kind == bleet.talk.REST { h.rest() }
+}
+
+/// Forgets the job. In the middle of something it goes away instead.
+priv fn Hands.rest(mut h: Hands) needs { bleet.sys.C, mutual.Native } {
+    if h.recv is .Some(_) || h.send is .Some(_) { h.w.close(); return }
+    if h.lock >= 0 { let _ = bleet.sys.C.close(h.lock); h.lock = -1 }
+    h.at = ""
+    h.back = []
+    h.memory = bleet.files.Memory.new()
+    h.w.send(bleet.talk.OK, "")
 }
 
 /// Takes a folder for itself. False when somebody has it.

@@ -26,6 +26,8 @@ const LOOK_MS: u64 = 600_000
 const RUNS_MS: u64 = 15_000
 const BAPI_MS: u64 = 120_000
 const QUIET_MS: u64 = 2
+/// How long a helper waits for another job.
+const SPARE_MS: u64 = 600_000
 /// Pieces of a log for one connection before the others get their turn.
 const MOST_BLOCKS: u64 = 32
 const LOGINS_MS: u64 = 3_600_000
@@ -45,6 +47,10 @@ pub enum Role {
     Peer { p: u64 }
     /// Our own process that touches a job's files.
     Hands
+    /// One whose job is over. It keeps what it is, the jobs' user, for the next job.
+    Resting
+    /// It has let go of its last job.
+    Spare
     /// The one that clears old folders away.
     Sweeper
     /// To the cloud machine with this number, for its state.
@@ -255,6 +261,7 @@ fn Serve.drop_conn(mut s: Serve, i: u64) needs { std.sys.Host, bleet.sys.C, mutu
     match s.conns[i].role {
         .Peer { p } => { s.peers[p].conn = NONE; s.peers[p].dial_at = s.now + REDIAL_MS },
         .Hands => s.hands_gone(id),
+        .Resting | .Spare => {},
         .Sweeper => { s.user_asked = true; if !s.user_ok { s.swept = s.now.saturating_sub(SWEEP_MS - 30_000) } },
         .Called => {
             s.caller_gone(id, s.conns[i].ended)
@@ -315,7 +322,8 @@ priv fn Serve.turn(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Nativ
 /// Ends connections that are over, and watches the others for what they can do next.
 priv fn Serve.look_at(mut s: Serve, i: u64) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
     let quiet = s.now - s.conns[i].w.heard
-    let local = s.conns[i].role == .Hands || s.conns[i].role == .Sweeper
+    let local = s.conns[i].role == .Hands || s.conns[i].role == .Sweeper || s.conns[i].role == .Resting || s.conns[i].role == .Spare
+    if s.conns[i].role == .Spare && s.now - s.conns[i].asked > SPARE_MS { s.drop_conn(i); return }
     let most = if !s.conns[i].w.is_open() { REDIAL_MS } else if s.conns[i].role is .Through { .. } { TUNNEL_MS } else { SILENT_MS + REDIAL_MS }
     // Whom we do not read for now cannot be blamed for being silent.
     if s.is_held(i) { s.conns[i].w.heard = s.now }
@@ -358,7 +366,7 @@ priv fn Serve.apply(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Nati
         peers.push(p)
     }
     // Every connection was checked against the old list, so all start anew. Jobs do not notice.
-    for i in 0..s.conns.len() { if s.conns[i].role == .Called || s.conns[i].role is .Peer { .. } { s.drop_conn(i) } }
+    for i in 0..s.conns.len() { if s.conns[i].role == .Called || s.conns[i].role is .Peer { .. } || s.conns[i].role == .Spare || s.conns[i].role == .Resting { s.drop_conn(i) } }
     s.circle.close()
     s.circle = circle
     s.history = history
@@ -668,6 +676,9 @@ priv fn Serve.hear_all(mut s: Serve, i: u64) needs { std.sys.Host, bleet.sys.C, 
 priv fn Serve.hear(mut s: Serve, i: u64, m: bleet.wire.Message) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
     match s.conns[i].role {
         .Hands => { s.hear_hands(i, m); return },
+        // What it still had to say about its last job came before this.
+        .Resting => { if m.kind == bleet.talk.OK { s.conns[i].role = .Spare; s.conns[i].asked = s.now }; return },
+        .Spare => return,
         .Sweeper => { s.hear_sweeper(i, m); return },
         .Boat { b } => { s.hear_boat(b, m); return },
         .Through { .. } => { s.hear_through(i, m); return },
