@@ -16,13 +16,18 @@ pub struct Start { pub pipes: str, pub cwd: str, pub stdin: bool, pub argv: Vec<
 
 /// Folders kept for the next job, and what to delete.
 @derive(std.Json)
-pub struct Sweep { pub busy: Vec<str>, pub older_s: u64, pub oldest: bool }
+pub struct Sweep {
+    pub busy: Vec<str>, pub older_s: u64,
+    /// Somebody waits for the disk: the oldest go, until so many megabytes are free and so many files can be made.
+    pub oldest: bool, pub free_mb: u64 = 0, pub files: u64 = 0,
+}
 
 @derive(std.Json)
 pub struct Kept { pub names: Vec<str> }
 
 const BLOCK: u64 = 1 << 20
 const BACKLOG: u64 = 4 << 20
+const SWEEP_FOR_MS: u64 = 3000
 
 priv struct Hands {
     /// `new`: nothing was in its folder when it took it.
@@ -140,6 +145,7 @@ priv fn Hands.take(mut h: Hands, at: str) -> bool needs { std.sys.Fs, bleet.sys.
 priv fn Hands.settle(mut h: Hands, body: [u8]) needs { std.sys.Host, bleet.sys.C, mutual.Native } {
     let .Ok(w) = try std.json.decode_bytes<Work>(body) else { h.refuse("a broken request"); return }
     if !h.at.is_empty() { return }
+    defer { h.touch() }
     if !w.at.is_empty() {
         // Its last helper may be on its way out, and holds the folder until then.
         let mine = false
@@ -255,25 +261,39 @@ pub fn push_files(mut out: bleet.files.Sender, mut w: bleet.wire.Wire) needs { b
     }
 }
 
-/// Deletes folders nobody used for long, and with `oldest` the oldest one in any case.
+/// Leaves the time of this use in the folder, so that a sweep knows how old it is.
+priv fn Hands.touch(h: Hands) needs { bleet.sys.C } { if h.lock >= 0 { let _ = try bleet.sys.C.pwrite(h.lock, "x", 0) } }
+
+priv fn used_at(at: str) -> i64 needs { bleet.sys.C } {
+    let last: i64 = 0
+    for f in ["index", "lock"] { if bleet.sys.look("$at/$f") is .Some(st) { last = std.num.max(last, st.modified.ns) } }
+    last
+}
+
+/// Deletes folders nobody used for long, and with `oldest` the oldest ones until there is room.
 priv fn Hands.sweep(mut h: Hands, body: [u8]) needs { std.sys.Host, bleet.sys.C, mutual.Native } {
     let .Ok(s) = try std.json.decode_bytes<Sweep>(body) else { return }
     let names: Vec<str> = []
     let all: Vec<(i64, str)> = []
     for e in std.sys.Fs.list(h.base) ?? [] {
         let at = "${h.base}/${e.name}"
-        let used = if bleet.sys.look("$at/index") is .Some(st) { st.modified.ns } else { 0 }
+        let used = used_at(at)
         if e.name.starts_with("old-") { let _ = try bleet.files.remove_all(at); continue }
         names.push(e.name.clone())
         if !s.busy.contains(at) { all.push((used, e.name.clone())) }
     }
     all.sort_by { a, b => a.0.cmp(b.0) }
     let wall = std.sys.Clock.wall().ns
+    let began = now()
+    // A little more than was asked for, so that the next one need not wait again.
+    let spare = (bleet.sys.nodes(h.base) ?? (0, 0)).0 / 100
     for i in 0..all.len() {
-        if !(s.oldest && i == 0) && (wall - all[i].0) / 1_000_000_000 < s.older_s.to_i64() { continue }
+        // Not for long: meanwhile the list of folders in use grows old.
+        let more = s.oldest && (i == 0 || now() - began < SWEEP_FOR_MS && ((bleet.sys.disk(h.base) ?? (0, std.u64.MAX)).1 >> 20 < s.free_mb + s.free_mb / 10 || bleet.room.files_free(h.base) < s.files + spare))
+        if !more && (wall - all[i].0) / 1_000_000_000 < s.older_s.to_i64() { continue }
         let at = "${h.base}/${all[i].1}"
         // Out of the way at once, so that no job takes it while it is being deleted.
-        if h.take(at) && (try std.sys.Fs.rename(at, "${h.base}/old-${all[i].1}")).is_ok() { let _ = try bleet.files.remove_all("${h.base}/old-${all[i].1}"); names = [n.clone() for n in names if n != all[i].1] }
+        if h.take(at) && used_at(at) == all[i].0 && (try std.sys.Fs.rename(at, "${h.base}/old-${all[i].1}")).is_ok() { let _ = try bleet.files.remove_all("${h.base}/old-${all[i].1}"); names = [n.clone() for n in names if n != all[i].1] }
         if h.lock >= 0 { let _ = bleet.sys.C.close(h.lock); h.lock = -1; h.at = "" }
     }
     h.w.send_json(bleet.talk.SWEEP, Kept { names })

@@ -47,6 +47,7 @@ pub shareable extern service C {
     @target(os: "macos") fn mac_peer(fd: i32, mut user: u32, mut group: u32) -> i32 = "getpeereid";
     fn flock(fd: i32, how: i32) -> i32 = "flock";
     fn socketpair(family: i32, kind: i32, protocol: i32, mut fds: std.sys.PipePair) -> i32 = "socketpair";
+    fn alarm(seconds: u32) -> u32 = "alarm";
     fn waitpid(pid: i32, mut status: i32, flags: i32) -> i32 = "waitpid";
 }
 
@@ -79,6 +80,16 @@ pub fn disk(path: str) -> Option<(u64, u64)> needs { C } {
     // Linux: f_bsize, f_frsize, f_blocks, f_bfree, f_bavail as words. macOS: the counts are 32 bits.
     if std.os.linux() { return .Some((b[2].saturating_mul(b[1]), b[4].saturating_mul(b[1]))) }
     .Some(((b[2] & 0xffff_ffff).saturating_mul(b[1]), (b[3] & 0xffff_ffff).saturating_mul(b[1])))
+}
+
+/// Files that the disk can hold in all, and how many more an ordinary user can make. `.None` where the
+/// file system sets no number.
+pub fn nodes(path: str) -> Option<(u64, u64)> needs { C } {
+    let b: [u64; 32] = [0; 32]
+    if C.statvfs(cpath(path), mut b) != 0 { return .None }
+    let all = if std.os.linux() { b[5] } else { b[3] >> 32 }
+    if all == 0 { return .None }
+    .Some((all, if std.os.linux() { b[7] } else { b[4] >> 32 }))
 }
 
 /// Bytes that are taken on the disk that holds `path`, whoever they belong to.

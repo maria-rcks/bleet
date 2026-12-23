@@ -44,7 +44,11 @@ def folder(machines, key):
     return d
 
 
-owner, home, agent = there("id -un; echo $HOME; pgrep -xo bleet").stdout.split()
+AGENT = "XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user show bleet -p MainPID --value"
+owner, home, agent = there("id -un; echo $HOME; " + AGENT).stdout.split()
+# A command whose keeper is gone: nobody ever opens the other ends of its pipes. It is looked at again at the end.
+there("mkdir -m 711 /tmp/safety-alone && cd /tmp/safety-alone && mkfifo -m 666 out err say in go; (sudo -n -u bleet-jobs /usr/local/bin/bleet __run /tmp/safety-alone /tmp 0 true > /dev/null 2>&1 < /dev/null &)")
+alone, alone_since = there("pgrep -u bleet-jobs -f safety-alon[e]").stdout.split(), time.time()
 p = job("id -un; echo works")
 claim("a job runs, as a user of its own", p.returncode == 0 and p.stdout.split()[0] not in (owner, "root") and "works" in p.stdout, p)
 for what, cmd in (("read the owner's home folder", f"ls {home}"), ("read the machine's key", f"cat {home}/.config/bleet/key"), ("read the environment of the agent", f"cat /proc/{agent}/environ"),
@@ -52,7 +56,7 @@ for what, cmd in (("read the owner's home folder", f"ls {home}"), ("read the mac
                   ("write into the owner's folder of jobs", f"touch {home}/.local/share/bleet/jobs/x")):
     p = job(f"{cmd} >/dev/null 2>&1 && echo DID")
     claim(f"a job cannot {what}", "DID" not in p.stdout and p.returncode != 125, p)
-claim("the agent still runs", there("pgrep -xo bleet").stdout.strip() == agent)
+claim("the agent still runs", there(AGENT).stdout.strip() == agent)
 
 p = job("setsid sh -c 'sleep 30' >/dev/null 2>&1 & echo started")
 time.sleep(1.5)
@@ -135,7 +139,7 @@ with socket.create_connection((HOST, int(PORT)), timeout=5) as s:
     except OSError:
         pass
 claim("noise gets at most a TLS alert and no word", len(got) <= 16, got[:40])
-claim("and the agent still runs", there("pgrep -xo bleet").stdout.strip() == agent)
+claim("and the agent still runs", there(AGENT).stdout.strip() == agent)
 
 p = subprocess.run(["sudo", "env", f"BLEET_CONFIG={CONF}", "timeout", "5", "bleet", "serve"], capture_output=True, text=True)
 claim("the agent refuses to run as root", p.returncode not in (0, 124) and "root" in p.stderr, p)
@@ -150,6 +154,14 @@ lie = {**LIST, "machines": [{**m, "from": [ON]} if m["name"] == ME["name"] else 
 there("mkdir -p /tmp/safety-lie/w && chmod 700 /tmp/safety-lie && cat > /tmp/safety-lie/bleet.json && cp ~/.config/bleet/key /tmp/safety-lie/key && echo x > /tmp/safety-lie/w/x", input=json.dumps(lie))
 p = there(f"cd /tmp/safety-lie/w && BLEET_CONFIG=/tmp/safety-lie timeout 20 bleet run --quiet --on {ME['name']} --cores 1 --memory 256m -- 'echo DID'; echo code $?; rm -rf /tmp/safety-lie")
 claim("a machine takes jobs only from those in its own `from`", "DID" not in p.stdout and "code 125" in p.stdout, p)
+for _ in range(12):
+    job("true")
+time.sleep(3)
+p = there(f"ps -o stat=,args= --ppid $({AGENT}) | grep ^Z")
+claim("the agent collects every process it started", p.stdout == "", p)
+time.sleep(max(0, 32 - (time.time() - alone_since)))
+p = there("pgrep -u bleet-jobs -f safety-alon[e]; rm -rf /tmp/safety-alone")
+claim("a command whose keeper is gone ends by itself", alone and p.stdout == "", (alone, p))
 shutil.rmtree(work)
 print("all hold" if not bad else f"{bad} broken")
 sys.exit(1 if bad else 0)

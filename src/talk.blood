@@ -68,6 +68,8 @@ pub struct Ask {
     pub what: str,
     /// Bytes in the folder, to judge how long sending takes.
     pub bytes: u64 = 0,
+    /// Files in it, which the disk must be able to hold.
+    pub files: u64 = 0,
     /// Set by a machine that passes a job on to a cloud machine: the job's number, and who sent it.
     pub id: str = "", pub behalf: str = "",
 }
@@ -90,10 +92,10 @@ pub struct Offer {
     pub id: str, pub known: bool, pub busy: u64, pub cores_free: u64, pub memory_free_mb: u64,
     /// The cloud machine behind this offer, and how long until it runs.
     pub boat: str = "", pub starts_s: u64 = 0, pub cost: u64 = 0,
-}
-
     /// It understands `ALL_FILES`.
     pub all: bool = false,
+}
+
 @derive(std.Json)
 pub struct Why { pub why: str }
 

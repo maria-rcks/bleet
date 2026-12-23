@@ -67,7 +67,7 @@ def results(k, big, code="0"):
     """A job makes files and says what they are. They have to be here, all of them, or it has to say so."""
     d = folder()
     mark = f"/var/tmp/mark-{os.urandom(6).hex()}"
-    p = subprocess.run([*RUN, "--back", "out", "--", f"echo ran >> {mark}; mkdir -p out/deep; head -c {big} /dev/urandom > out/big; for i in 1 2 3 4 5 6 7 8; do echo $i $RANDOM > out/deep/$i; done; cd out; find . -type f | sort | xargs sha256sum"],
+    p = subprocess.run([*RUN, "--back", "out", "--", f"set -e; echo ran >> {mark}; mkdir -p out/deep; head -c {big} /dev/urandom > out/big; for i in 1 2 3 4 5 6 7 8; do echo $i $RANDOM > out/deep/$i; done; cd out; find . -type f | sort | xargs sha256sum"],
                        cwd=d, capture_output=True, timeout=400)
     here = b"".join(hashlib.sha256(open(os.path.join(d, "out", n), "rb").read()).hexdigest().encode() + b"  " + n.encode() + b"\n" for n in sorted(["./big", *[f"./deep/{i}" for i in range(1, 9)]]) if os.path.exists(os.path.join(d, "out", n)))
     judge("results", p, here == p.stdout and here.count(b"\n") == 9, f"here {here.count(bytes([10]))} files, there {p.stdout.count(bytes([10]))}, same {here == p.stdout}")
@@ -79,6 +79,19 @@ def results(k, big, code="0"):
             bad.append(f"results: it ran, and nobody said where the results are: {p.stderr[-300:]!r}")
         if any(x.startswith(".bleet-") for x in os.listdir(d)):
             bad.append(f"results: something half done was left: {os.listdir(d)}")
+    shutil.rmtree(d)
+
+
+def sent(k, files, size):
+    """A folder that the machine has never seen. The job must find every file, whole, and none that is not ours."""
+    d = folder()
+    for i in range(files):
+        os.makedirs(f"{d}/{i % 7}", exist_ok=True)
+        open(f"{d}/{i % 7}/{i}", "wb").write(os.urandom(size) if i % 2 else b"%d %d\n" % (k, i) * (size // 12))
+    look = "find . -type f | LC_ALL=C sort | xargs sha256sum"
+    want = subprocess.run(["sh", "-c", look], cwd=d, capture_output=True).stdout
+    p = subprocess.run([*RUN, "--", look], cwd=d, capture_output=True, timeout=400)
+    judge("folder", p, p.stdout == want, f"the job saw {p.stdout.count(bytes([10]))} of {files + 1} files, or other ones")
     shutil.rmtree(d)
 
 
@@ -124,7 +137,7 @@ def printed(k, lines):
 
 def sweep():
     """One break per job, a little later each time, from before the first word to after the last."""
-    for name, job, end, step in (("results", lambda k: results(k, 3_000_000), 0.75, 0.0075), ("input", lambda k: typed(k, 4000, 0), 0.4, 0.008)):
+    for name, job, end, step in (("folder", lambda k: sent(k, 60, 400_000), 0.6, 0.0075), ("results", lambda k: results(k, 3_000_000), 0.75, 0.0075), ("input", lambda k: typed(k, 4000, 0), 0.4, 0.008)):
         for restart in (False, True):
             n = int(end / step) if not restart else 24
             for i in range(n):
@@ -147,7 +160,7 @@ def storm():
         while time.time() < stop:
             k += 1
             f(k, *a)
-    for f, *a in ((results, 40_000_000), (results, 200_000), (typed, 500, 0.01), (typed, 300_000, 0), (typed, 60, 0.1), (printed, 400)):
+    for f, *a in ((results, 40_000_000), (results, 200_000), (sent, 300, 100_000), (typed, 500, 0.01), (typed, 300_000, 0), (typed, 60, 0.1), (printed, 400)):
         t = threading.Thread(target=many, args=(f, *a))
         t.start()
         jobs.append(t)

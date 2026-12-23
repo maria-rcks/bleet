@@ -55,13 +55,13 @@ pub fn keep(dir: str) -> u8 needs { std.sys.Host, bleet.sys.C } {
     std.sys.Process.ignore_sigpipe()
     let spec = std.json.decode<Spec>(bleet.sys.text("$dir/spec.json")) catch { _ => return 125 }
     let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC | std.os.O_CLOEXEC
-    let end = bleet.sys.C.open(bleet.sys.cpath("$dir/end"), flags, 0o600) catch { _ => return 125 }
+    let end = bleet.sys.C.open(bleet.sys.cpath("$dir/end"), flags, 0o600) catch { _ => { drop_pipes(spec.pipes); return 125 } }
     // Held until this process ends. An agent that was restarted meanwhile sees by it that the note comes.
     let _ = bleet.sys.C.flock(end, 6)
     let blank = std.bytes.Bytes.new()
     blank.resize(NOTE, ' ')
     let _ = try bleet.sys.write_all(end, blank)
-    let log = bleet.sys.C.open(bleet.sys.cpath("$dir/log"), flags, 0o600) catch { _ => return 125 }
+    let log = bleet.sys.C.open(bleet.sys.cpath("$dir/log"), flags, 0o600) catch { _ => { drop_pipes(spec.pipes); return 125 } }
     let note = watch(dir, spec, log)
     let text = std.json.encode(note)
     let _ = try bleet.sys.C.pwrite(end, text, 0)
@@ -248,6 +248,8 @@ priv fn Watch.want_room(mut w: Watch) needs { std.sys.Poll } {
 pub fn run(args: Vec<str>) -> u8 needs { std.sys.Host, bleet.sys.C } {
     if args.len() < 4 { return 125 }
     let at = args[0].clone()
+    // When the keeper is gone nobody ever opens the other ends. Then this process ends by itself.
+    let _ = bleet.sys.C.alarm((START_MS / 1000).to_u32())
     let say = open_pipe(at, 2, std.os.O_WRONLY)
     let go = open_pipe(at, 4, std.os.O_RDONLY)
     let out = open_pipe(at, 0, std.os.O_WRONLY)
@@ -259,6 +261,7 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Host, bleet.sys.C } {
     if (try bleet.sys.write_all(say, "here ${std.sys.Process.pid()}\n")) is .Err(_) { return 125 }
     let b: [u8; 1] = [0]
     if (bleet.sys.C.read(go, mut b) ?? 0) != 1 || b[0] != 'g' { return 125 }
+    let _ = bleet.sys.C.alarm(0)
     let _ = bleet.sys.C.close(go)
     let _ = bleet.sys.C.nice(10)
     let _ = try std.sys.Fs.make_dir_all(args[1])

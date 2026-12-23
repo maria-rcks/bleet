@@ -53,6 +53,7 @@ fn Serve.room(s: Serve) -> bleet.room.Room needs { bleet.sys.C, std.sys.Fs } {
         memory: s.state.memory_mb, used: s.state.used_mb, jobs_used: s.state.jobs_mb,
         limit_mb: std.num.min(if m.memory_gb > 0 { m.memory_gb * 1024 } else { s.state.memory_mb * 3 / 4 }, s.state.memory_mb),
         disk_free: (bleet.sys.disk(if home.is_empty() { s.cfg.dir } else { home }) ?? (0, 0)).1 >> 20, spare: s.kept.len() > s.busy_places().len(), min_free: m.min_free_gb * 1024, wait_memory: s.state.wait_memory,
+        files_free: bleet.room.files_free(if home.is_empty() { s.cfg.dir } else { home }),
     }
 }
 
@@ -73,7 +74,7 @@ fn Serve.offer(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, s
         let i = q.1
         let .Some(ask) = s.conns[i].ask.clone() else { continue }
         let who = s.conns[i].w.who.clone()
-        let verdict: bleet.room.Verdict = if !s.state.takes { .Never { why: s.state.why_not.clone() } } else if !s.may_send(who) { .Never { why: "it takes no jobs from $who" } } else { r.judge(ask.cores, ask.memory_mb, ask.bytes >> 20) }
+        let verdict: bleet.room.Verdict = if !s.state.takes { .Never { why: s.state.why_not.clone() } } else if !s.may_send(who) { .Never { why: "it takes no jobs from $who" } } else { r.judge(ask.cores, ask.memory_mb, ask.bytes >> 20, ask.files) }
         // A cloud machine, when there is no room here or the owner would rather have it there.
         if s.may_send(who) && s.boat_for(ask) is .Some(spot) {
             let here = s.mine().cost + s.others / std.num.max(s.state.cores, 1) / 100
@@ -83,7 +84,7 @@ fn Serve.offer(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, s
         if verdict is .Never { .. } && s.may_send(who) && s.mine().boat is .Some(c) && bleet.boat.size_for(ask.cores, ask.memory_mb, c.size) is .Some(_) { s.keep_waiting(i, "its cloud machines are busy"); continue }
         match verdict {
             .Never { why } => { s.conns[i].ask = .None; s.conns[i].w.send_json(bleet.talk.NO, bleet.talk.Why { why }) },
-            .Later { why } => { held_up = true; if r.disk_free < r.min_free + (ask.bytes >> 20) { s.crowded = true }; s.keep_waiting(i, why) },
+            .Later { why } => { held_up = true; if r.is_crowded(ask.bytes >> 20, ask.files) { s.crowded = true; s.need = (std.num.max(s.need.0, r.min_free + (ask.bytes >> 20)), std.num.max(s.need.1, ask.files + 1)) }; s.keep_waiting(i, why) },
             .Fits => {
                 if held_up { s.keep_waiting(i, "others wait for it already"); continue }
                 s.hold(i, ask, r)
@@ -140,6 +141,7 @@ fn Serve.caller_gone(mut s: Serve, id: str, ended: bool) needs { std.sys.Host, b
 priv fn Serve.start_hands(mut s: Serve, role: Role) -> Option<u64> needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
     let argv: Vec<str> = [bleet.keeper.sudo(), "-n", "-H", "-u", s.cfg.jobs_user.clone(), s.self_path.clone(), "__hands"]
     let .Some(started) = bleet.sys.start_talking(argv) else { return .None }
+    s.strays.push(started.0)
     let w = bleet.wire.plain(started.1, "hands", s.now)
     .Some(s.add(move w, role))
 }
@@ -449,7 +451,13 @@ pub fn start_alone(cmd: std.sys.Command) -> i32 needs { std.sys.Process } {
 
 /// Notices jobs that ended, and offers nobody took.
 fn Serve.follow_jobs(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
-    // Whatever we started and nobody waits for by number.
+    // Helpers and keepers that ended are collected, or the system would keep a place for each of them.
+    if s.now - s.reaped >= 1_000 {
+        s.reaped = s.now
+        for j in 0..s.jobs.len() { if s.jobs[j].stage == .Done && s.jobs[j].pid > 0 { s.strays.push(s.jobs[j].pid); s.jobs[j].pid = 0 } }
+        let status: i32 = 0
+        s.strays = [p for p in s.strays if bleet.sys.C.waitpid(p, mut status, 1) == 0]
+    }
     let j: u64 = 0
     while j < s.jobs.len() {
         match s.jobs[j].stage {
@@ -581,11 +589,14 @@ fn Serve.sweep(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, s
         let _ = s.jobs.remove(j) ?? break
     }
     if s.mine().from.is_empty() || !s.groups.ok() { return }
-    if s.swept > 0 && s.now - s.swept < SWEEP_MS && !(s.crowded && s.now - s.swept > 10_000) { return }
+    if s.swept > 0 && s.now - s.swept < SWEEP_MS && !(s.crowded && s.now - s.swept > 4_000) { return }
+    // One at a time: the last one may still be deleting.
+    if s.conns.any({ c => c.w.fd >= 0 && c.role == .Sweeper }) { return }
     s.swept = s.now
     let .Some(h) = s.start_hands(.Sweeper) else { return }
-    s.conns[h].w.send_json(bleet.talk.SWEEP, bleet.hands.Sweep { busy: s.busy_places(), older_s: KEEP_WORK_S, oldest: s.crowded })
+    s.conns[h].w.send_json(bleet.talk.SWEEP, bleet.hands.Sweep { busy: s.busy_places(), older_s: KEEP_WORK_S, oldest: s.crowded, free_mb: s.need.0, files: s.need.1 })
     s.crowded = false
+    s.need = (0, 0)
 }
 
 fn Serve.hear_sweeper(mut s: Serve, h: u64, m: bleet.wire.Message) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {

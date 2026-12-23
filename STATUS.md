@@ -60,12 +60,13 @@ Two machines that nobody needs are enough: one that sends jobs, and one that tak
 | Machines take jobs only from those in their own `from`. The agent refuses to run as root or on a public address, and listens on its private one only | `test/safety.py`, `src/config.blood` |
 | Input, output and results arrive whole or the job fails and says so, whenever a connection is cut, the network goes silent or the agent restarts. A command runs at most once | `test/cuts.py` |
 | Results wait for a caller that was killed. A job never takes half an input for a whole one. One that is interrupted does not go on alone | `test/cuts.py`, parts `gone` and `early` |
+| The agent collects every process it starts, and a command whose keeper was killed ends by itself | `test/safety.py` |
 | The page's server outlives browsers that vanish in the middle of anything | `test/vanish.py` |
 | Every line of many quick jobs arrives | `test/many.sh` |
 | A folder arrives as it is, whatever changed on either side | `blood test src/files.blood -k "random edits"` |
 | Nothing personal is in the page's data | `src/page.blood` |
 
-Not in a test here, only tried by hand: a power loss, a full disk, a clock that is hours off, replacing and withdrawing keys, and cloud machines.
+Not in a test here, only tried by hand: a power loss, a disk without room for bytes or for files (old folders go until there is room, and the job waits meanwhile), a clock that is hours off, replacing and withdrawing keys, and cloud machines.
 
 ## Not done
 

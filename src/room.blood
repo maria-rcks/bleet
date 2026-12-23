@@ -8,6 +8,8 @@ pub struct Room {
     pub cores: u64, pub others: u64, pub steal: u64, pub limit_cores: u64, pub given_cores: u64,
     pub memory: u64, pub used: u64, pub jobs_used: u64, pub limit_mb: u64, pub given_mb: u64,
     pub disk_free: u64, pub min_free: u64, pub wait_memory: u64,
+    /// How many files can still be made, less a fiftieth of all that the disk can hold.
+    pub files_free: u64,
     /// Folders of earlier jobs could be deleted to make room on the disk.
     pub spare: bool,
 }
@@ -23,11 +25,19 @@ pub fn Room.memory_left(r: Room) -> u64 {
     std.num.min(r.limit_mb.saturating_sub(r.given_mb), r.memory.saturating_sub(r.used).saturating_sub(promised).saturating_sub(r.memory / 20))
 }
 
-pub fn Room.judge(r: Room, cores: u64, memory_mb: u64, bytes_mb: u64) -> Verdict {
+/// The disk has no room for that much, or for that many files.
+pub fn Room.is_crowded(r: Room, bytes_mb: u64, files: u64) -> bool { r.disk_free < r.min_free.saturating_add(bytes_mb) || r.files_free <= files }
+
+/// Files that can still be made on the disk that holds `at`, less the reserve.
+pub fn files_free(at: str) -> u64 needs { bleet.sys.C } {
+    match bleet.sys.nodes(at) { .Some(n) => n.1.saturating_sub(n.0 / 50), .None => std.u64.MAX }
+}
+
+pub fn Room.judge(r: Room, cores: u64, memory_mb: u64, bytes_mb: u64, files: u64) -> Verdict {
     if cores == 0 || memory_mb == 0 { return .Never { why: "a job needs at least one core and some memory" } }
     if cores > r.limit_cores / 1000 { return .Never { why: "it gives at most ${r.limit_cores / 1000} cores" } }
     if memory_mb > r.limit_mb { return .Never { why: "it gives at most ${r.limit_mb / 1024} GB of memory" } }
-    if r.disk_free < r.min_free.saturating_add(bytes_mb) { return if r.spare { .Later { why: "it is making room on its disk" } } else { .Never { why: "its disk is nearly full" } } }
+    if r.is_crowded(bytes_mb, files) { return if r.spare { .Later { why: "it is making room on its disk" } } else { .Never { why: "its disk is nearly full" } } }
     if r.wait_memory > 200 { return .Later { why: "it is short of memory" } }
     if memory_mb > r.memory_left() { return .Later { why: "${r.memory_left() / 1024} GB of memory free" } }
     if cores * 1000 > r.cores_left() { return .Later { why: "${r.cores_left() / 1000} cores free" } }
@@ -44,24 +54,26 @@ pub fn Room.lid(r: Room) -> u64 {
 }
 
 fn example() -> Room {
-    Room { cores: 16000, others: 1000, steal: 0, limit_cores: 12000, given_cores: 0, memory: 32000, used: 4000, jobs_used: 0, limit_mb: 24000, given_mb: 0, disk_free: 100000, min_free: 10000, wait_memory: 0, spare: false }
+    Room { cores: 16000, others: 1000, steal: 0, limit_cores: 12000, given_cores: 0, memory: 32000, used: 4000, jobs_used: 0, limit_mb: 24000, given_mb: 0, disk_free: 100000, min_free: 10000, wait_memory: 0, files_free: 100000, spare: false }
 }
 
 test "the same cores are never given twice, and the owner's work comes first" {
     let r = example()
-    assert r.judge(8, 8000, 0) is .Fits
-    assert Room { given_cores: 8000, given_mb: 8000, ..r }.judge(8, 8000, 0) is .Later { .. }
-    assert Room { others: 12000, ..r }.judge(8, 8000, 0) is .Later { .. }
-    assert r.judge(13, 1000, 0) is .Never { .. } && r.judge(1, 25000, 0) is .Never { .. } && r.judge(0, 1, 0) is .Never { .. }
+    assert r.judge(8, 8000, 0, 0) is .Fits
+    assert Room { given_cores: 8000, given_mb: 8000, ..r }.judge(8, 8000, 0, 0) is .Later { .. }
+    assert Room { others: 12000, ..r }.judge(8, 8000, 0, 0) is .Later { .. }
+    assert r.judge(13, 1000, 0, 0) is .Never { .. } && r.judge(1, 25000, 0, 0) is .Never { .. } && r.judge(0, 1, 0, 0) is .Never { .. }
     // Waiting helps only when something can be cleared away.
-    assert Room { disk_free: 10500, ..r }.judge(1, 100, 600) is .Never { .. } && Room { disk_free: 10500, spare: true, ..r }.judge(1, 100, 600) is .Later { .. }
+    assert Room { disk_free: 10500, ..r }.judge(1, 100, 600, 0) is .Never { .. } && Room { disk_free: 10500, spare: true, ..r }.judge(1, 100, 600, 0) is .Later { .. }
+    // Gigabytes are free, and yet no file can be made any more.
+    assert Room { files_free: 0, ..r }.judge(1, 100, 0, 0) is .Never { .. } && Room { files_free: 500, spare: true, ..r }.judge(1, 100, 0, 600) is .Later { .. }
     // 20 GB promised and 1 GB of it used: only what is left beyond the promise counts.
     assert Room { given_mb: 20000, jobs_used: 1000, used: 5000, ..r }.memory_left() == 4000
 }
 
 test "cores the provider takes are not there to give" {
     let r = Room { steal: 10400, ..example() }
-    assert r.cores_left() == 4600 && r.judge(4, 1000, 0) is .Fits && r.judge(6, 1000, 0) is .Later { .. } && r.lid() == 4100
+    assert r.cores_left() == 4600 && r.judge(4, 1000, 0, 0) is .Fits && r.judge(6, 1000, 0, 0) is .Later { .. } && r.lid() == 4100
 }
 
 test "the lid closes as the machine fills up, and never shuts" {

@@ -214,7 +214,7 @@ priv fn Run.reason(r: Run, i: u64, o: bleet.talk.Offer) -> str {
 
 /// Asks everyone, and returns the best machine with room. `.None` when a signal came first.
 priv fn Run.choose(mut r: Run, signals: std.sys.SignalWatcher) -> Option<Try> needs { std.sys.Host, bleet.sys.C, mutual.Native } fails { bleet.sys.Trouble } {
-    let ask = bleet.talk.Ask { cores: r.o.cores, memory_mb: r.o.memory_mb, folder: r.folder.clone(), what: r.what(), bytes: r.list.bytes }
+    let ask = bleet.talk.Ask { cores: r.o.cores, memory_mb: r.o.memory_mb, folder: r.folder.clone(), what: r.what(), bytes: r.list.bytes, files: r.list.items.len() }
     let all: Vec<Try> = []
     let start = now()
     for i in 0..r.cfg.machines.len() {
