@@ -5,6 +5,9 @@ namespace bleet.serve
 pub const SILENT_MS: u64 = 15_000
 const EVERY_MS: u64 = 2_000
 const REDIAL_MS: u64 = 5_000
+/// Files that crawl through boat's tunnel keep the other side silent for a while. A tunnel that is
+/// really gone closes its connections at once.
+const TUNNEL_MS: u64 = 120_000
 /// An offer that is not taken, or whose files stop coming, frees its room after this.
 const HOLD_MS: u64 = 20_000
 /// How long a finished job's folder waits for its results to be fetched.
@@ -277,7 +280,10 @@ priv fn Serve.turn(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Nativ
 priv fn Serve.look_at(mut s: Serve, i: u64) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
     let quiet = s.now - s.conns[i].w.heard
     let local = s.conns[i].role == .Hands || s.conns[i].role == .Sweeper
-    let late = !local && if s.conns[i].w.is_open() { quiet > SILENT_MS + REDIAL_MS } else { quiet > REDIAL_MS }
+    let most = if !s.conns[i].w.is_open() { REDIAL_MS } else if s.conns[i].role is .Through { .. } { TUNNEL_MS } else { SILENT_MS + REDIAL_MS }
+    // Whom we do not read for now cannot be blamed for being silent.
+    if s.is_held(i) { s.conns[i].w.heard = s.now }
+    let late = !local && quiet > most && !s.is_held(i)
     if s.conns[i].w.is_dead() || late { s.drop_conn(i); return }
     let want = s.conns[i].w.interest(s.is_held(i))
     let was = s.conns[i].watching

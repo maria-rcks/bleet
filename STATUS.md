@@ -27,7 +27,7 @@ Between four VMs in different places on a private WireGuard network that stands 
 | A clock four hours behind | jobs still ran from there, and the page warns |
 | An agent frozen, and the usual teller down | the next machine alerted after one minute, and said when both were back |
 | Real steal of 12% on one VM | shown, and subtracted from its room |
-| No machine had room | a cloud VM ran the job, 21 s from nothing, 2.5 s on one that was up |
+| No machine had room | a cloud VM ran the job: 16 s from nothing with 3.6 MB of files (4 of 4), 2.5 s on one that was up, 43 s with 85 MB |
 | boat's tunnel killed mid-job | whole output, right exit code |
 | A VM idle for its time; the agent gone for good | deleted both times, no other VM touched |
 | The agent | 0.08% of one core idle, 0.8% with jobs, 11 to 15 MB |

@@ -15,6 +15,8 @@ const CHOOSE_MS: u64 = 250
 const PATIENCE_MS: u64 = 120_000
 const ALIVE_MS: u64 = 5_000
 const DEAD_MS: u64 = 16_000
+/// While files are on their way the other side may have nothing to say for longer.
+const SENDING_MS: u64 = 120_000
 const BACKLOG: u64 = 4 << 20
 /// Bytes a second between two machines, until something better is known.
 const SPEED: u64 = 40 << 20
@@ -259,7 +261,7 @@ priv fn Run.hand_over(mut r: Run, mut w: bleet.wire.Wire, id: str, signals: std.
             if m.kind == bleet.talk.NO { done = .Some(.Failed { why: if (try std.json.decode_bytes<bleet.talk.Why>(m.body)) is .Ok(y) { y.why } else { "no reason given" } }) }
         }
         if move done is .Some(d) { break d }
-        if w.is_dead() || t - w.heard > DEAD_MS * 2 && w.waiting() == 0 { break .Failed { why: "the connection was lost" } }
+        if w.is_dead() || t - w.heard > SENDING_MS && t - w.sent < SENDING_MS / 2 || t - w.heard > SENDING_MS * 2 { break .Failed { why: "the connection was lost" } }
         // Whoever starts a cloud machine for us has to know that we still wait.
         if w.is_open() && t - w.sent > ALIVE_MS { w.send(bleet.talk.PING, "") }
         if out is .Some(_) {
