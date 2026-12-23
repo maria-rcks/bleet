@@ -4,7 +4,7 @@ namespace bleet.talk
 // Both ways.
 pub const STATE: u8 = 1
 /// Runs of agents that the other side has not heard of.
-pub const RUNS: u8 = 6
+pub const RUNS: u8 = 8
 pub const PING: u8 = 2
 /// File contents, as they are or compressed.
 pub const DATA: u8 = 3
@@ -214,4 +214,10 @@ test "a job's name keeps its words and loses addresses and paths" {
 test "a state from a newer machine is still read" {
     let s = std.json.decode<State>("{\"name\":\"a\",\"future\":[1,{\"x\":2}],\"cores\":4}")?
     assert s.name == "a" && s.cores == 4 && s.jobs.is_empty()
+}
+
+test "no two messages have the same number" {
+    let all: Vec<u8> = [STATE, RUNS, PING, DATA, ZDATA, FILES, WANT, ALL, ASK, TAKE, STDIN, SIGNAL, ATTACH, BACK, STOP, WORK, READY, SWEEP, OFFER, WAIT, NO, STARTED, LOG, END, OK, NOTE]
+    let seen: Set<u8> = Set.new()
+    for k in all { assert seen.insert(k) }
 }
