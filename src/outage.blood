@@ -1,0 +1,113 @@
+/// Outages stay on the page until the owner has clicked them away, so that one during the night is not
+/// missed. Every agent writes down what it saw. Agents tell each other their outages and the clicks, so
+/// each page shows the same, and a click on one counts on all.
+namespace bleet.outage
+
+/// Times are in seconds since 1970, by the clock of whoever wrote it down. `to_s` is 0 while it lasts.
+@derive(std.Json, Eq)
+pub struct Outage { pub name: str, pub from_s: i64, pub to_s: i64 = 0 }
+
+/// Everything about `name` that ended before `until_s` has been seen.
+@derive(std.Json, Eq)
+pub struct Mark { pub name: str, pub until_s: i64 }
+
+@derive(std.Json)
+pub struct Book { pub all: Vec<Outage> = [], pub marks: Vec<Mark> = [] }
+
+/// Shorter silences are restarts, and leave nothing behind.
+pub const LEAST_S: i64 = 60
+const KEEP_S: i64 = 30 * 86_400
+const MOST: u64 = 100
+/// Two agents never notice the same outage at the same second.
+const SLACK_S: i64 = 120
+
+pub fn load(path: str) -> Book needs { std.sys.Fs } { std.json.decode<Book>(bleet.sys.text(path)) catch { _ => Book {} } }
+
+pub fn Book.save(b: Book, path: str) needs { std.sys.Fs } { let _ = try bleet.sys.replace(path, std.json.encode(b)) }
+
+pub fn Book.seen_until(b: Book, name: str) -> i64 {
+    for m in b.marks { if m.name == name { return m.until_s } }
+    0
+}
+
+/// Notes who is down and who is back. True when something changed.
+pub fn Book.note(mut b: Book, all: Vec<bleet.talk.Seen>, me: str, wall_s: i64) -> bool {
+    let changed = false
+    // Whoever hears nobody is more likely cut off itself, and the others will write that down.
+    let hears = all.len() <= 2 || all.any({ x => !x.down && x.name != me })
+    for x in all {
+        if x.name == me || x.sleeps { continue }
+        let open = b.all.any({ o => o.name == x.name && o.to_s == 0 })
+        if x.down && !open && hears && x.silent_ms >= LEAST_S.to_u64() * 1000 {
+            b.all.push(Outage { name: x.name.clone(), from_s: wall_s - (x.silent_ms / 1000).to_i64() })
+            changed = true
+        }
+        if !x.down && open && x.silent_ms < 15_000 && x.state is .Some(_) {
+            for o in mut b.all { if o.name == x.name && o.to_s == 0 { o.to_s = std.num.max(wall_s, o.from_s) } }
+            changed = true
+        }
+    }
+    let count = b.all.len()
+    b.tidy(wall_s)
+    changed || b.all.len() != count
+}
+
+/// This machine itself was off or frozen.
+pub fn Book.was_away(mut b: Book, me: str, from_s: i64, to_s: i64) { if to_s - from_s >= LEAST_S { b.all.push(Outage { name: me.clone(), from_s, to_s }) } }
+
+pub fn Book.mark(mut b: Book, name: str, until_s: i64) -> bool {
+    for m in mut b.marks { if m.name == name { if m.until_s >= until_s { return false }; m.until_s = until_s; return true } }
+    b.marks.push(Mark { name: name.clone(), until_s })
+    true
+}
+
+priv fn Book.tidy(mut b: Book, wall_s: i64) {
+    let marks = b.marks.clone()
+    b.all = [o.clone() for o in b.all if o.to_s == 0 || wall_s - o.to_s < KEEP_S && !marks.any({ m => m.name == o.name && m.until_s >= o.to_s })]
+    if b.all.len() > MOST { let cut = b.all.len() - MOST; b.all = b.all.slice(cut, b.all.len()) }
+}
+
+/// Outages that are over and not seen yet, from all agents, as one list: what overlaps is the same one.
+pub fn over(books: Vec<Vec<Outage>>, own: Book, names: Vec<str>) -> Vec<Outage> {
+    let all: Vec<Outage> = []
+    for b in books { for o in b { if o.to_s > 0 && o.to_s >= o.from_s && names.contains(o.name) && o.to_s > own.seen_until(o.name) { all.push(o.clone()) } } }
+    all.sort_by { a, b => a.from_s.cmp(b.from_s) }
+    let out: Vec<Outage> = []
+    for o in all {
+        let joined = false
+        for p in mut out { if p.name == o.name && o.from_s <= p.to_s + SLACK_S { p.to_s = std.num.max(p.to_s, o.to_s); joined = true } }
+        if !joined { out.push(o.clone()) }
+    }
+    out
+}
+
+/// Another agent's outages in our time. `off` is how far its clock is ahead of ours.
+pub fn shifted(all: Vec<Outage>, off: i64) -> Vec<Outage> {
+    [Outage { name: o.name.clone(), from_s: o.from_s - off, to_s: if o.to_s == 0 { 0 } else { o.to_s - off } } for o in all if o.from_s > 0 && o.from_s < 1 << 40 && o.to_s >= 0 && o.to_s < 1 << 40]
+}
+
+priv fn seen(name: str, silent_s: u64) -> bleet.talk.Seen { bleet.talk.Seen { name: name.clone(), state: .Some(bleet.talk.State { name: name.clone() }), silent_ms: silent_s * 1000, down: silent_s > 15 } }
+
+test "an outage is kept after it ends, until it is clicked away" {
+    let b = Book {}
+    assert !b.note([seen("a", 0), seen("b", 40), seen("c", 0)], "a", 1000) && b.all.is_empty()
+    assert b.note([seen("a", 0), seen("b", 70), seen("c", 0)], "a", 1030) && b.all.len() == 1 && b.all[0].from_s == 960
+    assert !b.note([seen("a", 0), seen("b", 90), seen("c", 0)], "a", 1050)
+    assert over([b.all.clone()], b, ["b"]).is_empty()
+    assert b.note([seen("a", 0), seen("b", 0), seen("c", 0)], "a", 5000) && b.all[0].to_s == 5000
+    assert over([b.all.clone()], b, ["b"]).len() == 1
+    // Clicked away while it lasted counts only for what was over by then.
+    assert b.mark("b", 4000) && over([b.all.clone()], b, ["b"]).len() == 1
+    assert b.mark("b", 5001) && !b.mark("b", 4000) && over([b.all.clone()], b, ["b"]).is_empty()
+    assert b.note([seen("a", 0), seen("b", 0), seen("c", 0)], "a", 5002) && b.all.is_empty()
+}
+
+test "an agent that hears nobody writes nothing down, and what two agents saw is one outage" {
+    let b = Book {}
+    assert !b.note([seen("a", 0), seen("b", 900), seen("c", 900)], "a", 1000) && b.all.is_empty()
+    let one: Vec<Outage> = [Outage { name: "b", from_s: 100, to_s: 500 }, Outage { name: "gone", from_s: 1, to_s: 2 }]
+    // The other clock is an hour ahead.
+    let two = shifted([Outage { name: "b", from_s: 3712, to_s: 4110 }, Outage { name: "b", from_s: 9600, to_s: 9700 }], 3600)
+    let all = over([one, two], Book {}, ["a", "b"])
+    assert all.len() == 2 && all[0] == Outage { name: "b", from_s: 100, to_s: 510 } && all[1].from_s == 6000
+}

@@ -24,7 +24,10 @@ pub struct Machine {
     pub sleeps: bool = false,
     /// Services it is meant to run. One of them that does not run is a warning.
     pub services: Vec<str> = [],
-    /// A command that tells the owner something; the message is added as its last word.
+    /// T3 Code's database, when it is not `~/.t3/userdata/statev2.sqlite`.
+    pub t3: str = "",
+    /// A command that tells the owner something outside the page; the message is added as its last
+    /// word. Empty: nothing leaves the page.
     pub alert: Vec<str> = [],
     /// Cloud machines that this one, which has the login, may start when nobody has room.
     pub boat: Option<Boat> = .None,

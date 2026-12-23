@@ -19,6 +19,7 @@ const KEEP_JOBS_S: u64 = 86_400
 const KEEP_WORK_S: u64 = 7 * 86_400
 const SWEEP_MS: u64 = 3_600_000
 const HEALTH_MS: u64 = 60_000
+const THREADS_MS: u64 = 30_000
 const NONE: u64 = std.u64.MAX
 
 const LISTENER: u64 = 1
@@ -71,7 +72,7 @@ pub struct Serve {
     pub groups: bleet.groups.Groups, others: u64, steal: u64, jobs_us: u64, sampled: u64, boot: str,
     pub history: bleet.history.History, self_path: str, crowded: bool, changed: bool,
     teller: bleet.alert.Teller, began: bleet.alert.Began, born: u64,
-    vessels: Vec<Vessel>, passages: Vec<Passage>, billed: u64, bill_pid: i32, asked: u64, ask_pid: i32,
+    vessels: Vec<Vessel>, passages: Vec<Passage>, billed: u64, bill_pid: i32, asked: u64, ask_pid: i32, read_at: u64, read_pid: i32, pub book: bleet.outage.Book,
 }
 
 fn token(slot: u64, gen: u64) -> u64 { 256 + slot + (gen & 0xff_ffff) * (1 << 32) }
@@ -108,10 +109,14 @@ pub fn run() needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys }
         groups, others: 0, steal: 0, jobs_us: 0, sampled: 0, boot: bleet.sys.text("/proc/sys/kernel/random/boot_id").trim().clone(),
         history, self_path: std.sys.Process.self_path() ?? "", crowded: false, changed: false,
         teller: bleet.alert.Teller.load("${cfg.dir}/told.json"), began: bleet.alert.Began.new(), born: now,
-        vessels: [], passages: [], billed: 0, bill_pid: 0, asked: 0, ask_pid: 0,
+        vessels: [], passages: [], billed: 0, bill_pid: 0, asked: 0, ask_pid: 0, read_at: 0, read_pid: 0, book: bleet.outage.load("${cfg.dir}/outages.json"),
     }
     s.adopt()
     s.adopt_boats()
+    // We were off since the last minute in our own history. The others may have been too, so we write
+    // it down ourselves.
+    let last = s.history.lines[s.me].last() / 1_000_000_000
+    if last > 0 && !s.mine().sleeps { s.book.was_away(s.state.name, last + 60, s.wall / 1_000_000_000) }
     let readable = std.sys.Interest.of(.Readable)
     let _ = try std.sys.Poll.register(mut s.poller, listener, std.sys.Token { raw: LISTENER }, readable)
     if page >= 0 { let _ = try std.sys.Poll.register(mut s.poller, page, std.sys.Token { raw: PAGE }, readable) }
@@ -337,6 +342,11 @@ priv fn Serve.measure(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Na
     let ms = if s.sampled == 0 { 0 } else { s.now - s.sampled }
     s.sampled = s.now
     let m = s.mine()
+    if ms > SILENT_MS {
+        // It was this machine that stood still. Nobody else can be blamed for not being heard.
+        for p in mut s.peers { if p.heard > 0 { p.heard = std.num.min(p.heard + ms, s.now) } }
+        if !m.sleeps { s.book.was_away(m.name, s.wall / 1_000_000_000 - (ms / 1000).to_i64(), s.wall / 1_000_000_000) }
+    }
     let st = std.mem.replace(mut s.state, bleet.talk.State { name: "" })
     s.sampler.read(s.now, m.services, mut st)
     s.state = move st
@@ -366,6 +376,8 @@ priv fn Serve.measure(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Na
     s.measure_jobs(ms)
     s.measure_boats()
     s.measure_health()
+    s.measure_threads()
+    s.keep_book()
     s.publish()
     for p in 0..s.peers.len() { if s.peers[p].heard > 0 && s.now - s.peers[p].heard < SILENT_MS && s.peers[p].state is .Some(x) { s.history.add(p, s.wall, x) } }
     s.alert()
@@ -384,6 +396,46 @@ priv fn Serve.measure_health(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mu
         s.ask_pid = start_alone(cmd)
     }
     s.state.system = bleet.health.last(file, s.wall / 1_000_000_000)
+}
+
+/// The same for T3's threads, twice a minute.
+priv fn Serve.measure_threads(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    let file = "${s.cfg.dir}/threads.json"
+    if s.read_pid > 0 { let status: i32 = 0; if bleet.sys.C.waitpid(s.read_pid, mut status, 1) != 0 { s.read_pid = 0 } }
+    if s.read_pid == 0 && (s.read_at == 0 || s.now - s.read_at > THREADS_MS) {
+        s.read_at = s.now
+        let m = s.mine()
+        let cmd = std.sys.command(s.self_path)
+        std.sys.arg(mut cmd, "__threads")
+        std.sys.arg(mut cmd, if m.t3.is_empty() { "${bleet.config.home()}/.t3/userdata/statev2.sqlite" } else { m.t3 })
+        std.sys.arg(mut cmd, file)
+        s.read_pid = start_alone(cmd)
+    }
+    s.state.threads = bleet.threads.last(file, s.wall / 1_000_000_000)
+}
+
+/// Writes outages down, and tells the others of them.
+priv fn Serve.keep_book(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    let all = s.all()
+    let mine = s.state.name.clone()
+    if s.book.note(all, mine, s.wall / 1_000_000_000) { s.book.save("${s.cfg.dir}/outages.json") }
+    s.state.outages = s.book.all.clone()
+    s.state.marks = s.book.marks.clone()
+}
+
+/// The owner has seen that `name` was down, on this machine's page.
+pub fn Serve.has_seen(mut s: Serve, name: str) needs { std.sys.Fs } {
+    if s.cfg.at(name) is .None { return }
+    if s.book.mark(name, s.wall / 1_000_000_000) { s.book.save("${s.cfg.dir}/outages.json") }
+    s.state.marks = s.book.marks.clone()
+    s.changed = true
+}
+
+/// Outages that are over and that nobody has clicked away.
+pub fn Serve.outages(s: Serve) -> Vec<bleet.outage.Outage> {
+    let books: Vec<Vec<bleet.outage.Outage>> = [s.book.all.clone()]
+    for p in 0..s.peers.len() { if p != s.me && s.peers[p].state is .Some(st) { books.push(bleet.outage.shifted(st.outages, s.peers[p].clock_off_s)) } }
+    bleet.outage.over(books, s.book, [m.name.clone() for m in s.cfg.machines if !m.sleeps])
 }
 
 /// Whether other users of the machine are kept out of a folder.
@@ -416,7 +468,7 @@ priv fn Serve.publish(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Na
 /// here: they could look at them anyway.
 priv fn Serve.state_for(s: Serve, who: str) -> bleet.talk.State {
     let st = s.state.clone()
-    if !s.may_send(who) { for j in mut st.jobs { j.line = ""; j.place = "" } }
+    if !s.may_send(who) { for j in mut st.jobs { j.line = ""; j.place = "" }; st.threads = bleet.threads.untitled(st.threads) }
     st
 }
 
@@ -461,6 +513,10 @@ priv fn Serve.hear_state(mut s: Serve, i: u64, body: [u8]) needs { std.sys.Host,
     if p == s.me { return }
     let off = if st.wall_s > 0 { st.wall_s - s.wall / 1_000_000_000 } else { 0 }
     st.name = who.clone()
+    // What was clicked away on its page is clicked away on ours, in our time.
+    let news = false
+    for m in st.marks { if s.cfg.at(m.name) is .Some(_) && s.book.mark(m.name, std.num.min(m.until_s - off, s.wall / 1_000_000_000)) { news = true } }
+    if news { s.book.save("${s.cfg.dir}/outages.json") }
     s.peers[p].state = .Some(st)
     s.peers[p].heard = s.now
     s.peers[p].clock_off_s = off
@@ -469,7 +525,7 @@ priv fn Serve.hear_state(mut s: Serve, i: u64, body: [u8]) needs { std.sys.Host,
 
 priv fn Serve.hear_all(mut s: Serve, i: u64) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
     let all = s.all()
-    if !s.may_send(s.conns[i].w.who) && s.conns[i].w.who != s.state.name { for x in mut all { if x.state is .Some(st) { let y = st.clone(); for j in mut y.jobs { j.line = ""; j.place = "" }; x.state = .Some(y) } } }
+    if !s.may_send(s.conns[i].w.who) && s.conns[i].w.who != s.state.name { for x in mut all { if x.state is .Some(st) { let y = st.clone(); y.threads = bleet.threads.untitled(y.threads); for j in mut y.jobs { j.line = ""; j.place = "" }; x.state = .Some(y) } } }
     s.conns[i].w.send_json(bleet.talk.ALL, all)
 }
 

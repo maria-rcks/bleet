@@ -50,12 +50,16 @@ header { display: flex; align-items: center; gap: 12px; min-height: 36px; }
 .seg button { padding: 5px 13px; color: var(--ink2); border-radius: 7px; }
 .seg button:hover { color: var(--ink); }
 .seg button[aria-pressed=true] { background: var(--soft); color: var(--ink); font-weight: 500; }
-#down:empty, #warnings:empty, #cloud:empty { display: none; }
+#down:empty, #warnings:empty, #cloud:empty, #threads:empty { display: none; }
 .stack { display: grid; gap: 20px; }
 #down { display: grid; gap: 12px; }
-.down { background: #b3211f; color: #fff; border-radius: 11px; padding: 24px 28px; }
-.down b { display: block; font-size: 44px; line-height: 1.1; font-weight: 600; letter-spacing: -.035em; overflow-wrap: anywhere; }
-.down p { margin-top: 8px; font-size: 16px; }
+.down { background: #b3211f; color: #fff; border-radius: 11px; padding: 40px 44px; min-height: 40vh; display: flex; flex-direction: column; justify-content: center; }
+.down b { display: block; font-size: clamp(46px, 9vw, 104px); line-height: 1.02; font-weight: 600; letter-spacing: -.045em; overflow-wrap: anywhere; }
+.down p { margin-top: 14px; font-size: clamp(18px, 2.4vw, 26px); }
+.was { min-height: 0; flex-direction: row; align-items: center; justify-content: space-between; gap: 18px 28px; padding: 26px 32px; }
+.was b { font-size: clamp(30px, 4.4vw, 48px); line-height: 1.1; }
+.was p { margin-top: 6px; font-size: 17px; }
+.was button { background: #fff; color: #8f1715; font-weight: 600; padding: 11px 20px; flex: none; }
 #warnings { padding-top: 10px; padding-bottom: 10px; }
 
 #machines { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
@@ -107,8 +111,9 @@ input { width: 100%; padding: 10px 13px; border-radius: 9px; border: 1px solid v
   #machines, .pair { gap: 14px; }
   header { padding: 0 6px; }
   .panel { padding: 18px; }
-  .down { padding: 20px 18px; }
-  .down b { font-size: 36px; }
+  .down { padding: 26px 20px; }
+  .was { flex-wrap: wrap; }
+  .was button { width: 100%; }
   .graph svg { height: 160px; }
   .bars { gap: 14px 18px; }
 }
@@ -138,6 +143,8 @@ function span(ms) {
 }
 const tick = at => `<time class="num" data-at="${at}">${span(now() - at)}</time>`;
 const clock = at => new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+/** `02:14`, with the day when it was not today. */
+const moment = at => new Date(at).toLocaleString([], { ...(new Date(at).toDateString() === new Date(now()).toDateString() ? {} : { weekday: "short", day: "numeric", month: "short" }), hour: "2-digit", minute: "2-digit" });
 const pct = x => Math.round(x / 10) + "%";
 const gb = mb => mb >= 1048576 ? (mb / 1048576).toFixed(1) + " TB" : mb >= 10240 ? Math.round(mb / 1024) + " GB" : mb >= 1024 ? +(mb / 1024).toFixed(1) + " GB" : mb + " MB";
 /** `1.2 of 16 GB`: one unit for both. */
@@ -146,7 +153,7 @@ const cores = n => n >= 1000 ? +(n / 1000).toFixed(1) + (n === 1000 ? " core" : 
 
 // Private text. The page never holds it: a click fetches one piece, and hiding it drops it again.
 
-const COVER = '<i aria-hidden="true">some command</i>';
+const COVER = '<i aria-hidden="true">something here</i>';
 const veil = (path, what) => `<button class="veil" data-do="veil" data-path="${esc(path)}" data-what="${esc(what)}" aria-label="${esc(what)}, hidden. Press to show it." title="Show">${COVER}</button>`;
 let bare = null;
 function cover() {
@@ -210,8 +217,10 @@ const running = m => m.jobs.filter(j => !j.boat && (j.state === "running" || j.s
 function downs() {
   const out = state.machines.filter(isDown).map(m => {
     const n = running(m).length;
-    return `<section class="down" role="alert"><b>${esc(m.name)} is down</b><p>${m.known ? `Nothing heard for ${tick(m.heard_at)}` : `Not heard since this page's machine started, ${tick(m.heard_at)} ago`}${n ? `, ${n} job${n > 1 ? "s" : ""} ran there` : ""}</p></section>`;
+    return `<section class="down" role="alert"><b>${esc(m.name)} is down</b><p>Since ${moment(m.heard_at)}, for ${tick(m.heard_at)}${n ? `. ${n} job${n > 1 ? "s" : ""} ran there` : ""}</p></section>`;
   });
+  // One that is over stays until it has been seen.
+  for (const o of state.outages) out.push(`<section class="down was" role="alert"><div><b>${esc(o.name)} was down for ${span(o.to - o.from)}</b><p>From ${moment(o.from)} to ${moment(o.to)}</p></div><button data-do="seen" data-name="${esc(o.name)}">Seen</button></section>`);
   if (lostAt && Date.now() - lostAt > 6e3) out.unshift(`<section class="down" role="alert"><b>${esc(state.me)} does not answer</b><p>Everything below is from ${clock(state.at)}</p></section>`);
   return out.join("");
 }
@@ -309,6 +318,25 @@ function jobs() {
     + (live.length || queue.size || old.length ? "" : `<p class="none">None lately.</p>`);
 }
 
+function model(id) {
+  let m = /^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?$/.exec(id);
+  if (m) return m[1][0].toUpperCase() + m[1].slice(1) + " " + m[2] + (m[3] ? "." + m[3] : "");
+  m = /^gpt-([\d.]+)-?(.*)$/.exec(id);
+  if (m) return "GPT-" + m[1] + (m[2] ? " " + m[2].split("-").map(w => w[0].toUpperCase() + w.slice(1)).join(" ") : "");
+  return id;
+}
+
+/** T3 threads at work, those with a question first. */
+function threads() {
+  const from = state.machines.filter(m => !m.down && m.threads_state !== "absent");
+  if (!from.length) return "";
+  const all = from.flatMap(m => m.threads.map(t => ({ ...t, on: m.name }))).sort((a, b) => b.asks - a.asks || a.since - b.since), blind = from.filter(m => m.threads_state === "unknown");
+  return `<h2>T3 threads <span class="num">${all.length || ""}</span></h2>`
+    + all.slice(0, 8).map(t => `<div class="item"><div><b>${esc(t.project || "Thread")}</b><div class="sub">${esc([model(t.model), t.on].filter(Boolean).join(", "))}</div>${veil("/api/thread?id=" + t.id, "Thread")}</div><div class="num">${t.asks ? '<span class="low">Asks you</span>' : tick(t.since)}${t.queued ? `<div class="sub">${t.queued} queued</div>` : ""}</div></div>`).join("")
+    + (all.length > 8 ? `<p class="none">and ${all.length - 8} more</p>` : "") + (all.length || blind.length ? "" : `<p class="none">None at work.</p>`)
+    + blind.map(m => `<p class="none">${esc(m.name)}: could not be read</p>`).join("");
+}
+
 function cloud() {
   const c = state.cloud;
   if (!c) return "";
@@ -350,7 +378,7 @@ function frame() {
   app.innerHTML = `<main><header><h1>bleet</h1><div class="seg" role="group" aria-label="Time range">${[["hour", "Hour"], ["day", "Day"], ["week", "Week"]].map(([k, t]) => `<button data-do="range" data-v="${k}" aria-pressed="${k === range}">${t}</button>`).join("")}</div></header>
     <div id="down"></div><section class="panel" id="warnings"></section>
     <div id="machines">${state.machines.map((m, i) => `<section class="panel" id="m${i}"><div class="top" id="t${i}"></div><div class="graph" id="g${i}"><svg role="img" aria-label="Processor over time on ${esc(m.name)}"></svg><div class="tip" hidden></div></div><div class="bars" id="b${i}"></div><div id="e${i}"></div></section>`).join("")}</div>
-    <div class="pair"><section class="panel" id="jobs"></section><div class="stack"><section class="panel" id="cloud"></section><section class="panel" id="others"></section></div></div></main>`;
+    <div class="pair"><section class="panel" id="jobs"></section><div class="stack"><section class="panel" id="threads"></section><section class="panel" id="cloud"></section><section class="panel" id="others"></section></div></div></main>`;
 }
 const ICON = bad => `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">${bad ? '<rect width="16" height="16" rx="4" fill="#d3302d"/><path d="M8 3.5v5.5M8 12v.01" stroke="#fff" stroke-width="2.2" stroke-linecap="round"/>' : '<path d="M3.5 13V9M8 13V3M12.5 13V6.500" stroke="#338ced" stroke-width="2.600" stroke-linecap="round"/>'}</svg>`)}`;
 let names = "", icon = null;
@@ -365,14 +393,15 @@ function show(next) {
   graphs();
   draw("jobs", jobs());
   draw("cloud", cloud());
+  draw("threads", threads());
   draw("others", others());
 }
 /** What is down goes into the tab too, for whoever looks at something else. */
 function head() {
   draw("down", downs());
-  const down = state.machines.filter(isDown).map(m => m.name), lost = lostAt && Date.now() - lostAt > 6e3;
-  document.title = lost ? `${state.me} does not answer` : down.length ? `${down.join(", ")} ${down.length > 1 ? "are" : "is"} down` : "bleet";
-  const bad = lost || down.length > 0;
+  const down = state.machines.filter(isDown).map(m => m.name), was = [...new Set(state.outages.map(o => o.name))], lost = lostAt && Date.now() - lostAt > 6e3;
+  document.title = lost ? `${state.me} does not answer` : down.length ? `${down.join(", ")} ${down.length > 1 ? "are" : "is"} down` : was.length ? `${was.join(", ")} ${was.length > 1 ? "were" : "was"} down` : "bleet";
+  const bad = lost || down.length > 0 || was.length > 0;
   if (icon !== bad) { icon = bad; $("link[rel=icon]").href = ICON(bad); }
 }
 setInterval(() => {
@@ -449,6 +478,7 @@ document.addEventListener("click", e => {
   const b = e.target.closest("[data-do]");
   if (!b) return;
   if (b.dataset.do === "veil") uncover(b);
+  if (b.dataset.do === "seen") { b.disabled = true; call("/api/seen", { method: "POST", body: JSON.stringify({ name: b.dataset.name }) }).then(show, () => { b.disabled = false; }); }
   if (b.dataset.do === "range") {
     localStorage.setItem("bleet-range", range = b.dataset.v);
     document.querySelectorAll("[data-do=range]").forEach(x => x.setAttribute("aria-pressed", x === b));

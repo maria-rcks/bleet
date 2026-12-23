@@ -1,0 +1,96 @@
+/// The T3 Code threads at work on this machine, read from T3's own database with the system's
+/// `sqlite3`, which only opens it for reading. The tables are T3's business and can change: whatever
+/// does not fit any more reads as unknown.
+namespace bleet.threads
+
+@derive(std.Json)
+pub struct Thread {
+    /// Ten digits made from T3's id, to ask for the title by.
+    pub id: str, pub project: str = "", pub model: str = "", pub age_ms: u64 = 0,
+    /// It has a question for the owner, or a permission to ask.
+    pub asks: bool = false,
+    /// Messages that wait for their turn.
+    pub queued: u64 = 0,
+    /// Titles can hold names. Only machines that may send jobs here get them, and the page on a click.
+    pub title: str = "",
+}
+
+/// `state` is absent without T3, unknown when it could not be read, or known.
+@derive(std.Json)
+pub struct Threads { pub state: str = "absent", pub at_s: i64 = 0, pub all: Vec<Thread> = [] }
+
+@derive(std.Json)
+priv struct Row { id: str, title: Option<str> = .None, project: Option<str> = .None, model: Option<str> = .None, age: Option<i64> = .None, asks: i64 = 0, queued: i64 = 0 }
+
+const MOST: u64 = 60
+const OLD_S: i64 = 180
+
+/// One line per thread that runs now. Ages come from the clock that wrote the times.
+const QUERY: str = """
+select r.thread_id as id, t.title as title, p.title as project, json_extract(r.payload_json, '$$.modelSelection.model') as model,
+  cast((julianday('now') - julianday(min(coalesce(json_extract(r.payload_json, '$$.startedAt'), r.requested_at)))) * 86400 as integer) as age,
+  exists(select 1 from orchestration_v2_projection_runtime_requests q where q.thread_id = r.thread_id and q.status = 'pending') as asks,
+  (select count(*) from orchestration_v2_projection_runs w where w.thread_id = r.thread_id and w.status = 'queued') as queued
+from orchestration_v2_projection_runs r
+join orchestration_v2_projection_threads t on t.thread_id = r.thread_id
+left join projection_projects p on p.project_id = t.project_id
+where r.status = 'running' and t.deleted_at is null
+group by r.thread_id order by age desc limit 60;
+"""
+
+fn read(text: str) -> Option<Vec<Thread>> {
+    // Without a row `sqlite3 -json` prints nothing at all.
+    if text.trim().is_empty() { return .Some([]) }
+    let rows = std.json.decode<Vec<Row>>(text) catch { _ => return .None }
+    let out: Vec<Thread> = []
+    for r in rows {
+        if out.len() == MOST { break }
+        out.push(Thread {
+            id: std.enc.hex_str(std.hash.blake3(r.id)[0..5]), project: if r.project is .Some(p) { bleet.talk.plain_words(p) } else { "" }, model: bleet.talk.plain_name(r.model ?? ""),
+            age_ms: std.num.max(r.age ?? 0, 0).to_u64() * 1000, asks: r.asks != 0, queued: std.num.clamp(r.queued, 0, 999).to_u64(), title: (r.title ?? "").clone(),
+        })
+    }
+    .Some(out)
+}
+
+/// `bleet __threads <database> <file>`: asks once and writes the answer down, for the owner alone.
+pub fn ask(db: str, path: str) -> u8 needs { std.sys.Host, bleet.sys.C } {
+    let said = Threads {}
+    if bleet.sys.look(db) is .Some(_) {
+        said = Threads { state: "unknown" }
+        let cmd = std.sys.command("sqlite3")
+        for a in ["-readonly", "-json", "-cmd", ".timeout 1000", db.clone(), QUERY.clone()] { std.sys.arg(mut cmd, a) }
+        cmd.timeout_ns = 5_000_000_000
+        if (try std.sys.run_bytes(cmd, 1 << 20)) is .Ok(got) && got.status is .Code(0) && read(std.text.from_utf8_lossy(got.stdout)) is .Some(all) { said = Threads { state: "known", all } }
+    }
+    said.at_s = std.sys.Clock.wall().ns / 1_000_000_000
+    // Titles are in it.
+    let beside = "$path.new"
+    let _ = try std.sys.Fs.remove(beside)
+    let fd = bleet.sys.C.open(bleet.sys.cpath(beside), std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, 0o600) catch { _ => return 1 }
+    let wrote = try bleet.sys.write_all(fd, std.json.encode(said))
+    let _ = bleet.sys.C.close(fd)
+    if wrote is .Ok(_) && (try std.sys.Fs.rename(beside, path)).is_ok() { 0 } else { 1 }
+}
+
+pub fn last(path: str, wall_s: i64) -> Threads needs { std.sys.Fs } {
+    let t = std.json.decode<Threads>(bleet.sys.text(path)) catch { _ => return Threads {} }
+    if t.state == "known" && (wall_s - t.at_s > OLD_S || t.at_s - wall_s > OLD_S) { return Threads { state: "unknown" } }
+    t
+}
+
+/// The same without titles.
+pub fn untitled(t: Threads) -> Threads {
+    let out = t.clone()
+    for x in mut out.all { x.title = "" }
+    out
+}
+
+test "rows from T3 are read, and a table that changed is unknown and not empty" {
+    let .Some(all) = read("[{\"id\":\"t1\",\"title\":\"mail a@example.test\",\"project\":\"t3code\",\"model\":\"claude-opus-5-6\",\"age\":61,\"asks\":1,\"queued\":2},{\"id\":\"t2\",\"title\":null,\"project\":null,\"model\":null,\"age\":null,\"asks\":0,\"queued\":0}]") else { assert false; return }
+    assert all.len() == 2 && all[0].id.len() == 10 && all[0].project == "t3code" && all[0].model == "claude-opus-5-6" && all[0].age_ms == 61000 && all[0].asks && all[0].queued == 2
+    let t = untitled(Threads { state: "known", all })
+    assert !std.json.encode(t).contains("example")
+    assert read("") is .Some(none) && none.is_empty()
+    assert read("Error: no such column") is .None && read("[{\"x\":1}]") is .None
+}
