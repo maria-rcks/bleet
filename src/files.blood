@@ -106,6 +106,8 @@ pub fn list(root: str, with: Vec<str>, mut memory: Memory) -> Listing needs { st
         if !is_inside(path) || path.contains("\u{fffd}") { out.odd += 1; continue }
         let named = i >= asked
         if !named && skip.ignored(path, .File) { continue }
+        // Results of another job that are just coming home.
+        if path.starts_with(".bleet-") { continue }
         if !named && is_secret(path) {
             if bleet.sys.look("$root/$path") is .Some(_) && !with.contains(path) { out.secrets.push(path.clone()) }
             continue

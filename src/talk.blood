@@ -2,6 +2,7 @@
 namespace bleet.talk
 
 // Both ways.
+pub const NO_SUCH_JOB: str = "it knows no such job"
 pub const STATE: u8 = 1
 /// Runs of agents that the other side has not heard of.
 pub const RUNS: u8 = 8
@@ -17,8 +18,12 @@ pub const ALL: u8 = 7
 // To the machine that runs the job.
 pub const ASK: u8 = 10
 pub const TAKE: u8 = 11
-pub const STDIN: u8 = 12
-pub const STDIN_END: u8 = 13
+/// What was typed: eight bytes that say where in the input this is, then the bytes.
+pub const INPUT: u8 = 18
+/// Eight bytes: how long the whole input was.
+pub const INPUT_END: u8 = 19
+/// The results are at home. Until this comes they stay.
+pub const FETCHED: u8 = 9
 pub const SIGNAL: u8 = 14
 pub const ATTACH: u8 = 15
 pub const BACK: u8 = 16
@@ -40,6 +45,9 @@ pub const END: u8 = 25
 pub const OK: u8 = 26
 /// Something for the person who waits, such as that a cloud machine is starting.
 pub const NOTE: u8 = 27
+/// Eight bytes: how much of the input is stored here. Then a byte: 1 when that is all of it, plus 2 when the
+/// caller has to go on from exactly there.
+pub const INPUT_AT: u8 = 28
 
 @derive(std.Json)
 pub struct Ask {
@@ -61,6 +69,8 @@ pub struct Take {
     pub at: str = "",
     pub env: Vec<str> = [],
     pub stdin: bool = false,
+    /// It will ask for files afterwards, so they stay until it has said that they arrived.
+    pub back: bool = false,
     /// The folder's path on the machine that asks. Shown only on a click.
     pub place: str = "",
 }
@@ -189,6 +199,9 @@ pub fn plain_words(s: str) -> str {
     out
 }
 
+/// Whether this can be the number of a job.
+pub fn is_job(id: str) -> bool { id.len() == 10 && std.bytes.of_str(id).view_of().all({ b => b >= '0' && b <= '9' || b >= 'a' && b <= 'f' }) }
+
 /// A program's name as it may be shown: a few plain characters, never a path or an argument.
 pub fn plain_name(s: str) -> str {
     let b = std.bytes.of_str(s)
@@ -219,7 +232,7 @@ test "a state from a newer machine is still read" {
 }
 
 test "no two messages have the same number" {
-    let all: Vec<u8> = [STATE, RUNS, PING, DATA, ZDATA, FILES, WANT, ALL, ASK, TAKE, STDIN, SIGNAL, ATTACH, BACK, STOP, WORK, READY, SWEEP, OFFER, WAIT, NO, STARTED, LOG, END, OK, NOTE]
+    let all: Vec<u8> = [STATE, RUNS, PING, DATA, ZDATA, FILES, WANT, ALL, ASK, TAKE, INPUT, INPUT_END, FETCHED, SIGNAL, ATTACH, BACK, STOP, WORK, READY, SWEEP, OFFER, WAIT, NO, STARTED, LOG, END, OK, NOTE, REST, INPUT_AT]
     let seen: Set<u8> = Set.new()
     for k in all { assert seen.insert(k) }
 }

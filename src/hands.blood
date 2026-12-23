@@ -98,7 +98,10 @@ priv fn Hands.settle(mut h: Hands, body: [u8]) needs { std.sys.Host, bleet.sys.C
     let .Ok(w) = try std.json.decode_bytes<Work>(body) else { h.refuse("a broken request"); return }
     if !h.at.is_empty() { return }
     if !w.at.is_empty() {
-        if !w.at.starts_with("${h.base}/") || !h.take(w.at) { h.refuse("that job's folder is in use again") } else { h.w.send_json(bleet.talk.WORK, Place { at: h.at.clone() }) }
+        // Its last helper may be on its way out, and holds the folder until then.
+        let mine = false
+        for _ in 0..60 { mine = w.at.starts_with("${h.base}/") && h.take(w.at); if mine { break }; std.sys.Clock.sleep(std.time.millis(50)) }
+        if !mine { h.refuse("that job's folder is in use again") } else { h.w.send_json(bleet.talk.WORK, Place { at: h.at.clone() }) }
         return
     }
     if !bleet.files.is_inside(w.name) || w.name.contains("/") { h.refuse("a broken request"); return }

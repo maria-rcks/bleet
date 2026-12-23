@@ -10,6 +10,8 @@ const REDIAL_MS: u64 = 5_000
 const TUNNEL_MS: u64 = 120_000
 /// An offer that is not taken, or whose files stop coming, frees its room after this.
 const HOLD_MS: u64 = 20_000
+/// How long results wait for a caller that has not fetched them.
+const RESULTS_MS: u64 = 86_400_000
 /// A caller looks for a lost machine for two minutes, so after this it is gone for good.
 const ALONE_MS: u64 = 150_000
 /// How long a finished job's folder waits for its results to be fetched.
@@ -79,6 +81,8 @@ pub enum Stage { Held, Sending, Running, Done }
 pub struct Job {
     pub spec: bleet.keeper.Spec, pub stage: Stage, pub since: u64, moved: u64, pub end: Option<bleet.talk.End>,
     pub cpu: u64, pub mb: u64, cpu_us: u64, pid: i32, hands: u64, free_at: u64, done_wall: i64,
+    /// Why we stopped it ourselves, or empty.
+    broken: str,
 }
 
 pub struct Serve {

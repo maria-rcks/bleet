@@ -5,7 +5,7 @@ namespace bleet.keeper
 /// What the agent leaves in a job's folder for its keeper, and for itself after a restart.
 @derive(std.Json)
 pub struct Spec {
-    pub id: str, pub from: str, pub argv: Vec<str>, pub cwd: str, pub env: Vec<str>, pub group: str, pub stdin: bool = false,
+    pub id: str, pub from: str, pub argv: Vec<str>, pub cwd: str, pub env: Vec<str>, pub group: str, pub stdin: bool = false, pub back: bool = false,
     pub cores: u64, pub memory_mb: u64, pub what: str, pub line: str, pub place: str, pub work: str, pub boot: str,
     /// The user it runs as, and the folder it has.
     pub user: str, pub at: str = "",
@@ -32,11 +32,22 @@ pub fn read_note(dir: str) -> Option<Note> needs { std.sys.Fs } {
     .Some(n)
 }
 
+/// Whether the keeper of the job in `dir` is still there.
+pub fn is_kept(dir: str) -> bool needs { bleet.sys.C } {
+    let fd = bleet.sys.C.open(bleet.sys.cpath("$dir/end"), std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { _ => return false }
+    // LOCK_EX | LOCK_NB
+    let free = bleet.sys.C.flock(fd, 6) == 0
+    let _ = bleet.sys.C.close(fd)
+    !free
+}
+
 /// `bleet __keep <folder>`
 pub fn keep(dir: str) -> u8 needs { std.sys.Host, bleet.sys.C } {
     let spec = std.json.decode<Spec>(bleet.sys.text("$dir/spec.json")) catch { _ => return 125 }
     let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC | std.os.O_CLOEXEC
     let end = bleet.sys.C.open(bleet.sys.cpath("$dir/end"), flags, 0o600) catch { _ => return 125 }
+    // Held until this process ends. An agent that was restarted meanwhile sees by it that the note comes.
+    let _ = bleet.sys.C.flock(end, 6)
     let blank = std.bytes.Bytes.new()
     blank.resize(NOTE, ' ')
     let _ = try bleet.sys.write_all(end, blank)
