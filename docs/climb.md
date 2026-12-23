@@ -9,3 +9,21 @@ Start, December 23, 2026, at 5dfd362: small job 90 ms, 100 small jobs 0.77 s, 40
 | A line typed into a job | the kernel says when a job has printed something, instead of a look every 30 ms | 34.5 ms | 5.2 ms | kept |
 | 40,000 files, first time | the caller reads and hashes files on all cores, with a buffer as large as the file | 4.9 s | 4.1 s | kept |
 | A small job | the caller's connection sends small messages at once (`TCP_NODELAY`), and the helper of a finished job serves the next one, which saves a `sudo` | 92 ms | 49 ms | kept |
+| 200 MB of output | the agent sends all that the network takes, and does not sleep while there is more in the log. The bell above had made this far worse | 45 s | 5.6 s | kept |
+| 100 small jobs | other machines hear of changes four times a second at most | 1.06 s | 1.06 s | kept: no win here, but the work no longer grows with the square of the number of jobs |
+| 100 small jobs, a small job, a line | the helper starts the command itself. That saves a second `sudo` and a login shell for each job: 8 to 12 ms of processor time on the worker, and 30 to 40 before | 0.75 s, 51 ms, 5.6 ms | 0.65 s, 44 ms, 3.7 ms | kept |
+| A small job, 1,000 files unchanged | commands go through the agent on their own machine, which has open connections: no OpenSSL to load, no handshake, two round trips less | 68 ms, 84 ms | 47 ms, 52 ms | kept |
+| 40,000 files, unchanged | each folder is looked at once, not once for every file in it | 0.80 s | 0.55 s | kept |
+
+The tree of 40,000 files had nearly one folder for each file until here. It has one for every ten now, as most projects do, so numbers from before don't compare with later ones.
+| 40,000 files, unchanged | the worker surveys its copy while the caller surveys the original | 1.11 s | 0.48 s | kept, measured between two other machines |
+| A line typed into a job | typed input has a folder of its own, so that storing it does not ring the agent's bell and make it rest just before the answer | | 1.0 ms without a network | kept |
+
+What limits the rows we lose:
+
+- **100 small jobs**: starting processes. Each job needs three of bleet's own on the worker, and one on the caller. HyperQueue starts all hundred from one command and one process.
+- **1,000 files for the first time**: each new folder costs a question and an answer more than `tar`, which just sends. Next: send small folders along with the question.
+- **40,000 files again**: the last two changes above are newer than the table.
+- **A line typed into a job**: it goes through a file on the worker, so that nothing is lost when the network breaks. ssh only passes it on.
+- **At rest**: `sshd` and HyperQueue's worker do nothing at all then. Next: measure less often while nobody looks at the page.
+- **Size**: 3 MB for one program with its page. `sshd`, `ssh` and `rsync` together have 2.4 MB.

@@ -10,7 +10,7 @@ import json, pathlib, re, statistics, sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 TOOLS = [("bleet", "bleet"), ("ssh", "ssh with rsync"), ("tar", "ssh with tar"), ("mutagen", "Mutagen"), ("parallel", "GNU parallel"), ("hq", "HyperQueue"), ("nomad", "Nomad"), ("netdata", "Netdata"), ("beszel", "Beszel")]
-VERSIONS = {"ssh": "OpenSSH 9.6p1 with rsync 3.2.7 and a kept connection", "tar": "GNU tar 1.35 through the same connection, with zstd 1.5.5 on the slow one", "mutagen": "0.18.1", "parallel": "20231122", "hq": "0.27.0, with rsync and ssh for the folder and the output",
+VERSIONS = {"ssh": "OpenSSH 9.6p1 with rsync 3.2.8 and a kept connection", "tar": "GNU tar 1.35 through the same connection, with zstd 1.5.5 on the slow one", "mutagen": "0.18.1", "parallel": "20231122", "hq": "0.27.0, with rsync and ssh for the folder and the output",
             "nomad": "2.1.1, asked through its API, with the file as the job's payload", "netdata": "2.13.1", "beszel": "0.21.2"}
 s = lambda v: f"{v * 1000:.0f} ms" if v < .9995 else f"{v:.2f} s" if v < 9.995 else f"{v:.0f} s"
 mb = lambda v: f"{v:.1f} MB" if v < 99.5 else f"{v:,.0f} MB"
@@ -53,7 +53,14 @@ def main():
         times = max(ours, 1e-9) / max(mid[rival], 1e-9)
         better = {"size": "smaller", "idle": "less", "page": "less" if part else "faster"}.get(name, "faster")
         worse = {"size": "larger", "idle": "more", "page": "more" if part else "slower"}.get(name, "slower")
-        if times < 1 / LEVEL:
+        if name == "idle" and part == 0 and max(ours, mid[rival]) < 1:
+            # A ratio against next to nothing says nothing.
+            points = ours - mid[rival]
+            verdict = f"{abs(points):.2f} points {'more' if points > 0 else 'less'}"
+            won, lost = won + (points < 0), lost + (points > 0)
+            if points > 0:
+                behind.append(title[0].lower() + title[1:])
+        elif times < 1 / LEVEL:
             verdict, won = f"{1 / times:.1f}x {better}", won + 1
         elif times <= LEVEL:
             verdict, level = "level", level + 1
@@ -70,7 +77,8 @@ def main():
             chart.append({"row": title, "bleet": show(ours), "original": [dict(TOOLS)[first], show(mid[first])], "best rival": [dict(TOOLS)[rival], show(mid[rival])], "against the best": verdict})
     count = f"Best of all in {won} of {won + level + lost} rows, level in {level}, behind in {lost}."
     table = "| | " + " | ".join(n for _, n in TOOLS) + " | against the best other |\n|---|" + "---|" * (len(TOOLS) + 1) + "\n" + "\n".join(short)
-    part = f"{count}\n\n{table}\n"
+    named = ", ".join(behind[:-1]) + " and " + behind[-1] if len(behind) > 1 else "".join(behind)
+    part = f"{count}\n\n{table}\n\nBehind in: {named}. The [log of the climb](docs/climb.md) says what limits each and what comes next.\n"
     print(part, "\n", json.dumps(chart, indent=1), "\nbehind:", "; ".join(behind))
     wrong = {f"{r}: {t}": len(w) for r, v in rows.items() for t, w in v["wrong"].items()}
     if "--write" in sys.argv:
@@ -98,7 +106,7 @@ The tools take turns, so a slow minute hits all of them. Each answer is checked,
 - **ssh with rsync, ssh with tar**: """ + VERSIONS["ssh"] + "; " + VERSIONS["tar"] + """. They set no limits, don't choose a machine, and lose the output when the network breaks. bleet does all of it in the same time.
 """ + "\n".join(f"- **{label}** {VERSIONS[t]}." for t, label in TOOLS if t in ("mutagen", "parallel", "hq", "nomad", "netdata", "beszel")) + """
 - Nomad has no folder to send, so it is missing in those rows. HyperQueue has none either and is only in the rows for jobs. Mutagen only syncs.
-- At rest means a worker with nothing to do, watched for a minute, with all processes of the tool. For ssh that is `sshd`. Netdata does far more there than the others: it measures every second and learns what is normal.
+- At rest means a worker with nothing to do, watched for a minute, ten minutes after a fresh start of every tool, with all of its processes. For ssh that is `sshd`. `sshd` and HyperQueue's worker only wait there. bleet measures its machine every two seconds, Beszel every minute, and Netdata every second. After heavy use bleet's agent holds up to 36 MB.
 - Size is what has to be on a worker: for ssh `sshd`, `ssh` and `rsync`, for Netdata its whole folder.
 - A dead machine: its network goes away without a word. The time is until the other machine's own page or API calls it down. ssh and the others that only run commands never tell.
 

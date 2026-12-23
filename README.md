@@ -5,6 +5,36 @@
 
 One command to run a job on whichever machine has room, and one page that shows them all.
 
+## How much faster
+
+<!-- numbers -->
+Best of all in 5 of 15 rows, level in 3, behind in 7.
+
+| | bleet | ssh with rsync | ssh with tar | Mutagen | GNU parallel | HyperQueue | Nomad | Netdata | Beszel | against the best other |
+|---|---|---|---|---|---|---|---|---|---|---|
+| A small job, start to finish | **31 ms** | 105 ms |  |  | 438 ms | 117 ms | 1.07 s |  |  | 3.4x faster |
+| 100 small jobs | 571 ms | 540 ms |  |  | 1.10 s | **347 ms** | 3.37 s |  |  | 1.6x slower |
+| Send 1,000 files for the first time | 158 ms | 178 ms | **88 ms** | 254 ms |  |  |  |  |  | 1.8x slower |
+| Send 1,000 files again, nothing changed | **45 ms** | 125 ms |  | 78 ms |  |  |  |  |  | 1.7x faster |
+| Send 40,000 files for the first time | **2.13 s** | 2.13 s | 2.23 s | 4.80 s |  |  |  |  |  | level |
+| Send 40,000 files again, nothing changed | 590 ms | 630 ms |  | **345 ms** |  |  |  |  |  | 1.7x slower |
+| Send 1,000 files over 5 Mbit/s and 150 ms | **744 ms** | 3.33 s | 1.94 s | 3.91 s |  |  |  |  |  | 2.6x faster |
+| Type a line into a job and read its answer | 5.4 ms | **3.6 ms** |  |  |  |  |  |  |  | 1.5x slower |
+| 200 MB of output | 12 s | **12 s** |  |  | 13 s |  |  |  |  | level |
+| Memory on a worker at rest | 5.4 MB | **1.8 MB** |  |  |  | 2.8 MB | 745 MB | 379 MB | 13.2 MB | 2.9x more |
+| Processor on a worker at rest | 0.13% | 0.00% |  |  |  | **0.00%** | 7.16% | 7.57% | 0.02% | 0.13 points more |
+| Size on a worker's disk | 3.0 MB | **2.4 MB** |  |  |  | 23.9 MB | 152 MB | 1,095 MB | 10.8 MB | 1.3x larger |
+| The page, all that is loaded | **64 KB** |  |  |  |  |  |  | 7,103 KB | 1,072 KB | 16.6x less |
+| The page, until both machines show | **274 ms** |  |  |  |  |  |  | 12 s | 794 ms | 2.9x faster |
+| Until a dead machine is noticed | **15 s** |  |  |  |  |  | 15 s | 61 s | 30 s | level |
+
+Behind in: 100 small jobs, send 1,000 files for the first time, send 40,000 files again, nothing changed, type a line into a job and read its answer, memory on a worker at rest, processor on a worker at rest and size on a worker's disk. The [log of the climb](docs/climb.md) says what limits each and what comes next.
+<!-- /numbers -->
+
+Bold is the best of a row. ssh, tar and rsync do less in that time: they set no limits, don't choose a machine, and lose the output when the network breaks. [How it was measured, the spread, and who was left out](docs/numbers.md).
+
+## Use it
+
 Written in [Blood](https://blood-lang.org). Early work: do not rely on it. [DESIGN.md](DESIGN.md) says how it works, [STATUS.md](STATUS.md) what is done and tested.
 
 ```console
@@ -16,18 +46,6 @@ bleet: 3 files came back
 ```
 
 `bleet --help` lists every option.
-
-## In numbers
-
-| | |
-|---|---|
-| A small job on another machine 3 ms away, start to finish | 0.05 s |
-| Checking 41,001 files when nothing changed, whole call, on one machine | 0.55 s |
-| A job on a new cloud machine, when no other has room | 16 s |
-| The agent and its helpers while idle | 0.1 to 0.3% of one core |
-| Memory of the agent | 11 MB after its start, up to 31 MB after heavy use |
-
-Measured on rented virtual machines. [Everything tested](STATUS.md#tested), and [what was tried to make it faster](docs/climb.md).
 
 ## Set it up
 
