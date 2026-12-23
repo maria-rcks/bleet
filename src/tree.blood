@@ -1,4 +1,4 @@
-// Copied from remote/tree.blood in maria-rcks/bloodtools at c9d0dd5, with the names of this package.
+// How two folders become the same: which files differ, and what to send. Nothing here touches the network.
 /// The files to sync, as this side has them now.
 namespace bleet.tree
 
