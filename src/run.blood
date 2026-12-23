@@ -67,7 +67,7 @@ priv struct Try { at: u64, w: bleet.wire.Wire, stage: Stage, offer: Option<bleet
 
 /// The whole of one `bleet run`.
 priv struct Run {
-    cfg: bleet.config.Config, me: bleet.config.Self_, circle: mutual.Circle, o: Options, root: str, at: str, folder: str,
+    ways: bleet.door.Ways, cfg: bleet.config.Config, o: Options, root: str, at: str, folder: str,
     list: bleet.files.Listing, net: Net, watcher_fd: i32, struck: u64, last_signal: u64, refused: Vec<str>,
     /// What came in one breath with the word that the job started.
     early: Vec<bleet.wire.Message>,
@@ -78,11 +78,8 @@ priv struct Run {
 }
 
 pub fn run(move o: Options) -> u8 needs { std.tasks.Tasks, std.sys.Host, bleet.sys.C, mutual.Native } fails { bleet.sys.Trouble } {
-    let cfg = bleet.config.read()?
-    let lib = bleet.config.library()?
-    let me = bleet.config.me(cfg, lib)?
-    let cfg = bleet.config.from_here(cfg, me.at)
-    let circle = cfg.circle(lib, me.secret)?
+    let ways = bleet.door.ways()?
+    let cfg = ways.cfg.clone()
     std.sys.Process.ignore_sigpipe()
     let cwd = std.sys.Fs.resolve(".") catch { _ => fail bleet.sys.Trouble { why: "this folder is gone" } }
     let root = bleet.files.root_of(cwd)
@@ -100,7 +97,7 @@ pub fn run(move o: Options) -> u8 needs { std.tasks.Tasks, std.sys.Host, bleet.s
     let signals = std.sys.Signals.open([.Int, .Term, .Hup]) catch { _ => fail bleet.sys.Trouble { why: "cannot watch for signals" } }
     defer { let _ = try signals.close() }
     let watcher_fd = if std.sys.Signals.poll_fd(signals) is .Some(fd) { fd.raw_fd() } else { -1 }
-    let r = Run { cfg, me, circle, o, root: root.clone(), at: if cwd == root { "" } else { cwd[root.len() + 1..cwd.len()].clone() }, folder, list, net: Net.open()?, watcher_fd, struck: 0, last_signal: 0, refused: [], early: [] }
+    let r = Run { ways, cfg, o, root: root.clone(), at: if cwd == root { "" } else { cwd[root.len() + 1..cwd.len()].clone() }, folder, list, net: Net.open()?, watcher_fd, struck: 0, last_signal: 0, refused: [], early: [] }
     for tries in 0..5 {
         let .Some(t) = r.choose(signals)? else { return (128 + r.last_signal).to_u8() }
         let i = t.at
@@ -124,7 +121,8 @@ pub fn run(move o: Options) -> u8 needs { std.tasks.Tasks, std.sys.Host, bleet.s
                 say("starting over on another machine")
                 r.refused.push(r.cfg.machines[i].name.clone())
             },
-            .Struck => { w.close(); return (128 + r.last_signal).to_u8() },
+            // It can have started in this very moment.
+            .Struck => { last_word(mut w, r.cfg, bleet.talk.STOP, offer.id, 9); return (128 + r.last_signal).to_u8() },
             .Failed { why } => {
                 w.close()
                 let name = r.cfg.machines[i].name.clone()
@@ -162,8 +160,8 @@ priv fn Run.choose(mut r: Run, signals: std.sys.SignalWatcher) -> Option<Try> ne
     for i in 0..r.cfg.machines.len() {
         let m = r.cfg.machines[i]
         if !r.o.on.is_empty() && r.o.on != m.name || r.refused.contains(m.name) { continue }
-        if !m.from.contains(r.cfg.machines[r.me.at].name) { continue }
-        all.push(Try { at: i, w: bleet.wire.dial(r.circle, m.address, m.name, start)?, stage: .Dialing, offer: .None, why: "", since: start })
+        if !m.from.contains(r.cfg.machines[r.ways.at].name) { continue }
+        all.push(Try { at: i, w: r.ways.dial(i, start)?, stage: .Dialing, offer: .None, why: "", since: start })
     }
     if all.is_empty() { fail bleet.sys.Trouble { why: if !r.refused.is_empty() { "no other machine can take the job" } else if r.o.on.is_empty() { "no machine takes jobs from this one" } else { "${r.o.on} takes no jobs from this one, or is not in the fleet" } } }
     let first: u64 = 0
@@ -174,7 +172,7 @@ priv fn Run.choose(mut r: Run, signals: std.sys.SignalWatcher) -> Option<Try> ne
         for t in mut all {
             if t.stage == .Out {
                 // A machine that comes back while we wait is asked again.
-                if told && t.w.is_dead() && t0 - t.since > 5_000 { t.w = bleet.wire.dial(r.circle, r.cfg.machines[t.at].address, r.cfg.machines[t.at].name, t0)?; t.stage = .Dialing; t.since = t0 }
+                if told && t.w.is_dead() && t0 - t.since > 5_000 { t.w = r.ways.dial(t.at, t0)?; t.stage = .Dialing; t.since = t0 }
                 continue
             }
             let got: Vec<bleet.wire.Message> = []
@@ -304,6 +302,7 @@ priv fn Run.follow(mut r: Run, move w: bleet.wire.Wire, i: u64, id: str, signals
     let name = r.cfg.machines[i].name.clone()
     r.struck = 0
     let v = View.new(0)
+    let fresh = false
     let typing = Typing { held: std.bytes.Bytes.new(), base: 0, sent: 0, ready: true, over: !r.o.stdin, told: false, stored: !r.o.stdin, moved: now() }
     if r.o.again && !v.hold() { w.close(); fail bleet.sys.Trouble { why: "--again keeps the output until the job has ended, and there is no room for it here" } }
     let lost_at: u64 = 0
@@ -321,9 +320,9 @@ priv fn Run.follow(mut r: Run, move w: bleet.wire.Wire, i: u64, id: str, signals
         }
         if owed > 0 && w.is_open() { w.send_json(bleet.talk.SIGNAL, bleet.talk.Signal { id: id.clone(), number: owed }); owed = 0 }
         let got: Vec<bleet.wire.Message> = std.mem.replace(mut r.early, [])
-        let was_open = w.is_open()
         w.pump(t, r.cfg, mut got)
-        if !was_open && w.is_open() {
+        if fresh && w.is_open() {
+            fresh = false
             w.send_json(bleet.talk.ATTACH, bleet.talk.Attach { id: id.clone(), at: v.at })
             typing.ready = false
             if told { say("$name is back"); told = false }
@@ -382,9 +381,10 @@ priv fn Run.follow(mut r: Run, move w: bleet.wire.Wire, i: u64, id: str, signals
             if !told && t - lost_at > 2_000 { told = true; say("lost $name, trying again") }
             std.sys.Clock.sleep(std.time.millis(300))
             // The list may have changed, and with it the key to use.
-            let fresh = try r.reread()
-            if fresh is .Err(_) || r.cfg.at(name) is .None { continue }
-            w = bleet.wire.dial(r.circle, r.cfg.machines[r.cfg.at(name) ?? 0].address, name, t)?
+            let list = try r.reread()
+            if list is .Err(_) || r.cfg.at(name) is .None { continue }
+            fresh = true
+            w = r.ways.dial(r.cfg.at(name) ?? 0, t)?
             continue
         }
         if w.is_open() && t - w.sent > ALIVE_MS { w.send(bleet.talk.PING, "") }
@@ -395,16 +395,9 @@ priv fn Run.follow(mut r: Run, move w: bleet.wire.Wire, i: u64, id: str, signals
     }
 }
 
-priv fn Run.reread(mut r: Run) needs { std.sys.Env, std.sys.Fs, bleet.sys.C, mutual.Native } fails { bleet.sys.Trouble } {
-    let lib = bleet.config.library()?
-    let cfg = bleet.config.read()?
-    let me = bleet.config.me(cfg, lib)?
-    let cfg = bleet.config.from_here(cfg, me.at)
-    let circle = cfg.circle(lib, me.secret)?
-    r.circle.close()
-    r.cfg = cfg
-    r.me = me
-    r.circle = circle
+priv fn Run.reread(mut r: Run) needs { std.sys.Host, bleet.sys.C, mutual.Native } fails { bleet.sys.Trouble } {
+    r.ways.again()?
+    r.cfg = r.ways.cfg.clone()
 }
 
 /// Says one thing more and hangs up. A connection that is closed with something unread in it is cut
@@ -604,19 +597,16 @@ pub fn back(id: str) -> u8 needs { std.sys.Host, bleet.sys.C, mutual.Native } fa
     if !bleet.talk.is_job(id) { fail bleet.sys.Trouble { why: "$id is not a job" } }
     let c = std.json.decode<Receipt>(bleet.sys.text("$cache/back-$id.json")) catch { _ => fail bleet.sys.Trouble { why: "no results of $id are waiting for this machine" } }
     let items = bleet.files.unpack(std.sys.Fs.read("$cache/back-$id.list") ?? []) ?? fail bleet.sys.Trouble { why: "the note about $id is damaged" }
-    let cfg = bleet.config.read()?
-    let lib = bleet.config.library()?
-    let me = bleet.config.me(cfg, lib)?
-    let cfg = bleet.config.from_here(cfg, me.at)
-    let circle = cfg.circle(lib, me.secret)?
+    let ways = bleet.door.ways()?
+    let cfg = ways.cfg.clone()
     std.sys.Process.ignore_sigpipe()
     let signals = std.sys.Signals.open([.Int, .Term, .Hup]) catch { _ => fail bleet.sys.Trouble { why: "cannot watch for signals" } }
     defer { let _ = try signals.close() }
     let watcher_fd = if std.sys.Signals.poll_fd(signals) is .Some(fd) { fd.raw_fd() } else { -1 }
     let o = Options { cores: 1, memory_mb: 1, on: c.on.clone(), name: "", with: [], back: c.back.clone(), env: [], stdin: false, again: false, quiet: false, argv: [] }
-    let r = Run { cfg, me, circle, o, root: c.root.clone(), at: c.at.clone(), folder: "", list: bleet.files.Listing { items, secrets: [], odd: 0, bytes: 0 }, net: Net.open()?, watcher_fd, struck: 0, last_signal: 0, refused: [], early: [] }
+    let r = Run { ways, cfg, o, root: c.root.clone(), at: c.at.clone(), folder: "", list: bleet.files.Listing { items, secrets: [], odd: 0, bytes: 0 }, net: Net.open()?, watcher_fd, struck: 0, last_signal: 0, refused: [], early: [] }
     let i = r.cfg.at(c.on) ?? fail bleet.sys.Trouble { why: "${c.on} is not in the list of machines any more" }
-    let w = bleet.wire.dial(r.circle, r.cfg.machines[i].address, c.on, now())?
+    let w = r.ways.dial(i, now())?
     r.fetch(move w, c.on, id, signals)?
     0
 }
@@ -707,9 +697,9 @@ priv fn Run.fetch(mut r: Run, move w: bleet.wire.Wire, name: str, id: str, signa
             if t - lost_at > PATIENCE_MS { drop_staging(staging, mut recv); fail bleet.sys.Trouble { why: "$name is out of reach, and the results with it. $later" } }
             if !told && t - lost_at > 2_000 { told = true; say("lost $name while the results came back, trying again") }
             std.sys.Clock.sleep(std.time.millis(300))
-            let fresh = try r.reread()
-            if fresh is .Err(_) || r.cfg.at(name) is .None { continue }
-            w = bleet.wire.dial(r.circle, r.cfg.machines[r.cfg.at(name) ?? 0].address, name, t)?
+            let list = try r.reread()
+            if list is .Err(_) || r.cfg.at(name) is .None { continue }
+            w = r.ways.dial(r.cfg.at(name) ?? 0, t)?
             continue
         }
         if w.is_open() && listed { lost_at = 0; if told { say("$name is back"); told = false } }

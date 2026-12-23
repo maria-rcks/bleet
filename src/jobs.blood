@@ -112,7 +112,7 @@ priv fn Serve.hold(mut s: Serve, i: u64, ask: bleet.talk.Ask, r: bleet.room.Room
         id: id.clone(), from, argv: [], cwd: "", env: [], group: s.groups.of(id), cores: ask.cores, memory_mb: ask.memory_mb,
         what: bleet.talk.plain_title(ask.what), line: "", place: "", work, boot: s.boot.clone(), user: s.cfg.jobs_user.clone(),
     }
-    s.jobs.push(Job { spec, stage: .Held, since: s.now, moved: s.now, end: .None, cpu: 0, mb: 0, cpu_us: 0, pid: 0, hands: NONE, free_at: 0, done_wall: 0, broken: "" })
+    s.jobs.push(Job { spec, stage: .Held, since: s.now, moved: s.now, end: .None, cpu: 0, mb: 0, cpu_us: 0, pid: 0, hands: NONE, free_at: 0, done_wall: 0, broken: "", owed: 0 })
     s.conns[i].job = id.clone()
     s.conns[i].w.send_json(bleet.talk.OFFER, bleet.talk.Offer { id, known, busy: s.others / std.num.max(s.state.cores, 1), cores_free: r.cores_left() / 1000, memory_free_mb: r.memory_left() })
 }
@@ -267,7 +267,15 @@ fn Serve.hear_hands(mut s: Serve, h: u64, m: bleet.wire.Message) needs { std.sys
 priv fn Serve.break_job(mut s: Serve, j: u64, why: str) needs { std.sys.Host, bleet.sys.C } {
     if s.jobs[j].stage != .Running || !s.jobs[j].broken.is_empty() { return }
     s.jobs[j].broken = why.clone()
+    s.end_job(j)
+}
+
+/// Kills all of a job. If its command is only just being let into its limits, it is killed there.
+priv fn Serve.end_job(mut s: Serve, j: u64) needs { std.sys.Host, bleet.sys.C } {
+    // Looked at first: it could come in between.
+    let there = bleet.sys.look("${s.job_dir(j)}/pid") is .Some(_)
     s.groups.kill(s.jobs[j].spec.id)
+    if !there { s.jobs[j].owed = 9 }
 }
 
 /// Tells a caller how much of its input is stored here.
@@ -360,7 +368,14 @@ priv fn Serve.hear_signal(mut s: Serve, i: u64, body: [u8]) needs { std.sys.Host
 
 priv fn Serve.hear_stop(mut s: Serve, i: u64, body: [u8]) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
     let .Ok(a) = try std.json.decode_bytes<bleet.talk.Signal>(body) else { return }
-    if s.find(a.id) is .Some(j) && s.may_touch(s.conns[i].w.who, j) && s.jobs[j].stage == .Running { s.groups.kill(a.id); s.conns[i].w.send(bleet.talk.OK, "") } else { s.conns[i].w.send_json(bleet.talk.NO, bleet.talk.Why { why: "that job is not running" }) }
+    // One that is still getting ready does not start any more.
+    if s.find(a.id) is .Some(j) && s.may_touch(s.conns[i].w.who, j) && (s.jobs[j].stage == .Held || s.jobs[j].stage == .Sending) {
+        if s.caller_of(a.id) is .Some(c) { s.conns[c].job = ""; s.conns[c].pair = NONE }
+        s.forget(j)
+        s.conns[i].w.send(bleet.talk.OK, "")
+        return
+    }
+    if s.find(a.id) is .Some(j) && s.may_touch(s.conns[i].w.who, j) && s.jobs[j].stage == .Running { s.end_job(j); s.conns[i].w.send(bleet.talk.OK, "") } else { s.conns[i].w.send_json(bleet.talk.NO, bleet.talk.Why { why: "that job is not running" }) }
 }
 
 priv fn Serve.job_dir(s: Serve, j: u64) -> str { "${s.cfg.dir}/jobs/${s.jobs[j].spec.id}" }
@@ -370,6 +385,8 @@ priv fn Serve.signal(mut s: Serve, j: u64, number: u64) needs { std.sys.Host, bl
     if s.jobs[j].stage != .Running { return }
     let id = s.jobs[j].spec.id.clone()
     let pid = std.num.parse_u64(bleet.sys.text("${s.job_dir(j)}/pid").trim()) ?? 0
+    // The command is about to start. The signal waits for it.
+    s.jobs[j].owed = if pid == 0 { number } else { 0 }
     // The number may belong to someone else by now, unless its group still says so.
     if pid < 2 || !bleet.sys.text("/proc/$pid/cgroup").contains("/jobs/$id") { return }
     let cmd = std.sys.command(bleet.keeper.sudo())
@@ -466,6 +483,11 @@ priv fn Serve.look_after(mut s: Serve, j: u64) needs { std.sys.Host, bleet.sys.C
             s.jobs[j].moved = s.now
         }
     }
+    if s.jobs[j].owed > 0 && bleet.sys.look("$dir/pid") is .Some(_) {
+        let n = s.jobs[j].owed
+        s.jobs[j].owed = 0
+        if n == 9 { s.groups.kill(id) } else { s.signal(j, n) }
+    }
     let note = bleet.keeper.read_note(dir)
     if note is .None {
         // A keeper that is gone without a note was killed, or the machine went down.
@@ -526,7 +548,7 @@ fn Serve.adopt(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, s
     for e in std.sys.Fs.list("${s.cfg.dir}/jobs") ?? [] {
         let dir = "${s.cfg.dir}/jobs/${e.name}"
         let .Ok(spec) = try std.json.decode<bleet.keeper.Spec>(bleet.sys.text("$dir/spec.json")) else { continue }
-        let job = Job { spec, stage: .Running, since: s.now, moved: s.now, end: .None, cpu: 0, mb: 0, cpu_us: 0, pid: 0, hands: NONE, free_at: 0, done_wall: s.wall, broken: "" }
+        let job = Job { spec, stage: .Running, since: s.now, moved: s.now, end: .None, cpu: 0, mb: 0, cpu_us: 0, pid: 0, hands: NONE, free_at: 0, done_wall: s.wall, broken: "", owed: 0 }
         if (try std.json.decode<bleet.talk.End>(bleet.sys.text("$dir/result.json"))) is .Ok(end) {
             job.end = .Some(end)
             job.stage = .Done
@@ -547,9 +569,13 @@ fn Serve.adopt(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, s
 
 /// Old records go, and once an hour, or when the disk fills up, old folders do.
 fn Serve.sweep(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    // A day of them, and no more than the last thousand. Results that nobody fetched keep theirs.
+    let over = [x.done_wall for x in s.jobs if x.stage == .Done && x.free_at == 0]
+    over.sort()
+    let first = if over.len() > MOST_JOBS { over[over.len() - MOST_JOBS] } else { 0 }
     let j: u64 = 0
     while j < s.jobs.len() {
-        let old = s.jobs[j].stage == .Done && s.jobs[j].free_at == 0 && (s.wall - s.jobs[j].done_wall) / 1_000_000_000 > KEEP_JOBS_S.to_i64()
+        let old = s.jobs[j].stage == .Done && s.jobs[j].free_at == 0 && ((s.wall - s.jobs[j].done_wall) / 1_000_000_000 > KEEP_JOBS_S.to_i64() || s.jobs[j].done_wall < first)
         if !old { j += 1; continue }
         let _ = try std.sys.Fs.remove_tree(s.job_dir(j))
         let _ = s.jobs.remove(j) ?? break

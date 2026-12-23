@@ -37,6 +37,14 @@ pub shareable extern service C {
     fn setsockopt(fd: i32, level: i32, name: i32, @ptr value: [u8], len: u32) -> i32 = "setsockopt";
     fn mkfifo(@ptr path: [u8], mode: u32) -> i32 = "mkfifo";
     fn dup2(from: i32, to: i32) -> i32 = "dup2";
+    fn socket(family: i32, kind: i32, protocol: i32) -> i32 = "socket";
+    fn bind(fd: i32, @ptr address: [u8], len: u32) -> i32 = "bind";
+    fn listen(fd: i32, waiting: i32) -> i32 = "listen";
+    fn accept(fd: i32, address: u64, len: u64) -> i32 = "accept";
+    fn connect(fd: i32, @ptr address: [u8], len: u32) -> i32 = "connect";
+    fn getsockopt(fd: i32, level: i32, name: i32, @ptr mut value: [u8], mut len: u32) -> i32 = "getsockopt";
+    fn fcntl(fd: i32, what: i32, ...value: i32) -> i32 = "fcntl";
+    @target(os: "macos") fn mac_peer(fd: i32, mut user: u32, mut group: u32) -> i32 = "getpeereid";
     fn flock(fd: i32, how: i32) -> i32 = "flock";
     fn socketpair(family: i32, kind: i32, protocol: i32, mut fds: std.sys.PipePair) -> i32 = "socketpair";
     fn waitpid(pid: i32, mut status: i32, flags: i32) -> i32 = "waitpid";

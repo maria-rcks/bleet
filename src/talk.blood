@@ -7,6 +7,11 @@ pub const STATE: u8 = 1
 /// Runs of agents that the other side has not heard of.
 pub const RUNS: u8 = 8
 pub const PING: u8 = 2
+// Between a command and the agent on its own machine, and what that agent asks of the other one: to forget
+// who used this connection, so that the next command can have it.
+pub const HELLO: u8 = 40
+pub const VIA: u8 = 41
+pub const AFRESH: u8 = 42
 /// File contents, as they are or compressed.
 pub const DATA: u8 = 3
 pub const ZDATA: u8 = 4
@@ -234,7 +239,7 @@ test "a state from a newer machine is still read" {
 }
 
 test "no two messages have the same number" {
-    let all: Vec<u8> = [STATE, RUNS, PING, DATA, ZDATA, FILES, WANT, ALL, ASK, TAKE, INPUT, INPUT_END, FETCHED, SIGNAL, ATTACH, BACK, STOP, WORK, READY, SWEEP, OFFER, WAIT, NO, STARTED, LOG, END, OK, NOTE, REST, RUN, INPUT_AT]
+    let all: Vec<u8> = [STATE, RUNS, PING, DATA, ZDATA, FILES, WANT, ALL, ASK, TAKE, INPUT, INPUT_END, FETCHED, SIGNAL, ATTACH, BACK, STOP, WORK, READY, SWEEP, OFFER, WAIT, NO, STARTED, LOG, END, OK, NOTE, REST, RUN, HELLO, VIA, AFRESH, INPUT_AT]
     let seen: Set<u8> = Set.new()
     for k in all { assert seen.insert(k) }
 }

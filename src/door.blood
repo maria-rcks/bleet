@@ -1,0 +1,184 @@
+/// The way from a command on this machine to the others: through this machine's own agent, which holds
+/// connections that are open and checked already. The agent's door is a socket file that only its owner can
+/// use. Without an agent, a command calls the other machines itself.
+namespace bleet.door
+
+/// Which machine the next words are for.
+@derive(std.Json)
+pub struct Via { pub name: str }
+/// The agent's first word: which machine this is.
+@derive(std.Json)
+pub struct Hello { pub name: str }
+
+const AF_UNIX: i32 = 1
+const LONGEST: u64 = 100
+
+priv fn address(path: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    // macOS keeps a length in the first byte, and the family in the second.
+    if std.os.linux() { b.push_u16_le(1) } else { b.push_byte((path.len() + 3).to_u8()); b.push_byte(1) }
+    b.push_str(path)
+    b.push_byte(0)
+    b
+}
+
+priv fn socket() -> i32 needs { bleet.sys.C } {
+    // SOCK_STREAM, closed in other programs.
+    let fd = bleet.sys.C.socket(AF_UNIX, if std.os.linux() { 1 | 0x80000 } else { 1 }, 0)
+    if fd >= 0 && !std.os.linux() { let _ = bleet.sys.C.fcntl(fd, 2, 1) }
+    fd
+}
+
+/// F_SETFL, O_NONBLOCK
+priv fn no_wait(fd: i32) needs { bleet.sys.C } { let _ = bleet.sys.C.fcntl(fd, 4, if std.os.linux() { 0x800 } else { 4 }) }
+
+pub fn path(dir: str) -> str { "$dir/agent.sock" }
+
+/// Opens the door. -1 when that is not possible, and then commands go their own way.
+pub fn open(at: str) -> i32 needs { std.sys.Fs, bleet.sys.C } {
+    if at.len() > LONGEST { return -1 }
+    let _ = try std.sys.Fs.remove(at)
+    let fd = socket()
+    if fd < 0 { return -1 }
+    let a = address(at)
+    // Nobody can come in before it listens, and by then only the owner may.
+    if bleet.sys.C.bind(fd, a, a.len().to_u32()) != 0 || bleet.sys.C.chmod(bleet.sys.cpath(at), 0o600) != 0 || bleet.sys.C.listen(fd, 128) != 0 { let _ = bleet.sys.C.close(fd); return -1 }
+    no_wait(fd)
+    fd
+}
+
+/// Lets one caller in, if it is the owner. -1 when nobody waits, -2 for somebody else.
+pub fn let_in(door: i32) -> i32 needs { bleet.sys.C } {
+    let fd = bleet.sys.C.accept(door, 0, 0)
+    if fd < 0 { return -1 }
+    let _ = bleet.sys.C.fcntl(fd, 2, 1)
+    no_wait(fd)
+    if caller(fd) != .Some(bleet.sys.C.getuid()) { let _ = bleet.sys.C.close(fd); return -2 }
+    fd
+}
+
+/// The user at the other end, as the kernel says.
+priv fn caller(fd: i32) -> Option<u32> needs { bleet.sys.C } {
+    if std.os.linux() {
+        // SOL_SOCKET, SO_PEERCRED: process, user, group.
+        let b: [u8; 12] = [0; 12]
+        let n: u32 = 12
+        if bleet.sys.C.getsockopt(fd, 1, 17, mut b, mut n) != 0 || n != 12 { return .None }
+        let r = std.bytes.Reader.new(b[4..8])
+        r.u32_le()
+    } else {
+        let user: u32 = 0
+        let group: u32 = 0
+        if bleet.sys.C.mac_peer(fd, mut user, mut group) != 0 { .None } else { .Some(user) }
+    }
+}
+
+priv fn knock(at: str) -> i32 needs { bleet.sys.C } {
+    if at.is_empty() || at.len() > LONGEST { return -1 }
+    let fd = socket()
+    if fd < 0 { return -1 }
+    let a = address(at)
+    if bleet.sys.C.connect(fd, a, a.len().to_u32()) != 0 { let _ = bleet.sys.C.close(fd); return -1 }
+    no_wait(fd)
+    fd
+}
+
+/// How a command reaches the machines in its list.
+pub struct Ways { pub cfg: bleet.config.Config, pub at: u64, priv door: str, priv circle: Option<mutual.Circle>, priv first: i32 }
+
+/// Reads the list, and finds out which machine this is.
+pub fn ways() -> Ways needs { std.sys.Host, bleet.sys.C, mutual.Native } fails { bleet.sys.Trouble } {
+    let cfg = bleet.config.read()?
+    let door = path(cfg.dir)
+    let fd = knock(door)
+    if fd >= 0 {
+        let w = bleet.wire.plain(fd, "agent", now())
+        let until = now() + 1_000
+        // The agent speaks first.
+        while !w.is_dead() && now() < until {
+            let got: Vec<bleet.wire.Message> = []
+            w.pump(now(), cfg, mut got)
+            for m in got {
+                if m.kind == bleet.talk.HELLO && (try std.json.decode_bytes<Hello>(m.body)) is .Ok(h) && cfg.at(h.name) is .Some(at) { return Ways { cfg: bleet.config.from_here(cfg, at), at, door, circle: .None, first: fd } }
+            }
+            std.sys.Clock.sleep(std.time.nanos(100_000))
+        }
+        w.close()
+    }
+    let w = Ways { cfg, at: 0, door: "", circle: .None, first: -1 }
+    w.alone()?
+    w
+}
+
+priv fn now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// Without the agent: with this machine's own key.
+priv fn Ways.alone(mut w: Ways) needs { std.sys.Host, bleet.sys.C, mutual.Native } fails { bleet.sys.Trouble } {
+    if w.circle is .Some(_) { return }
+    let lib = bleet.config.library()?
+    let cfg = bleet.config.read()?
+    let me = bleet.config.me(cfg, lib)?
+    w.at = me.at
+    w.cfg = bleet.config.from_here(cfg, me.at)
+    w.circle = .Some(w.cfg.circle(lib, me.secret)?)
+}
+
+/// The list may have changed, and with it the key to use. The agent may be back, too.
+pub fn Ways.again(mut w: Ways) needs { std.sys.Host, bleet.sys.C, mutual.Native } fails { bleet.sys.Trouble } {
+    let fresh = ways()?
+    w.close()
+    w.cfg = fresh.cfg.clone()
+    w.at = fresh.at
+    w.door = fresh.door.clone()
+    w.circle = fresh.circle
+    w.first = fresh.first
+}
+
+pub fn Ways.close(mut w: Ways) needs { bleet.sys.C, mutual.Native } {
+    if w.circle is .Some(c) { c.close() }
+    w.circle = .None
+    if w.first >= 0 { let _ = bleet.sys.C.close(w.first); w.first = -1 }
+}
+
+/// Starts to call a machine.
+pub fn Ways.dial(mut w: Ways, i: u64, t: u64) -> bleet.wire.Wire needs { std.sys.Host, bleet.sys.C, mutual.Native } fails { bleet.sys.Trouble } {
+    let m = w.cfg.machines[i].clone()
+    if !w.door.is_empty() {
+        let fd = if w.first >= 0 { w.first } else { knock(w.door) }
+        w.first = -1
+        if fd >= 0 {
+            let x = bleet.wire.plain(fd, m.name, t)
+            x.send_json(bleet.talk.VIA, Via { name: m.name.clone() })
+            return x
+        }
+        w.door = ""
+    }
+    w.alone()?
+    let .Some(c) = w.circle else { fail bleet.sys.Trouble { why: "there is no key for this machine" } }
+    bleet.wire.dial(c, m.address, m.name, t)?
+}
+
+test "a socket file for its owner alone carries messages" {
+    provide { std.sys.Host, bleet.sys.C, std.Unsafe } { provide { mutual.Native } {
+        let t = std.r#test.TempDir.with_prefix("bleet")?
+        defer std.r#test.TempDir.close(move t)?
+        let at = "${t.path()}/s"
+        let door = open(at)
+        assert door >= 0 && let_in(door) == -1
+        let .Some(st) = bleet.sys.look(at) else { assert false; return }
+        assert (st.mode & 0o777) == 0o600
+        let a = bleet.wire.plain(knock(at), "agent", 0)
+        let fd = let_in(door)
+        assert fd >= 0
+        let b = bleet.wire.plain(fd, "me", 0)
+        a.send(bleet.talk.PING, "x")
+        a.flush(0)
+        let got: Vec<bleet.wire.Message> = []
+        b.pump(0, bleet.config.Config { machines: [] }, mut got)
+        assert got.len() == 1 && got[0].kind == bleet.talk.PING
+        a.close()
+        b.close()
+        let _ = bleet.sys.C.close(door)
+        assert knock(at) == -1 && knock("${t.path()}/none") == -1
+    } }
+}
