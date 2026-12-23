@@ -96,6 +96,7 @@ pub fn list(root: str, with: Vec<str>, mut memory: Memory) -> Listing needs { st
     let all = paths(root)?
     let asked = all.len()
     let found: Vec<(str, std.sys.Stat)> = []
+    let plain = Plain { seen: Map.new() }
     for w in with {
         let rel = w.trim()
         let .Some(st) = bleet.sys.look("$root/$rel") else { fail bleet.sys.Trouble { why: "--with $rel: there is no such file" } }
@@ -115,7 +116,7 @@ pub fn list(root: str, with: Vec<str>, mut memory: Memory) -> Listing needs { st
         if !seen.insert(path.clone()) { continue }
         // Git still lists what was in a folder that is a link now. Behind it lies something else, and
         // perhaps nothing of this project.
-        if !is_reached_plainly(root, path) { continue }
+        if !plain.reaches(root, path) { continue }
         let .Some(st) = bleet.sys.look("$root/$path") else { continue }
         // A checkout inside this one: git names only its folder.
         if st.kind == .Dir {
@@ -303,6 +304,20 @@ pub fn is_reached_plainly(root: str, path: str) -> bool needs { bleet.sys.C } {
     true
 }
 
+/// The same for many paths: a folder that was looked at once is remembered.
+priv struct Plain { seen: Map<str, bool> }
+
+priv fn Plain.reaches(mut p: Plain, root: str, path: str) -> bool needs { bleet.sys.C } {
+    let end = path.len()
+    while end > 0 && std.bytes.of_str(path)[end - 1] != '/' { end -= 1 }
+    if end == 0 { return true }
+    let dir = path[0..end - 1].clone()
+    if p.seen.get_cloned(dir) is .Some(known) { return known }
+    let fine = p.reaches(root, dir) && (match bleet.sys.look("$root/$dir") { .Some(st) => st.kind == .Dir, .None => true })
+    p.seen.insert(dir, fine)
+    fine
+}
+
 /// Makes way for a file: real folders above it, and nothing in its place.
 pub fn clear_way(root: str, path: str) needs { std.sys.Fs, bleet.sys.C } fails { std.sys.IoError } {
     let _ = open_one(root)
@@ -460,7 +475,8 @@ pub fn remove_all(path: str) needs { std.sys.Fs, bleet.sys.C } fails { std.sys.I
 pub fn missing(root: str, items: Vec<Item>, memory: Memory) -> Vec<u32> needs { std.sys.Fs, bleet.sys.C } {
     let _ = opened(root, false)
     let want: Vec<u32> = []
-    for k in 0..items.len() { if !is_reached_plainly(root, items[k].path) || !is_there(root, items[k], memory) { want.push(k.to_u32()) } }
+    let plain = Plain { seen: Map.new() }
+    for k in 0..items.len() { if !plain.reaches(root, items[k].path) || !is_there(root, items[k], memory) { want.push(k.to_u32()) } }
     want
 }
 
