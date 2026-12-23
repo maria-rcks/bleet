@@ -1,0 +1,405 @@
+#!/usr/bin/env python3
+"""bleet beside other ways to do its job. Runs on the caller that bench/setup.sh made ready.
+
+  bench/compare.py                     every row
+  bench/compare.py small many          only these
+  bench/compare.py --only bleet small  only some of the tools
+  bench/compare.py --second            the second set of inputs, never looked at while tuning
+  bench/compare.py --tries 15          more tries
+
+The tools take turns, so a slow minute hits all of them. Every answer is checked, and a wrong one is
+not counted but reported. Results go to bench/results/ with the commit, the machine and the date.
+"""
+import argparse, base64, concurrent.futures, json, os, pathlib, random, statistics, subprocess, time, urllib.error, urllib.request
+
+HERE = pathlib.Path(__file__).resolve().parent
+HOME = pathlib.Path.home()
+WORK = HOME / "bench" / "work"
+CALLER, WORKER = os.environ.get("BENCH_CALLER", "100.64.8.1"), os.environ.get("BENCH_WORKER", "100.64.8.2")
+NOMAD, BESZEL, NETDATA, BLEET = f"http://{CALLER}:4646", f"http://{CALLER}:8190", f"http://{CALLER}:19999", f"http://{CALLER}:7118"
+BLEET_RUN = ["bleet", "run", "--quiet", "--on", "worker", "--cores", "1", "--memory", "256m"]
+SSH = "ssh -T worker"
+
+
+class Wrong(Exception):
+    pass
+
+
+def sh(cmd, cwd=None, want=None, timeout=300, code=0):
+    """Runs one command, checks its answer, and gives its seconds."""
+    start = time.perf_counter()
+    p = subprocess.run(cmd, cwd=cwd, shell=isinstance(cmd, str), capture_output=True, timeout=timeout)
+    took = time.perf_counter() - start
+    if p.returncode != code or want is not None and p.stdout != want:
+        raise Wrong(f"{cmd if isinstance(cmd, str) else ' '.join(cmd)}: exit {p.returncode}, {p.stdout[:80]!r} {p.stderr[-200:]!r}")
+    return took
+
+
+def there(cmd, **more):
+    return subprocess.run(["ssh", "-T", "worker", cmd], check=True, capture_output=True, text=True, **more).stdout
+
+
+def web(url, data=None, headers=None, raw=False, timeout=320):
+    r = urllib.request.Request(url, data=json.dumps(data).encode() if data is not None else None, headers={"Content-Type": "application/json", **(headers or {})})
+    with urllib.request.urlopen(r, timeout=timeout) as f:
+        body = f.read()
+        return body if raw else (json.loads(body), f.headers)
+
+
+def tree(name, files, seed=1):
+    """A folder of made-up source files, the same for the same seed."""
+    root = WORK / name
+    if root.exists():
+        return root
+    r = random.Random(seed)
+    words = [bytes(r.choices(b"abcdefghijklmnopqrstuvwxyz", k=r.randrange(2, 11))) for _ in range(3000)]
+    for i in range(files):
+        p = root / f"pkg{i % 37}" / f"src{i % 11}" / f"m{i // 400}"
+        p.mkdir(parents=True, exist_ok=True)
+        (p / f"f{i}.ts").write_bytes(b" ".join(r.choices(words, k=r.randrange(20, 700))) + b"\n")
+    return root
+
+
+# Nomad has no folder to send, so a job gets its few bytes as its payload. Its own waiting queries tell
+# when a job is over, which is faster than its command line.
+def nomad_ready():
+    job = {"Job": {"ID": "bench", "Name": "bench", "Type": "batch", "Datacenters": ["*"], "ParameterizedJob": {"Payload": "required"},
+                   "TaskGroups": [{"Name": "g", "Count": 1, "RestartPolicy": {"Attempts": 0, "Mode": "fail"}, "ReschedulePolicy": {"Attempts": 0, "Unlimited": False},
+                                   "EphemeralDisk": {"SizeMB": 10}, "Tasks": [{"Name": "t", "Driver": "raw_exec", "Config": {"command": "/bin/sh", "args": ["-c", "cat ${NOMAD_TASK_DIR}/f"]},
+                                                                              "DispatchPayload": {"File": "f"}, "LogConfig": {"MaxFiles": 1, "MaxFileSizeMB": 1}, "Resources": {"CPU": 100, "MemoryMB": 32}}]}]}}
+    web(f"{NOMAD}/v1/jobs", job)
+
+
+def nomad_job(body):
+    start = time.perf_counter()
+    d, _ = web(f"{NOMAD}/v1/job/bench/dispatch", {"Payload": base64.b64encode(body).decode()})
+    path, index = f"{NOMAD}/v1/job/{urllib.request.quote(d['DispatchedJobID'], safe='')}/allocations", 0
+    while True:
+        a, h = web(f"{path}?index={index}&wait=60s")
+        index = int(h["X-Nomad-Index"])
+        if a and a[0]["ClientStatus"] in ("complete", "failed", "lost"):
+            break
+    # Its log can come a moment after its end.
+    for more in (0, 0.02, 0.05, 0.1, 0.3, 1):
+        time.sleep(more)
+        try:
+            got = web(f"{NOMAD}/v1/client/fs/logs/{a[0]['ID']}?task=t&type=stdout&plain=true", raw=True)
+        except urllib.error.HTTPError as e:
+            got = str(e).encode()
+        if got == body:
+            break
+    if a[0]["ClientStatus"] != "complete" or got != body:
+        raise Wrong(f"nomad: {a[0]['ClientStatus']} {got[:80]!r}")
+    return time.perf_counter() - start
+
+
+def small(o):
+    """A folder with one file goes there, a command reads it, its output and exit code come back."""
+    d = tree("small", 1)
+    f = next(d.rglob("*.ts"))
+    rel, body = f.relative_to(d), f.read_bytes()
+    nomad_ready()
+    return {
+        "bleet": lambda: sh([*BLEET_RUN, "--", f"cat {rel}"], d, body),
+        "ssh": lambda: sh(f"rsync -a --delete ./ worker:bench-small/ && {SSH} 'cd bench-small && cat {rel}'", d, body),
+        "parallel": lambda: sh(f"parallel --will-cite -S worker --workdir ... --transferfile {{}} --cleanup 'cat {{}}' ::: {rel}", d, body),
+        "nomad": lambda: nomad_job(body),
+    }
+
+
+def many(o):
+    """A hundred of them, each with an answer of its own, as fast as the tool can."""
+    n = 60 if o.second else 100
+    d = tree("small", 1)
+    f = next(d.rglob("*.ts"))
+    rel, body = f.relative_to(d), f.read_bytes()
+    nomad_ready()
+
+    def fan(one, width):
+        start = time.perf_counter()
+        with concurrent.futures.ThreadPoolExecutor(width) as pool:
+            list(pool.map(one, range(n)))
+        return time.perf_counter() - start
+
+    def ssh():
+        start = time.perf_counter()
+        sh("rsync -a --delete ./ worker:bench-small/", d)
+        fan(lambda i: sh(f"{SSH} 'cd bench-small && cat {rel} && echo {i}'", d, body + b"%d\n" % i), 8)
+        return time.perf_counter() - start
+
+    def parallel():
+        want = sorted((body + b"%d\n" % i) for i in range(n))
+        start = time.perf_counter()
+        p = subprocess.run(f"rsync -a --delete ./ worker:bench-small/ && seq 0 {n - 1} | parallel --will-cite -j 8 -k -S worker 'cd bench-small && cat {rel} && echo {{}}'", shell=True, cwd=d, capture_output=True)
+        took = time.perf_counter() - start
+        if p.returncode or p.stdout != b"".join(body + b"%d\n" % i for i in range(n)):
+            raise Wrong(f"parallel: exit {p.returncode} {p.stderr[-200:]!r}")
+        return took
+
+    return {
+        "bleet": lambda: fan(lambda i: sh([*BLEET_RUN, "--", f"cat {rel} && echo {i}"], d, body + b"%d\n" % i), 16),
+        "ssh": ssh, "parallel": parallel,
+        "nomad": lambda: fan(lambda i: nomad_job(body[:4000] + b"%d\n" % i), 32),
+    }
+
+
+def syncs(files, first):
+    def row(o):
+        n = files * 3 // 5 if o.second else files
+        base = tree(f"tree{n}", n, seed=7 if o.second else 1)
+        state = {"n": 0, "at": base}
+        there("sudo find /home/bleet-jobs -mindepth 1 -maxdepth 3 -name '*tree*' -prune -exec rm -rf {} + 2>/dev/null; rm -rf bench-tree*")
+
+        def fresh():
+            # A folder with a name of its own is new to every tool.
+            state["n"] += 1
+            to = WORK / f"tree{n}-{os.getpid()}-{state['n']}"
+            state["at"].rename(to)
+            state["at"] = to
+            return to
+
+        def bleet():
+            if first:
+                fresh()
+            return sh([*BLEET_RUN, "--", "find . -type f | wc -l"], state["at"], b"%d\n" % n)
+
+        def ssh():
+            if first:
+                there(f"rm -rf bench-tree{n}")
+            return sh(f"rsync -a --delete ./ worker:bench-tree{n}/ && {SSH} 'cd bench-tree{n} && find . -type f | wc -l'", state["at"], b"%d\n" % n)
+
+        if not first:
+            fresh(), bleet(), ssh(), time.sleep(2.5), bleet()
+        row.after = lambda: state["at"].rename(base)
+        return {"bleet": bleet, "ssh": ssh}
+    row.__doc__ = f"{'The first time' if first else 'Nothing changed'}: {files} files go there and a command counts them."
+    return row
+
+
+def far(o):
+    """5 Mbit/s and 150 ms there and back: 1,000 files for the first time, then a command."""
+    rate, delay = ("20mbit", "40ms") if o.second else ("5mbit", "75ms")
+    slow = f"sudo tc qdisc replace dev wgc root netem delay {delay} rate {rate} limit 1000"
+    inner = syncs(1000, True)
+    rows = inner(o)
+    far.after = lambda: (subprocess.run("sudo tc qdisc del dev wgc root; ssh worker sudo tc qdisc del dev wgc root", shell=True), inner.after())
+    subprocess.run(f"{slow}; ssh worker '{slow}'", shell=True, check=True)
+    n = 600 if o.second else 1000
+    return {"bleet": rows["bleet"], "ssh": lambda: far_ssh(n)}
+
+
+def far_ssh(n):
+    there(f"rm -rf bench-tree{n}")
+    at = next(p for p in WORK.iterdir() if p.name.startswith(f"tree{n}-") or p.name == f"tree{n}")
+    return sh(f"rsync -az --compress-choice=zstd --delete ./ worker:bench-tree{n}/ && {SSH} 'cd bench-tree{n} && find . -type f | wc -l'", at, b"%d\n" % n)
+
+
+def echo(cmd, cwd):
+    """The median time for a line to go to a running job and come back."""
+    p = subprocess.Popen(cmd, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        took = []
+        for i in range(60):
+            line = b"line %d\n" % i
+            start = time.perf_counter()
+            p.stdin.write(line), p.stdin.flush()
+            if p.stdout.readline() != line:
+                raise Wrong(f"{cmd}: another line came back")
+            if i >= 10:
+                took.append(time.perf_counter() - start)
+            time.sleep(0.02)
+        return statistics.median(took)
+    finally:
+        p.kill(), p.wait()
+
+
+def line(o):
+    """A line typed into a running job, until the job's answer is on the screen."""
+    d = tree("small", 1)
+    return {"bleet": lambda: echo([*BLEET_RUN, "--stdin", "--", "cat"], d), "ssh": lambda: echo(["ssh", "-T", "worker", "cat"], d)}
+
+
+def flood(o):
+    """200 MB of output that can't be compressed."""
+    mb = 90 if o.second else 200
+    there(f"[ -f /var/tmp/blob{mb} ] || head -c {mb}000000 /dev/urandom > /var/tmp/blob{mb}")
+    want = there(f"sha256sum /var/tmp/blob{mb}").split()[0]
+    d = tree("small", 1)
+    check = "| sha256sum | cut -c1-64"
+    wrap = lambda cmd: lambda: sh(["bash", "-c", f"set -o pipefail; {cmd} {check}"], d, want.encode() + b"\n")
+    return {"bleet": wrap(f"{' '.join(BLEET_RUN)} -- cat /var/tmp/blob{mb}"), "ssh": wrap(f"{SSH} cat /var/tmp/blob{mb}"),
+            "parallel": wrap(f"parallel --will-cite -S worker cat ::: /var/tmp/blob{mb}")}
+
+
+def beszel_token():
+    return web(f"{BESZEL}/api/collections/users/auth-with-password", {"identity": "bench@example.test", "password": "bench-only"})[0]
+
+
+def bleet_token():
+    key = (HOME / ".config/bleet/page-key").read_text().strip()
+    return web(f"{BLEET}/api/sign-in", {"key": key})[0]["token"]
+
+
+def dead(o):
+    """The worker's network goes away. Seconds until the other machine calls it down."""
+    b, z = bleet_token(), beszel_token()["token"]
+    is_down = {
+        "bleet": lambda: any(m["name"] == "worker" and m["down"] for m in web(f"{BLEET}/api/state", headers={"Authorization": f"Bearer {b}"})[0]["machines"]),
+        "nomad": lambda: web(f"{NOMAD}/v1/nodes")[0][0]["Status"] == "down",
+        "netdata": lambda: any(n["state"] == "stale" for n in web(f"{NETDATA}/api/v3/nodes")[0]["nodes"]),
+        "beszel": lambda: any(s["name"] == "worker" and s["status"] == "down" for s in web(f"{BESZEL}/api/collections/systems/records", headers={"Authorization": z})[0]["items"]),
+    }
+
+    def all_at_once():
+        for name, down in is_down.items():
+            if down():
+                raise Wrong(f"{name} calls the worker down while it is up")
+        gone, took = (47 if o.second else 60) + 90, {}
+        subprocess.run(["ssh", "-T", "worker", f"sudo systemd-run -q --collect sh -c 'sleep 1; ip link set wgc down; sleep {gone}; ip link set wgc up'"], check=True)
+        subprocess.run(["ssh", "-O", "exit", "worker"], capture_output=True)
+        # It goes down one second after the command.
+        time.sleep(1)
+        start = time.perf_counter()
+        while len(took) < len(is_down) and time.perf_counter() - start < gone - 5:
+            for name, down in is_down.items():
+                if name not in took and down():
+                    took[name] = time.perf_counter() - start
+            time.sleep(0.2)
+        time.sleep(max(0, gone + 5 - (time.perf_counter() - start)))
+        for _ in range(60):
+            if not any(down() for down in is_down.values()):
+                break
+            time.sleep(2)
+        return took
+    dead.together = all_at_once
+    return {name: None for name in is_down}
+
+
+AGENTS = {"bleet": "bleet serve", "nomad": "bench/nomad agent", "netdata": "netdata", "beszel": "beszel-agent"}
+
+
+def idle(o):
+    """The agent on a worker that does nothing, for a minute: processor time and memory, all of its processes."""
+    look = r"""
+import os,sys,json
+want=json.loads(sys.argv[1]); out={k:[0,0] for k in want}
+for p in filter(str.isdigit, os.listdir('/proc')):
+    try:
+        cmd=open(f'/proc/{p}/cmdline').read().replace('\0',' '); cg=open(f'/proc/{p}/cgroup').read()
+        st=open(f'/proc/{p}/stat').read().rsplit(')',1)[1].split()
+        pss=sum(int(l.split()[1]) for l in os.popen(f'sudo cat /proc/{p}/smaps_rollup 2>/dev/null') if l.startswith('Pss:'))
+    except OSError: continue
+    for k,w in want.items():
+        if (k=='netdata' and 'netdata.service' in cg) or (k!='netdata' and w in cmd and 'python3' not in cmd and 'sudo' not in cmd):
+            out[k][0]+=int(st[11])+int(st[12])+int(st[13])+int(st[14]); out[k][1]+=pss
+print(json.dumps(out))
+"""
+    ask = lambda: json.loads(subprocess.run(["ssh", "-T", "worker", "python3", "-", f"'{json.dumps(AGENTS)}'"], input=look, check=True, capture_output=True, text=True).stdout)
+
+    def all_at_once():
+        time.sleep(5)
+        a, start = ask(), time.perf_counter()
+        time.sleep(60)
+        b, took = ask(), time.perf_counter() - start
+        return {k: ((b[k][0] - a[k][0]) / took, b[k][1] / 1024) for k in AGENTS}
+    idle.together = all_at_once
+    return {name: None for name in AGENTS}
+
+
+def size(o):
+    """What has to be on a worker, in MB."""
+    mb = lambda cmd: int(there(cmd).split()[0]) / 1e6
+    return {
+        "bleet": lambda: mb("stat -c %s /usr/local/bin/bleet"), "nomad": lambda: mb("stat -c %s bench/nomad"),
+        "netdata": lambda: mb("sudo du -sb /opt/netdata --exclude=var"), "beszel": lambda: mb("stat -c %s bench/beszel-agent"),
+        "ssh": lambda: mb("cat /usr/sbin/sshd /usr/lib/openssh/sshd-session /usr/bin/ssh /usr/bin/rsync 2>/dev/null | wc -c"),
+    }
+
+
+def page(o):
+    """The page in a real browser with nothing cached: kilobytes that came, and seconds until both machines are on it."""
+    auth = beszel_token()
+    pages = {
+        "bleet": (BLEET + "/", f"localStorage.setItem('bleet', {json.dumps(bleet_token())})", ["caller", "worker"]),
+        "netdata": (NETDATA + "/v3/", "", ["caller", "worker"]),
+        "beszel": (BESZEL + "/", f"localStorage.setItem('pocketbase_auth', {json.dumps(json.dumps(auth))})", ["caller", "worker"]),
+    }
+    names = {"netdata": [socket_name(CALLER), socket_name(WORKER)]}
+    out = {}
+    for name, (url, before, texts) in pages.items():
+        def one(name=name, url=url, before=before, texts=texts):
+            p = subprocess.run(["node", str(HERE / "page.mjs"), url, before, *names.get(name, texts)], capture_output=True, text=True, timeout=90)
+            if p.returncode:
+                raise Wrong(f"{name}: {p.stdout[-300:]} {p.stderr[-300:]}")
+            r = json.loads(p.stdout)
+            return (r["seconds"], r["kb"])
+        out[name] = one
+    return out
+
+
+def socket_name(address):
+    return subprocess.run("hostname", capture_output=True, text=True).stdout.strip() if address == CALLER else there("hostname").strip()
+
+
+ROWS = {
+    "small": (small, "s"), "many": (many, "s"),
+    "first1k": (syncs(1000, True), "s"), "same1k": (syncs(1000, False), "s"),
+    "first40k": (syncs(40000, True), "s"), "same40k": (syncs(40000, False), "s"),
+    "far": (far, "s"), "line": (line, "ms"), "flood": (flood, "s"),
+    "dead": (dead, "s"), "idle": (idle, "% of a core, MB"), "size": (size, "MB"), "page": (page, "s, KB"),
+}
+FEW = {"first40k": 3, "same40k": 5, "far": 3, "many": 5, "flood": 5, "dead": 1, "idle": 1, "size": 1, "page": 5}
+
+
+def middle(all_):
+    if isinstance(all_[0], tuple):
+        return [middle([x[i] for x in all_]) for i in range(len(all_[0]))]
+    return statistics.median(all_)
+
+
+def main():
+    a = argparse.ArgumentParser()
+    a.add_argument("rows", nargs="*", choices=[[], *ROWS], default=[])
+    a.add_argument("--only", action="append")
+    a.add_argument("--tries", type=int)
+    a.add_argument("--second", action="store_true")
+    a.add_argument("--note", default="")
+    o = a.parse_args()
+    WORK.mkdir(parents=True, exist_ok=True)
+    version = subprocess.run(["bleet", "--version"], capture_output=True, text=True).stdout.strip()
+    results = {"at": time.strftime("%Y-%m-%d %H:%M"), "bleet": os.environ.get("BENCH_COMMIT", version), "machine": f"{os.cpu_count()} cores", "second": o.second, "note": o.note, "rows": {}}
+    for name in o.rows or ROWS:
+        make, unit = ROWS[name]
+        got, wrong = {}, {}
+        try:
+            tools = {k: v for k, v in make(o).items() if not o.only or k in o.only}
+            tries = o.tries or FEW.get(name, 9)
+            if getattr(make, "together", None):
+                for _ in range(tries):
+                    for k, v in make.together().items():
+                        if k in tools:
+                            got.setdefault(k, []).append(v)
+            else:
+                for t in range(tries):
+                    for k in list(tools)[t % len(tools):] + list(tools)[:t % len(tools)]:
+                        try:
+                            got.setdefault(k, []).append(tools[k]())
+                        except (Wrong, OSError, ValueError, subprocess.SubprocessError) as e:
+                            wrong.setdefault(k, []).append(str(e)[:400])
+        except Exception as e:
+            wrong["row"] = [f"{type(e).__name__}: {str(e)[:400]}"]
+        finally:
+            if getattr(make, "after", None):
+                make.after()
+        results["rows"][name] = {"unit": unit, "got": got, "wrong": wrong}
+        show = lambda v: " / ".join(show(x) for x in v) if isinstance(v, list) else f"{v * 1000:.1f}" if unit == "ms" else f"{v:.3g}"
+        spread = lambda v: "" if isinstance(v[0], tuple) or len(v) < 2 else f" ({show(min(v))} to {show(max(v))})"
+        print(f"{name:9} {unit:16} " + "  ".join(f"{k} {show(middle(v))}{spread(v)}" for k, v in got.items() if v), flush=True)
+        for k, v in wrong.items():
+            print(f"          WRONG {k} x{len(v)}: {v[0]}", flush=True)
+    out = HERE / "results"
+    out.mkdir(exist_ok=True)
+    (out / (time.strftime("%Y%m%d-%H%M%S") + ".json")).write_text(json.dumps(results, indent=1) + "\n")
+
+
+main()

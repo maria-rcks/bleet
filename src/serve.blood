@@ -10,6 +10,8 @@ const REDIAL_MS: u64 = 5_000
 const TUNNEL_MS: u64 = 120_000
 /// An offer that is not taken, or whose files stop coming, frees its room after this.
 const HOLD_MS: u64 = 20_000
+/// A caller looks for a lost machine for two minutes, so after this it is gone for good.
+const ALONE_MS: u64 = 150_000
 /// How long a finished job's folder waits for its results to be fetched.
 const FETCH_MS: u64 = 120_000
 /// Bytes that may wait for one slow connection.
@@ -21,12 +23,14 @@ const SWEEP_MS: u64 = 3_600_000
 const HEALTH_MS: u64 = 60_000
 const THREADS_MS: u64 = 30_000
 const LOOK_MS: u64 = 600_000
+const QUIET_MS: u64 = 2
 const LOGINS_MS: u64 = 3_600_000
 const NONE: u64 = std.u64.MAX
 
 const LISTENER: u64 = 1
 const PAGE: u64 = 2
 const SIGNALS: u64 = 3
+const BELL: u64 = 9
 
 /// What a connection is for.
 @derive(Copy, Eq)
@@ -67,7 +71,7 @@ pub struct Job {
 
 pub struct Serve {
     pub cfg: bleet.config.Config, pub me: u64, lib: mutual.Library, circle: mutual.Circle, file: std.sys.Stat, pub wrong: str,
-    poller: std.sys.Poller, listener: i32, page: i32,
+    poller: std.sys.Poller, bell: i32, deaf: bool, listener: i32, page: i32,
     pub conns: Vec<Conn>, pub peers: Vec<Peer>, pub jobs: Vec<Job>, kept: Vec<str>, swept: u64, user_ok: bool, user_asked: bool,
     pub web: bleet.web.Web,
     pub now: u64, pub wall: i64, sampler: bleet.sample.Sampler, pub state: bleet.talk.State,
@@ -106,7 +110,7 @@ pub fn run() needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys }
     let history = bleet.history.History.load("${cfg.dir}/history", [x.name.clone() for x in cfg.machines])
     let s = Serve {
         cfg: cfg.clone(), me: self_.at, lib, circle, file, wrong: "",
-        poller, listener, page, conns: [], peers: [new_peer(history, i, wall) for i in 0..cfg.machines.len()], jobs: [], kept: [], swept: 0, user_ok: false, user_asked: false,
+        poller, bell: bleet.sys.bell(), deaf: false, listener, page, conns: [], peers: [new_peer(history, i, wall) for i in 0..cfg.machines.len()], jobs: [], kept: [], swept: 0, user_ok: false, user_asked: false,
         web: bleet.web.Web.empty(),
         now, wall, sampler: bleet.sample.Sampler.new(), state: bleet.talk.State { name: m.name.clone() },
         groups, others: 0, steal: 0, jobs_us: 0, sampled: 0, boot: bleet.sys.text("/proc/sys/kernel/random/boot_id").trim().clone(),
@@ -124,17 +128,26 @@ pub fn run() needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys }
     let _ = try std.sys.Poll.register(mut s.poller, listener, std.sys.Token { raw: LISTENER }, readable)
     if page >= 0 { let _ = try std.sys.Poll.register(mut s.poller, page, std.sys.Token { raw: PAGE }, readable) }
     if std.sys.Signals.poll_fd(signals) is .Some(fd) { let _ = try std.sys.Poll.register_fd(mut s.poller, fd, std.sys.Token { raw: SIGNALS }, readable) }
+    if s.bell >= 0 { let _ = try std.sys.Poll.register(mut s.poller, s.bell, std.sys.Token { raw: BELL }, readable) }
+    let rested: u64 = 0
     std.sys.Stdio.eprintln("bleet: ${m.name} listens on ${m.address}")
     let ready: Vec<std.sys.PollEvent> = []
     loop {
         ready.clear()
-        let wait: u64 = if s.is_following() { 30 } else { 500 }
+        // A job that never stops printing rings all the time. Between two looks at the logs there is a moment
+        // for everything else.
+        if rested > 0 && s.now >= rested { rested = 0; let _ = try std.sys.Poll.register(mut s.poller, s.bell, std.sys.Token { raw: BELL }, readable) }
+        let wait: u64 = if rested > 0 { rested - s.now } else if s.is_following() { 30 } else { 500 }
         if (try std.sys.Poll.wait(mut s.poller, mut ready, .Some(wait * 1_000_000))) is .Err(_) { std.sys.Clock.sleep(std.time.millis(10)) }
         s.now = std.sys.Clock.now() / 1_000_000
         s.wall = std.sys.Clock.wall().ns
         for ev in ready {
             let t = ev.token.raw
-            if t == LISTENER { s.accept() } else if t == PAGE { s.accept_page() } else if t == SIGNALS {
+            if t == BELL {
+                bleet.sys.silence(s.bell)
+                let _ = try std.sys.Poll.deregister(mut s.poller, s.bell)
+                rested = s.now + QUIET_MS
+            } else if t == LISTENER { s.accept() } else if t == PAGE { s.accept_page() } else if t == SIGNALS {
                 if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) { s.history.save(); return }
             } else if (t & (1 << 31)) != 0 { s.on_page(t) } else { s.on_conn(t) }
         }
@@ -247,7 +260,8 @@ fn Serve.drop_conn(mut s: Serve, i: u64) needs { std.sys.Host, bleet.sys.C, mutu
 }
 
 fn Serve.is_following(s: Serve) -> bool {
-    for c in s.conns { if c.w.fd >= 0 && c.attached && !c.ended { return true } }
+    // Without a bell somebody has to look.
+    if s.bell < 0 || s.deaf { for c in s.conns { if c.w.fd >= 0 && c.attached && !c.ended { return true } } }
     s.passages.any({ p => p.taken && !p.passing })
 }
 

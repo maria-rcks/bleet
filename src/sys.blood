@@ -29,6 +29,8 @@ pub shareable extern service C {
     @target(os: "macos") fn mac_statistics(host: u32, flavor: i32, @ptr mut out: [u8], mut count: u32) -> i32 = "host_statistics64";
     @target(os: "linux") fn linux_call(nr: i64, ...a: i64, b: i64, c: i64) -> i64 = "syscall";
     @target(os: "macos") fn mac_disk_policy(kind: i32, scope: i32, policy: i32) -> i32 = "setiopolicy_np";
+    @target(os: "linux") fn linux_bell(flags: i32) -> i32 = "inotify_init1";
+    @target(os: "linux") fn linux_listen(bell: i32, @ptr path: [u8], what: u32) -> i32 = "inotify_add_watch";
     fn flock(fd: i32, how: i32) -> i32 = "flock";
     fn socketpair(family: i32, kind: i32, protocol: i32, mut fds: std.sys.PipePair) -> i32 = "socketpair";
     fn waitpid(pid: i32, mut status: i32, flags: i32) -> i32 = "waitpid";
@@ -129,6 +131,18 @@ pub fn rest_disk() needs { C } {
         // The disk, for this process, throttled.
         let _ = C.mac_disk_policy(0, 0, 3)
     }
+}
+
+/// Something to wait on that rings when a file in one of its folders is written to. -1 where there is none.
+pub fn bell() -> i32 needs { C } { if std.os.linux() { C.linux_bell(0x800 | 0x80000) } else { -1 } }
+
+/// Whether it rings for `folder` from now on, until that is deleted.
+pub fn rings_for(bell: i32, folder: str) -> bool needs { C } { if std.os.linux() { bell >= 0 && C.linux_listen(bell, cpath(folder), 2) >= 0 } else { false } }
+
+/// Forgets what it rang for, so that it can ring again.
+pub fn silence(bell: i32) needs { C } {
+    let b: [u8; 4096] = [0; 4096]
+    for _ in 0..64 { if (C.read(bell, mut b) ?? 0) < 4096 - 300 { return } }
 }
 
 /// Writes a file that only its owner can read, beside `path` first.

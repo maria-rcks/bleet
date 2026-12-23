@@ -242,6 +242,12 @@ fn Serve.hear_hands(mut s: Serve, h: u64, m: bleet.wire.Message) needs { std.sys
     }
 }
 
+/// Says that nothing more comes. A job that has read all of it sees the end of its input.
+priv fn Serve.end_stdin(mut s: Serve, j: u64) needs { bleet.sys.C } {
+    let fd = bleet.sys.C.open(bleet.sys.cpath("${s.job_dir(j)}/stdin.end"), std.os.O_WRONLY | std.os.O_CREAT | std.os.O_CLOEXEC, 0o600) catch { _ => return }
+    let _ = bleet.sys.C.close(fd)
+}
+
 priv fn Serve.hear_stdin(mut s: Serve, i: u64, body: [u8], last: bool) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
     let .Some(j) = s.find(s.conns[i].job) else { return }
     if !s.jobs[j].spec.stdin || s.jobs[j].stage != .Running { return }
@@ -317,6 +323,7 @@ priv fn Serve.start(mut s: Serve, i: u64, j: u64, root: str) needs { std.sys.Hos
     let cmd = std.sys.command(s.self_path)
     std.sys.arg(mut cmd, "__keep")
     std.sys.arg(mut cmd, dir)
+    if !bleet.sys.rings_for(s.bell, dir) { s.deaf = true }
     s.jobs[j].pid = start_alone(cmd)
     if s.jobs[j].pid == 0 { s.refuse(i, "it cannot start another process"); return }
     s.jobs[j].stage = .Running
@@ -370,6 +377,10 @@ priv fn Serve.look_after(mut s: Serve, j: u64) needs { std.sys.Host, bleet.sys.C
     if s.jobs[j].pid > 0 {
         let status: i32 = 0
         if bleet.sys.C.waitpid(s.jobs[j].pid, mut status, 1) != 0 { s.jobs[j].pid = 0 }
+    }
+    // A caller that was killed does not come back, and nobody else can type for it.
+    if s.jobs[j].spec.stdin && s.jobs[j].stage == .Running {
+        if s.caller_of(id) is .Some(_) || s.jobs[j].moved == 0 { s.jobs[j].moved = s.now } else if s.now - s.jobs[j].moved > ALONE_MS { s.end_stdin(j); s.jobs[j].spec.stdin = false }
     }
     let note = bleet.keeper.read_note(dir)
     if note is .None {
@@ -436,6 +447,7 @@ fn Serve.adopt(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, s
             if bleet.sys.look("$dir/result.json") is .Some(st) { job.done_wall = st.modified.ns }
             job.since = s.now.saturating_sub(std.num.max((s.wall - job.done_wall) / 1_000_000, 0).to_u64())
         } else {
+            if !bleet.sys.rings_for(s.bell, dir) { s.deaf = true }
             // It started when its keeper wrote this down, not when we came back.
             if bleet.sys.look("$dir/pid") is .Some(st) { job.since = s.now.saturating_sub(std.num.max((s.wall - st.modified.ns) / 1_000_000, 0).to_u64()) }
             if job.spec.boot != s.boot { job.since = std.num.min(job.since, s.now.saturating_sub(10_000)) }
