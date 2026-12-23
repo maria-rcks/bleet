@@ -1,19 +1,20 @@
 #!/bin/bash
 # Makes two throwaway Ubuntu machines ready for bench/compare.py. Never run it on a machine you care about.
 #   bench/setup.sh caller|worker <caller address> <worker address>
-# The caller first, then the worker: the worker needs what the caller printed, in ~/bench/key.
+# The caller first. Then its ~/bench/key and ~/bench/hq-access.tgz go to the same place on the worker.
 # Servers run on the caller and agents on the worker, so that a dead worker has somebody to notice it.
 # bleet itself, its key and its list are not set up here. See the README.
 set -eu
 role=$1 caller=$2 worker=$3
-nomad=2.1.1 beszel=0.21.2 netdata=2.13.1
-netdata_sum=515f5d1d25061 beszel_sum=7d0b8d9547e36 agent_sum=0359a4c3b9d80
+nomad=2.1.1 beszel=0.21.2 netdata=2.13.1 hq=0.27.0 mutagen=0.18.1
+netdata_sum=515f5d1d25061 beszel_sum=7d0b8d9547e36 agent_sum=0359a4c3b9d80 hq_sum=919af81ff78e
 stream=11111111-2222-3333-4444-555555555555
 own=$([ "$role" = caller ] && echo "$caller" || echo "$worker")
 sudo apt-get update -qq
-sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq rsync parallel openssh-server iproute2 unzip jq >/dev/null 2>&1
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq rsync parallel zstd openssh-server iproute2 unzip jq >/dev/null 2>&1
 mkdir -p ~/bench ~/.ssh && cd ~/bench
 sudo systemctl stop bench-nomad bench-agent bench-beszel 2>/dev/null || true
+systemctl --user stop bench-hq 2>/dev/null || true
 sudo systemctl reset-failed "bench-*" 2>/dev/null || true
 
 get() { [ -f "$1" ] || { curl -fsSL -o "$1.part" "$2" && mv "$1.part" "$1"; }; }
@@ -37,6 +38,10 @@ starts netdata.run $netdata_sum
 [ -f /opt/netdata/bin/netdata ] && [ -d /opt/netdata/etc/netdata ] || sudo sh netdata.run --nox11 --quiet --accept -- --dont-start-it --disable-telemetry >/dev/null 2>&1
 if [ "$role" = caller ]; then printf '[%s]\n  enabled = yes\n' $stream; else printf '[stream]\n  enabled = yes\n  destination = %s:19999\n  api key = %s\n' "$caller" $stream; fi | sudo tee /opt/netdata/etc/netdata/stream.conf >/dev/null
 sudo systemctl restart netdata
+
+get hq.tgz "https://github.com/It4innovations/hyperqueue/releases/download/v$hq/hq-v$hq-linux-x64.tar.gz"
+starts hq.tgz $hq_sum
+tar xzf hq.tgz
 
 get beszel-agent.tgz "https://github.com/henrygd/beszel/releases/download/v$beszel/beszel-agent_linux_amd64.tar.gz"
 starts beszel-agent.tgz $agent_sum
@@ -68,11 +73,21 @@ Host worker
   ControlPersist 10m
 E
   { echo "$hub"; cat ~/.ssh/bench.pub; } > key
+  get mutagen.tgz "https://github.com/mutagen-io/mutagen/releases/download/v$mutagen/mutagen_linux_amd64_v$mutagen.tar.gz"
+  get mutagen.sums "https://github.com/mutagen-io/mutagen/releases/download/v$mutagen/SHA256SUMS"
+  starts mutagen.tgz "$(awk '/ mutagen_linux_amd64_v/{print $1}' mutagen.sums)"
+  tar xzf mutagen.tgz
+  rm -rf ~/.hq-server
+  systemd-run --user -q --collect --unit=bench-hq "$PWD/hq" server start --host "$caller"
+  for _ in $(seq 40); do [ -e ~/.hq-server/hq-current/access.json ] && break; sleep 0.25; done
+  tar -C ~ -czhf hq-access.tgz .hq-server
 else
   hub=$(sed -n 1p key)
   grep -qF "$(sed -n 2p key)" ~/.ssh/authorized_keys 2>/dev/null || sed -n 2p key >> ~/.ssh/authorized_keys
   chmod 600 ~/.ssh/authorized_keys
   sudo systemctl start ssh
+  rm -rf ~/.hq-server && tar -C ~ -xzf hq-access.tgz
+  systemd-run --user -q --collect --unit=bench-hq "$PWD/hq" worker start
 fi
 unit bench-agent --uid="$USER" -E "KEY=$hub" -E "LISTEN=$own:45876" "$PWD/beszel-agent"
 echo "$role is ready"

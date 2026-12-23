@@ -19,6 +19,7 @@ CALLER, WORKER = os.environ.get("BENCH_CALLER", "100.64.8.1"), os.environ.get("B
 NOMAD, BESZEL, NETDATA, BLEET = f"http://{CALLER}:4646", f"http://{CALLER}:8190", f"http://{CALLER}:19999", f"http://{CALLER}:7118"
 BLEET_RUN = ["bleet", "run", "--quiet", "--on", "worker", "--cores", "1", "--memory", "256m"]
 SSH = "ssh -T worker"
+HQ, MUTAGEN = str(HOME / "bench/hq"), str(HOME / "bench/mutagen")
 
 
 class Wrong(Exception):
@@ -104,6 +105,8 @@ def small(o):
         "ssh": lambda: sh(f"rsync -a --delete ./ worker:bench-small/ && {SSH} 'cd bench-small && cat {rel}'", d, body),
         "parallel": lambda: sh(f"parallel --will-cite -S worker --workdir ... --transferfile {{}} --cleanup 'cat {{}}' ::: {rel}", d, body),
         "nomad": lambda: nomad_job(body),
+        # It neither sends a folder nor brings output back, so rsync and ssh do that for it.
+        "hq": lambda: sh(f"rsync -a --delete ./ worker:bench-small/ && {HQ} submit --wait --cwd=$HOME/bench-small --stdout=$HOME/bench-hq.out --stderr=none cat {rel} >/dev/null 2>&1 && {SSH} cat bench-hq.out", d, body),
     }
 
 
@@ -139,6 +142,8 @@ def many(o):
     return {
         "bleet": lambda: fan(lambda i: sh([*BLEET_RUN, "--", f"cat {rel} && echo {i}"], d, body + b"%d\n" % i), 16),
         "ssh": ssh, "parallel": parallel,
+        "hq": lambda: sh(f"rsync -a --delete ./ worker:bench-small/ && {SSH} 'rm -rf bench-hq && mkdir bench-hq' && {HQ} submit --wait --array 0-{n - 1} --cwd=$HOME/bench-small \"--stdout=$HOME/bench-hq/%{{TASK_ID}}\" --stderr=none sh -c 'cat {rel} && echo $HQ_TASK_ID' >/dev/null 2>&1 && {SSH} 'cd bench-hq && cat $(seq 0 {n - 1})'",
+                         d, b"".join(body + b"%d\n" % i for i in range(n))),
         "nomad": lambda: fan(lambda i: nomad_job(body[:4000] + b"%d\n" % i), 32),
     }
 
@@ -168,10 +173,29 @@ def syncs(files, first):
                 there(f"rm -rf bench-tree{n}")
             return sh(f"rsync -a --delete ./ worker:bench-tree{n}/ && {SSH} 'cd bench-tree{n} && find . -type f | wc -l'", state["at"], b"%d\n" % n)
 
+        def tar():
+            there(f"rm -rf bench-tar{n}; mkdir bench-tar{n}")
+            return sh(f"tar cf - . | {SSH} 'cd bench-tar{n} && tar xf - && find . -type f | wc -l'", state["at"], b"%d\n" % n)
+
+        def mutagen():
+            # One way, and exactly what is here. Its daemon watches the folder from then on.
+            if first:
+                subprocess.run([MUTAGEN, "sync", "terminate", "bench"], capture_output=True)
+                there(f"rm -rf bench-mutagen{n}")
+                return sh(f"{MUTAGEN} sync create --name=bench --mode=one-way-replica . worker:bench-mutagen{n} >/dev/null 2>&1 && {MUTAGEN} sync flush bench >/dev/null && {SSH} 'cd bench-mutagen{n} && find . -type f | wc -l'", state["at"], b"%d\n" % n)
+            return sh(f"{MUTAGEN} sync flush bench >/dev/null && {SSH} 'cd bench-mutagen{n} && find . -type f | wc -l'", state["at"], b"%d\n" % n)
+
         if not first:
             fresh(), bleet(), ssh(), time.sleep(2.5), bleet()
-        row.after = lambda: state["at"].rename(base)
-        return {"bleet": bleet, "ssh": ssh}
+            subprocess.run([MUTAGEN, "sync", "terminate", "bench"], capture_output=True)
+            there(f"rm -rf bench-mutagen{n}")
+            sh(f"{MUTAGEN} sync create --name=bench --mode=one-way-replica . worker:bench-mutagen{n} >/dev/null 2>&1 && {MUTAGEN} sync flush bench >/dev/null", state["at"])
+
+        def after():
+            subprocess.run([MUTAGEN, "sync", "terminate", "bench"], capture_output=True)
+            state["at"].rename(base)
+        row.after = after
+        return {"bleet": bleet, "ssh": ssh, "mutagen": mutagen, **({"tar": tar} if first else {})}
     row.__doc__ = f"{'The first time' if first else 'Nothing changed'}: {files} files go there and a command counts them."
     return row
 
@@ -185,12 +209,14 @@ def far(o):
     far.after = lambda: (subprocess.run("sudo tc qdisc del dev wgc root; ssh worker sudo tc qdisc del dev wgc root", shell=True), inner.after())
     subprocess.run(f"{slow}; ssh worker '{slow}'", shell=True, check=True)
     n = 600 if o.second else 1000
-    return {"bleet": rows["bleet"], "ssh": lambda: far_ssh(n)}
+    return {"bleet": rows["bleet"], "ssh": lambda: far_ssh(n), "tar": lambda: far_ssh(n, True), "mutagen": rows["mutagen"]}
 
 
-def far_ssh(n):
-    there(f"rm -rf bench-tree{n}")
+def far_ssh(n, tar=False):
+    there(f"rm -rf bench-tree{n}; mkdir bench-tree{n}")
     at = next(p for p in WORK.iterdir() if p.name.startswith(f"tree{n}-") or p.name == f"tree{n}")
+    if tar:
+        return sh(f"tar cf - . | zstd -q -T0 -9 | {SSH} 'cd bench-tree{n} && zstd -qd | tar xf - && find . -type f | wc -l'", at, b"%d\n" % n)
     return sh(f"rsync -az --compress-choice=zstd --delete ./ worker:bench-tree{n}/ && {SSH} 'cd bench-tree{n} && find . -type f | wc -l'", at, b"%d\n" % n)
 
 
@@ -278,7 +304,7 @@ def dead(o):
     return {name: None for name in is_down}
 
 
-AGENTS = {"bleet": "bleet serve", "nomad": "bench/nomad agent", "netdata": "netdata", "beszel": "beszel-agent"}
+AGENTS = {"bleet": "bleet serve", "nomad": "bench/nomad agent", "netdata": "netdata", "beszel": "beszel-agent", "hq": "bench/hq worker"}
 
 
 def idle(o):
@@ -314,7 +340,7 @@ def size(o):
     mb = lambda cmd: int(there(cmd).split()[0]) / 1e6
     return {
         "bleet": lambda: mb("stat -c %s /usr/local/bin/bleet"), "nomad": lambda: mb("stat -c %s bench/nomad"),
-        "netdata": lambda: mb("sudo du -sb /opt/netdata --exclude=var"), "beszel": lambda: mb("stat -c %s bench/beszel-agent"),
+        "netdata": lambda: mb("sudo du -sb /opt/netdata --exclude=var"), "beszel": lambda: mb("stat -c %s bench/beszel-agent"), "hq": lambda: mb("stat -c %s bench/hq"),
         "ssh": lambda: mb("cat /usr/sbin/sshd /usr/lib/openssh/sshd-session /usr/bin/ssh /usr/bin/rsync 2>/dev/null | wc -c"),
     }
 

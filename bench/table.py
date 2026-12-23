@@ -5,7 +5,8 @@
 """
 import json, statistics, sys
 
-TOOLS = [("bleet", "bleet"), ("ssh", "ssh and rsync"), ("parallel", "GNU parallel"), ("nomad", "Nomad"), ("netdata", "Netdata"), ("beszel", "Beszel")]
+# ssh stands for its best way: rsync, or tar through the connection for a first time.
+TOOLS = [("bleet", "bleet"), ("ssh", "ssh with rsync or tar"), ("mutagen", "Mutagen"), ("parallel", "GNU parallel"), ("hq", "HyperQueue"), ("nomad", "Nomad"), ("netdata", "Netdata"), ("beszel", "Beszel")]
 ROWS = [
     ("small", 0, "A small job, start to finish", lambda v: f"{v * 1000:.0f} ms"),
     ("many", 0, "100 small jobs", lambda v: f"{v:.2f} s"),
@@ -38,6 +39,8 @@ def main():
         mid = {}
         for tool, all_ in rows[name]["got"].items():
             mid[tool] = statistics.median(v[part] if isinstance(v, list) else v for v in all_)
+        if "tar" in mid:
+            mid["ssh"] = min(mid["ssh"], mid.pop("tar"))
         best = min(mid.values())
         cells = [("**" + show(mid[t]) + "**" if show(mid[t]) == show(best) else show(mid[t])) if t in mid else "" for t, _ in TOOLS]
         print(f"| {title} | " + " | ".join(cells) + " |")
