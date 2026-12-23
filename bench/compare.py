@@ -429,8 +429,8 @@ def main():
             tools = {k: v for k, v in make(o).items() if not o.only or k in o.only}
             tries = o.tries or FEW.get(name, 9)
             together = getattr(make, "together", None)
-            let(*(LOUD if together or name == "page" else ()))
-            if together or name == "page":
+            let(*(LOUD if together else ()))
+            if together:
                 time.sleep(45)
             if together:
                 for _ in range(tries):
@@ -438,16 +438,18 @@ def main():
                         if k in tools:
                             got.setdefault(k, []).append(v)
             else:
-                calm = [k for k in tools if k != "nomad"] if name != "page" else list(tools)
+                calm = [k for k in tools if k not in LOUD]
                 turns = [k for t in range(tries) for k in calm[t % max(1, len(calm)):] + calm[:t % max(1, len(calm))]]
-                if "nomad" in tools and name != "size":
-                    turns += ["!nomad"] + ["nomad"] * tries
-                elif "nomad" in tools:
-                    turns.append("nomad")
+                for k in LOUD:
+                    if k in tools:
+                        turns += [f"!{k}"] * (name != "size") + [k] * tries
                 for k in turns:
                     if k == "!nomad":
                         let("nomad")
                         nomad_ready()
+                    elif k == "!netdata":
+                        let("netdata")
+                        time.sleep(60)
                     else:
                         try:
                             got.setdefault(k, []).append(tools[k]())
