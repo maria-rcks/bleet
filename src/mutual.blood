@@ -66,10 +66,14 @@ priv const CIPHERS: str = "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHA
 /// The most content of one TLS record.
 priv const RECORD: u64 = 16_384
 
-/// Opens the system's library, or `.None` when there is no OpenSSL 3 with all we need.
+/// What `dlsym` calls "anywhere in this program" on a Mac.
+priv const IN_HERE: u64 = 0xffff_ffff_ffff_fffe
+
+/// Opens the system's library, or `.None` when there is no OpenSSL 3 with all we need. A Mac has none of
+/// its own: there it can be linked into the program, which then exports it, and Homebrew's is the other choice.
 pub fn load() -> Option<Library> needs { Native } {
     let from: Vec<std.ffi.CStr> = if std.os.target() is .MacOs { [c"/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib", c"/usr/local/opt/openssl@3/lib/libssl.3.dylib"] } else { [c"libssl.so.3"] }
-    let handle: u64 = 0
+    let handle: u64 = if std.os.target() is .MacOs && Native.dlsym(IN_HERE, NAMES[0]) != 0 { IN_HERE } else { 0 }
     for path in from { if handle == 0 { handle = Native.dlopen(path, 2) } }
     if handle == 0 { return .None }
     let l = Library { f: [0; 45], g: [0; 6] }
