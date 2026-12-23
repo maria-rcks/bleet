@@ -14,6 +14,7 @@ Between four VMs in different places on a private WireGuard network that stands 
 | The agent restarted or replaced mid-job | the job went on |
 | A machine lost its power mid-job | the caller is told and gets 125; with `--again` the job ran elsewhere, all of its output there |
 | Two agents asked for 9 cores of one machine's 14 | one ran, the other waited and then ran |
+| Connections cut at 150 moments of a job from before its first word to after its last, 48 restarts of the agent, then six jobs at a time under random cuts, restarts and silences of up to 19 s | 449 jobs: 422 whole, and 27 that did not start and said so. None lost, doubled or mixed anything, or claimed more than was true |
 | Random edits on both sides of a sync, compared by content after each: 1,080 seeds, 64,800 rounds | no wrong, missing or leftover file. The same test caught three faults put in on purpose |
 | 41,001 files with nothing changed | 0.55 s for the whole call, on one machine |
 | A disk too full: before, during and because of a job | refused or handed back with a reason. Two folders that only fit one at a time can both be handed back |
@@ -45,16 +46,24 @@ Between four VMs in different places on a private WireGuard network that stands 
 | OpenSSL cut down to what bleet uses, as in the Mac's program | jobs with every other machine, tried on Linux |
 | The agent | 0.11 to 0.24% of one core idle, up to 0.33% with its helpers. 11 MB after its start, 23 to 31 MB after heavy use |
 
-`blood test`: 46 pass. `blood test src/files.blood -k "random edits" --seeds 5000:45` tries new random edits.
+`blood test`: 49 pass. `blood test src/files.blood -k "random edits" --seeds 5000:45` tries new random edits.
 
-## Known faults
+## Which test proves what
 
-Found by an independent check on December 23, 2026.
+Two machines that nobody needs are enough: one that sends jobs, and one that takes them and is reached as `ssh worker`.
 
-- `--stdin`: lines that are on their way when the network breaks are lost, and the job still ends with 0.
-- `--back`: when the network breaks or the agent restarts while results are copied home, they are lost.
-- `--again`: what the first, broken run had printed stays in the output of the second.
-- The page adds memory that programs share once per process, so many processes of one program look far too big.
+| Claim | Test |
+|---|---|
+| A job runs as a user of its own. It cannot read the owner's home, the key or the agent's environment, signal the agent, use `sudo`, replace bleet, or leave its limits. What it leaves running ends with it | `test/safety.py` |
+| A key that is not listed, a copied key on another listed machine, a recorded job sent again and plain noise get nothing done | `test/safety.py`, and between two ends in one process in `src/wire.blood` |
+| Machines take jobs only from those in their own `from`. The agent refuses to run as root or on a public address, and listens on its private one only | `test/safety.py`, `src/config.blood` |
+| Input, output and results arrive whole or the job fails and says so, whenever a connection is cut, the network goes silent or the agent restarts. A command runs at most once | `test/cuts.py` |
+| Results wait for a caller that was killed. A job never takes half an input for a whole one | `test/cuts.py`, part `gone` |
+| Every line of many quick jobs arrives | `test/many.sh` |
+| A folder arrives as it is, whatever changed on either side | `blood test src/files.blood -k "random edits"` |
+| Nothing personal is in the page's data | `src/page.blood` |
+
+Not in a test here, only tried by hand: a power loss, a full disk, a clock that is hours off, replacing and withdrawing keys, and cloud machines.
 
 ## Not done
 
@@ -70,6 +79,8 @@ Found by an independent check on December 23, 2026.
 - The bill counts the whole account, from the agent's first reading of the day. boat tells no more than a total.
 - Short-lived programs, such as a compiler's, use more than the list of programs shows, because it looks every ten seconds. The machine's and each job's own numbers are exact.
 - Jobs wait in the order they asked, per machine. A big one that waits holds back smaller ones behind it on that machine.
-- A job goes on when its caller is killed. `bleet stop` ends it.
+- A job goes on when its caller is killed, unless it still waits for typed input. `bleet stop` ends it.
+- Results that nobody fetched wait for a day, and their folder with them. On a cloud machine they go with it, after ten idle minutes.
+- Fetching one large result starts from its beginning after a cut. Files that were complete are not sent again.
 - `blood build` can refuse what `blood check` accepts: a long function with many index loops failed with "unverified BIR proof (index bounds)". Splitting it helps.
 - `src/mutual.blood` is also used by another project, btools, as `openssl/mutual.blood`. A change to one belongs in both.

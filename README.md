@@ -17,10 +17,6 @@ bleet: 3 files came back
 
 `bleet --help` lists every option.
 
-## Not ready for real jobs
-
-Two faults can lose data when the network breaks at the wrong moment: lines piped into a job with `--stdin`, and files on their way home with `--back`. Until this note is gone, use bleet for its page, and for jobs you can afford to run again.
-
 ## In numbers
 
 | | |

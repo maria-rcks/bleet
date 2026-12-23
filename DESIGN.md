@@ -16,7 +16,11 @@ There is no central server. Agents connect to each other and exchange their stat
 4. The command starts in its own control group. A small supervisor writes its output to a log, so a lost connection or a restarted agent doesn't touch it.
 5. `run` prints that log. After a cut it goes on from the same byte. Signals go there, the exit code comes back, and bleet's own failures exit with 125.
 
-If the machine dies, `run` looks for it for two minutes, then says so. It repeats a command only with `--again`, because a command can have effects outside its folder.
+If the machine dies, `run` looks for it for two minutes, then says so. It repeats a command only with `--again`, because a command can have effects outside its folder. The output then comes at the end, from the run that counts. When the connection breaks in the moment a job starts, `run` asks the machine whether it did before it looks for another one.
+
+**Input** (`--stdin`) has positions. The machine confirms what it has stored, and `run` keeps the rest and goes on from there after a cut. If something cannot be stored, or whoever typed is gone for good, the job is stopped with a reason. It never sees an end of its input that was not the real one.
+
+**Results** (`--back`) stay on the machine until `run` has them all, has checked their hashes and has said so. After a cut or a restart of the agent it asks again for what is missing. When it cannot wait any longer, they stay for a day, and `bleet back <job>` brings them home.
 
 **Files.** What git would show goes. `.git` stays home, and so do names that look secret, unless `--with` names them. The folder stays there for next time with its ignored files, and everything else is put back to exactly what was sent. `--back <path>` brings results home, but never over a file that changed here meanwhile.
 
