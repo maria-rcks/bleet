@@ -49,3 +49,7 @@ A changed `bleet.json` is taken over within seconds.
 ## Tests
 
 `blood test` runs the tests that need no network. `test/many.sh "<machine> <machine>"`, from a machine of a running fleet, starts many quick jobs at once and checks that every line of every one arrives.
+
+## License
+
+[MIT](LICENSE)
