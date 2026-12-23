@@ -36,10 +36,10 @@ Between four VMs in different places on a private WireGuard network that stands 
 | The watching agent restarted during an outage of 79 s | the outage was kept |
 | A machine silent for 30 s | gone from the page once it was back |
 | T3's threads | read from a real database of 6 GB in 20 ms, titles only on a click |
-| `bloodos status --json` missing, failing, hanging, of a newer schema, or with unknown problems | absent, unknown, unknown after 3 s without holding up the agent, unknown, "Not healthy". Checked with stand-ins: the real one has only answered "still starting", because no test machine runs bloodos |
+| `bloodos status --json` missing, failing, hanging, of a newer schema, or with unknown problems | absent, unknown, unknown after 3 s without holding up the agent, unknown, "Not healthy". Checked with stand-ins, and with a line that a real bloodos machine printed. The two have not met on one machine yet |
 | The agent | 0.08% of one core idle, 0.8% with jobs, 11 to 15 MB |
 
-`blood test`: 37 pass. `blood test src/files.blood -k "random edits" --seeds 5000:45` tries new random edits.
+`blood test`: 38 pass. `blood test src/files.blood -k "random edits" --seeds 5000:45` tries new random edits.
 
 ## Not done
 

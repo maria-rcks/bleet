@@ -102,6 +102,19 @@ test "bloodos is read as described, and what names files is only counted" {
     assert !text.contains("someone") && !text.contains("~/x")
 }
 
+test "a line from a real machine, and one with a sync and a backup" {
+    let line = "{\"schema\": 1, \"time\": 1798024584, \"machine\": \"bloodos\", \"kernel\": \"6.12.122+deb13-amd64\", \"system\": \"@1\", \"last_good\": \"@2\", \"next_start\": \"@1\", \"healthy\": true, \"problems\": [], \"trial\": false, \"sync\": null, \"drift\": [], \"backup\": null, \"blood_tools\": true, \"events\": []}"
+    let s = read("$line\n")
+    assert s.state == "known" && s.healthy && s.problems.is_empty() && !s.trial && s.sync_s == -1 && s.backup_s == -1 && s.drift == 0
+    let sync = "{\"time\": 1798024500, \"since\": 1798020000, \"commit\": \"0123456789abcdef0123456789abcdef01234567\", \"failed\": []}"
+    let full = line.replace("\"sync\": null", "\"sync\": $sync")
+    let tested = read(full.replace("\"backup\": null", "\"backup\": {\"time\": 1798000000, \"tested\": 1797900000, \"id\": \"0123abcd\", \"missed\": []}"))
+    assert tested.state == "known" && tested.sync_s == 84 && tested.sync_failed == 0 && tested.backup_s == 24584 && tested.tested_s == 124584
+    // `tested` is not there before the first test restore.
+    let fresh = read(full.replace("\"backup\": null", "\"backup\": {\"time\": 1798000000, \"id\": \"0123abcd\", \"missed\": []}"))
+    assert fresh.state == "known" && fresh.backup_s == 24584 && fresh.tested_s == -1
+}
+
 test "no answer is unknown, never unhealthy" {
     for bad in ["", "starting", "{}", "{\"schema\": 2, \"time\": 1, \"healthy\": false}", "{\"schema\": 1, \"time\": 1}", "[1]"] { assert read(bad).state == "unknown" && read(bad).problems.is_empty() }
     let fine = read("{\"schema\": 1, \"time\": 5, \"healthy\": true, \"problems\": [], \"sync\": null, \"backup\": null, \"drift\": [], \"events\": []}")
