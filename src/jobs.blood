@@ -386,15 +386,26 @@ priv fn Serve.start(mut s: Serve, i: u64, j: u64, root: str) needs { std.sys.Hos
     let last = name[name.len() - 1].clone()
     if !s.kept.contains(last) { s.kept.push(last) }
     let dir = s.job_dir(j)
+    let h = s.jobs[j].hands
+    if h == NONE { s.refuse(i, "its helper is gone"); return }
+    spec.pipes = bleet.keeper.make_pipes()
+    if spec.pipes.is_empty() { s.refuse(i, "it cannot make pipes for the job"); return }
     let made = try { std.sys.Fs.make_dir_all(dir)?; bleet.sys.replace("$dir/spec.json", std.json.encode(spec))? }
-    if made is .Err(_) { s.refuse(i, "its disk is full"); return }
-    if !s.groups.make(spec.id, spec.cores, spec.memory_mb) { s.refuse(i, "it cannot set the job's limits"); return }
+    if made is .Err(_) { bleet.keeper.drop_pipes(spec.pipes); s.refuse(i, "its disk is full"); return }
+    if !s.groups.make(spec.id, spec.cores, spec.memory_mb) { bleet.keeper.drop_pipes(spec.pipes); s.refuse(i, "it cannot set the job's limits"); return }
     let cmd = std.sys.command(s.self_path)
     std.sys.arg(mut cmd, "__keep")
     std.sys.arg(mut cmd, dir)
     if !bleet.sys.rings_for(s.bell, dir) { s.deaf = true }
     s.jobs[j].pid = start_alone(cmd)
-    if s.jobs[j].pid == 0 { s.refuse(i, "it cannot start another process"); return }
+    if s.jobs[j].pid == 0 { bleet.keeper.drop_pipes(spec.pipes); s.refuse(i, "it cannot start another process"); return }
+    let env: Vec<str> = ["BLEET_JOB=${spec.id}"]
+    for e in spec.env {
+        let name = e[0..std.bytes.find_byte(e, 0, e.len(), '=')].clone()
+        if bleet.config.is_name(name.replace("_", "-")) { env.push(e.clone()) }
+    }
+    s.conns[h].w.send_json(bleet.talk.RUN, bleet.hands.Start { pipes: spec.pipes.clone(), cwd: spec.cwd.clone(), stdin: spec.stdin, argv: spec.argv.clone(), env })
+    s.conns[h].w.flush(s.now)
     s.jobs[j].stage = .Running
     s.jobs[j].since = s.now
     s.changed = true

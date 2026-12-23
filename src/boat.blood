@@ -134,7 +134,7 @@ set -eu
 sudo install -m755 /home/user/bleet.new /usr/local/bin/bleet
 sudo useradd --system --create-home --home-dir /home/bleet-jobs --shell /bin/sh bleet-jobs
 sudo chmod 700 /home/bleet-jobs; chmod o-rwx /home/user
-printf 'user ALL=(bleet-jobs) NOPASSWD: SETENV: /usr/local/bin/bleet __hands, /usr/local/bin/bleet __as *, /usr/local/bin/bleet __signal *\\n' | sudo tee /etc/sudoers.d/bleet >/dev/null
+printf 'user ALL=(bleet-jobs) NOPASSWD: SETENV: /usr/local/bin/bleet __hands, /usr/local/bin/bleet __signal *\\n' | sudo tee /etc/sudoers.d/bleet >/dev/null
 mkdir -p ~/.config/bleet ~/.config/systemd/user
 key=$$(bleet key)
 printf '{"machines":[{"name":"%s","key":"%s","address":"127.0.0.1:1"},{"name":"%s","key":"%s","address":"127.0.0.1:7117","from":["%s"],"cores":%s,"memory_gb":%s,"min_free_gb":3}],"page_port":0}' "$$1" "$$2" "$$3" "$$key" "$$1" "$$4" "$$5" > ~/.config/bleet/bleet.json

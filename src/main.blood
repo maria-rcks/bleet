@@ -65,8 +65,7 @@ priv fn go(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Host, bleet.sy
     if verb == "serve" { bleet.serve.run()?; return 0 }
     if verb == "key" { let _ = try std.sys.Stdio.write_out("${bleet.config.show_key(rest.contains("--new"))?}\n"); return 0 }
     if verb == "__keep" && rest.len() == 1 { return bleet.keeper.keep(rest[0]) }
-    if verb == "__enter" { return bleet.keeper.enter(rest) }
-    if verb == "__as" { return bleet.keeper.become(rest) }
+    if verb == "__run" { return bleet.keeper.run(rest) }
     if verb == "__signal" { return bleet.keeper.signal(rest) }
     if verb == "__boat" && rest.len() == 1 { return bleet.boat.skipper(rest[0]) }
     if verb == "__bill" && rest.len() == 1 { return bleet.boat.bill(rest[0]) }
@@ -88,7 +87,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     // A connection that breaks is an error to handle and not a reason to end.
     if verb_uses_network(std.os.args()) { std.sys.Process.ignore_sigpipe() }
     provide { bleet.sys.C, std.sys.ProcSys, std.Unsafe, std.tasks.Tasks = std.tasks.PoolTasks } { provide { mutual.Native } {
-        try { go(std.os.args())? } catch { bleet.sys.Trouble { why } => { std.sys.Stdio.eprintln("bleet: $why"); bleet.run.FAILED } }
+        try { go(std.os.args())? } catch { bleet.sys.Trouble { why } => { if std.os.args().contains("serve") { bleet.serve.log("ends: $why") } else { std.sys.Stdio.eprintln("bleet: $why") }; bleet.run.FAILED } }
     } }
 }
 

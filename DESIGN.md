@@ -32,7 +32,7 @@ If the machine dies, `run` looks for it for two minutes, then says so. It repeat
 - A key counts only from its own machine's address. A stranger's address gets no byte at all, and a stranger's key gets no further than the handshake.
 - In a container whose host passes the port on, `listen` is where the agent listens and `address` stays what others call. The host must leave the caller's address as it is. Tailscale rewrites it on what it forwards, so the host has to take its mark off those packets, or nobody is answered.
 - `from` says, per machine, who may send it jobs. Nobody may unless listed.
-- Jobs and their files are handled only by a separate user, `bleet-jobs`. It can't read the owner's files, logins or the machine's key. One narrow `sudo` rule lets the agent start its helpers as that user.
+- Jobs and their files are handled only by a separate user, `bleet-jobs`. It can't read the owner's files, logins or the machine's key. One narrow `sudo` rule lets the agent start its helper as that user, and signal what runs as it. The helper starts the command too: it waits until the supervisor has put it inside the job's limits and has seen it there.
 - A key is replaced with `bleet key --new`: the list holds both until every machine has it. Taking a machine off the list ends its connections and jobs within seconds, without a restart.
 - The agent refuses to run as root or to listen on a public address.
 

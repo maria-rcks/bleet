@@ -10,6 +10,10 @@ pub struct Work { pub name: str, pub busy: Vec<str>, pub at: str = "" }
 @derive(std.Json)
 pub struct Place { pub at: str }
 
+/// A command to start. `pipes` lead to its keeper.
+@derive(std.Json)
+pub struct Start { pub pipes: str, pub cwd: str, pub stdin: bool, pub argv: Vec<str>, pub env: Vec<str> }
+
 /// Folders kept for the next job, and what to delete.
 @derive(std.Json)
 pub struct Sweep { pub busy: Vec<str>, pub older_s: u64, pub oldest: bool }
@@ -23,6 +27,8 @@ const BACKLOG: u64 = 4 << 20
 priv struct Hands {
     w: bleet.wire.Wire, base: str, at: str, lock: i32, memory: bleet.files.Memory,
     recv: Option<bleet.files.Receiver>, send: Option<bleet.files.Sender>, back: Vec<bleet.files.Item>,
+    /// What a login gives this user, `PATH` above all.
+    login: Vec<str>,
 }
 
 priv fn now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
@@ -31,7 +37,7 @@ pub fn run() -> u8 needs { std.sys.Host, bleet.sys.C, mutual.Native } {
     std.sys.Process.ignore_sigpipe()
     let base = "${bleet.config.home()}/bleet-work"
     let _ = try std.sys.Fs.make_dir_all(base)
-    let h = Hands { w: bleet.wire.plain(0, "agent", now()), base, at: "", lock: -1, memory: bleet.files.Memory.new(), recv: .None, send: .None, back: [] }
+    let h = Hands { w: bleet.wire.plain(0, "agent", now()), base, at: "", lock: -1, memory: bleet.files.Memory.new(), recv: .None, send: .None, back: [], login: [] }
     let poller = std.sys.Poll.open() catch { _ => return 1 }
     let watching = std.sys.Interest.of(.Readable)
     if (try std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 0 }, watching)) is .Err(_) { return 1 }
@@ -44,6 +50,8 @@ pub fn run() -> u8 needs { std.sys.Host, bleet.sys.C, mutual.Native } {
         h.push()
         h.w.flush(now())
         if h.w.is_dead() { return 0 }
+        let status: i32 = 0
+        while bleet.sys.C.waitpid(-1, mut status, 1) > 0 {}
         let want = h.w.interest(false)
         if want != watching && (try std.sys.Poll.modify(mut poller, 0, std.sys.Token { raw: 0 }, want)).is_ok() { watching = want }
         ready.clear()
@@ -69,6 +77,36 @@ priv fn Hands.hear(mut h: Hands, m: bleet.wire.Message) needs { std.sys.Host, bl
         h.send = .Some(bleet.files.Sender.new("${h.at}/files", h.back, want))
     } else if m.kind == bleet.talk.SWEEP { h.sweep(m.body) }
     else if m.kind == bleet.talk.REST { h.rest() }
+    else if m.kind == bleet.talk.RUN { h.start(m.body) }
+}
+
+/// Starts the command of the job. It outlives this process, and its keeper looks after it.
+priv fn Hands.start(mut h: Hands, body: [u8]) needs { std.sys.Host, bleet.sys.C, mutual.Native } {
+    let .Ok(s) = try std.json.decode_bytes<Start>(body) else { return }
+    if h.login.is_empty() { h.login = login() }
+    let cmd = std.sys.command(std.sys.Process.self_path() ?? return)
+    for a in ["__run", s.pipes.clone(), s.cwd.clone(), if s.stdin { "1" } else { "0" }] { std.sys.arg(mut cmd, a) }
+    for a in s.argv { std.sys.arg(mut cmd, a) }
+    // What the job brings along counts more than what a login gives.
+    let env: Vec<str> = []
+    let named: Set<str> = Set.new()
+    for e in s.env { named.insert(name_of(e)); env.push(e.clone()) }
+    for e in h.login { if !named.contains(name_of(e)) { env.push(e.clone()) } }
+    cmd.env = .Some(env)
+    let _ = bleet.serve.start_alone(cmd)
+}
+
+priv fn name_of(e: str) -> str { e[0..std.bytes.find_byte(e, 0, e.len(), '=')].clone() }
+
+/// The environment of a login shell, asked once in the life of a helper.
+priv fn login() -> Vec<str> needs { std.sys.Host } {
+    let cmd = std.sys.command("/bin/sh")
+    for a in ["-lc", "exec env -0"] { std.sys.arg(mut cmd, a) }
+    cmd.timeout_ns = 10_000_000_000
+    let out: Vec<str> = []
+    let got = std.sys.run_bytes(cmd, 1 << 20) catch { _ => return ["PATH=/usr/local/bin:/usr/bin:/bin", "HOME=${bleet.config.home()}"] }
+    for e in std.text.from_utf8_lossy(got.stdout).split("\0") { if e.contains("=") && !e.starts_with("=") && !e.starts_with("SUDO_") && !e.starts_with("_=") && !e.starts_with("SHLVL=") { out.push(e.clone()) } }
+    out
 }
 
 /// Forgets the job. In the middle of something it goes away instead.

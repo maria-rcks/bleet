@@ -35,6 +35,8 @@ pub shareable extern service C {
     @target(os: "macos") fn mac_copy(from: u64, @ptr mut out: [u8], n: u64) = "bcopy";
     @target(os: "macos") fn mac_unmap(at: u64, n: u64) -> i32 = "munmap";
     fn setsockopt(fd: i32, level: i32, name: i32, @ptr value: [u8], len: u32) -> i32 = "setsockopt";
+    fn mkfifo(@ptr path: [u8], mode: u32) -> i32 = "mkfifo";
+    fn dup2(from: i32, to: i32) -> i32 = "dup2";
     fn flock(fd: i32, how: i32) -> i32 = "flock";
     fn socketpair(family: i32, kind: i32, protocol: i32, mut fds: std.sys.PipePair) -> i32 = "socketpair";
     fn waitpid(pid: i32, mut status: i32, flags: i32) -> i32 = "waitpid";
@@ -137,11 +139,11 @@ pub fn rest_disk() needs { C } {
     }
 }
 
-/// Something to wait on that rings when a file in one of its folders is written to. -1 where there is none.
+/// Something to wait on that rings when a file in one of its folders is made or written to. -1 where there is none.
 pub fn bell() -> i32 needs { C } { if std.os.linux() { C.linux_bell(0x800 | 0x80000) } else { -1 } }
 
 /// Whether it rings for `folder` from now on, until that is deleted.
-pub fn rings_for(bell: i32, folder: str) -> bool needs { C } { if std.os.linux() { bell >= 0 && C.linux_listen(bell, cpath(folder), 2) >= 0 } else { false } }
+pub fn rings_for(bell: i32, folder: str) -> bool needs { C } { if std.os.linux() { bell >= 0 && C.linux_listen(bell, cpath(folder), 0x102) >= 0 } else { false } }
 
 /// Forgets what it rang for, so that it can ring again.
 pub fn silence(bell: i32) needs { C } {
