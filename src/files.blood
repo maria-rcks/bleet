@@ -65,8 +65,8 @@ priv fn paths(root: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process, bleet.
     walked(root, false)
 }
 
-/// Every file below `root` that no ignore file inside it names; with `all`, the ignored ones too.
-pub fn walked(root: str, all: bool) -> Vec<str> needs { std.sys.Fs } {
+/// Looks at everything inside `root`, by the ignore files inside it alone unless `all`.
+priv fn rules(root: str, all: bool) -> walk.Options {
     let o = walk.Options.new([root.clone()])
     o.hidden = true
     o.no_ignore = all
@@ -75,7 +75,12 @@ pub fn walked(root: str, all: bool) -> Vec<str> needs { std.sys.Fs } {
     o.ignore.no_ignore_parent = true
     o.ignore.no_ignore_global = true
     o.ignore.no_ignore_dot = true
-    let w = walk.Walk.new(o)
+    o
+}
+
+/// Every file below `root` that no ignore file inside it names; with `all`, the ignored ones too.
+pub fn walked(root: str, all: bool) -> Vec<str> needs { std.sys.Fs } {
+    let w = walk.Walk.new(rules(root, all))
     let out: Vec<str> = []
     while w.next() is .Some(e) { if e.kind != .Dir { out.push(e.rel.clone()) } }
     out
@@ -105,6 +110,9 @@ pub fn list(root: str, with: Vec<str>, mut memory: Memory) -> Listing needs { st
             continue
         }
         if !seen.insert(path.clone()) { continue }
+        // Git still lists what was in a folder that is a link now. Behind it lies something else, and
+        // perhaps nothing of this project.
+        if !is_reached_plainly(root, path) { continue }
         let .Some(st) = bleet.sys.look("$root/$path") else { continue }
         // A checkout inside this one: git names only its folder.
         if st.kind == .Dir {
@@ -127,7 +135,7 @@ pub fn item(root: str, path: str, st: std.sys.Stat, mut memory: Memory) -> Optio
     let kind: Kind = if (st.mode & 0o111) != 0 { .Program } else { .File }
     if memory.recall(path, st) is .Some(hash) { return .Some(Item { path: path.clone(), kind, size: st.len, hash }) }
     let .Some(hash) = hash_of("$root/$path") else { return .None }
-    if std.sys.Clock.wall().ns - st.changed.ns > SETTLED_NS { memory.note(path, st, hash) }
+    if std.sys.Clock.wall().ns - st.changed.ns > memory.settled { memory.note(path, st, hash) }
     .Some(Item { path: path.clone(), kind, size: st.len, hash })
 }
 
@@ -144,7 +152,7 @@ pub fn hash_of(path: str) -> Option<[u8; 32]> needs { bleet.sys.C } {
 }
 
 /// Hashes of files that have not changed since they were read: same size, times, inode.
-pub struct Memory { priv of: Map<str, Known>, pub changed: bool }
+pub struct Memory { priv of: Map<str, Known>, pub changed: bool, settled: i64 = SETTLED_NS }
 
 @derive(Copy)
 priv struct Known { size: u64, mtime: u64, ctime: u64, inode: u64, hash: [u8; 32] }
@@ -265,18 +273,19 @@ pub fn is_reached_plainly(root: str, path: str) -> bool needs { bleet.sys.C } {
 
 /// Makes way for a file: real folders above it, and nothing in its place.
 pub fn clear_way(root: str, path: str) needs { std.sys.Fs, bleet.sys.C } fails { std.sys.IoError } {
+    let _ = open_one(root)
     let at = root.clone()
     let parts = path.split("/")
     for i in 0..parts.len() - 1 {
         at.push("/")
         at.push(parts[i])
         match bleet.sys.look(at) {
-            .Some(st) => if st.kind != .Dir { std.sys.Fs.remove(at)?; std.sys.Fs.make_dir_all(at)? },
+            .Some(st) => if st.kind != .Dir { std.sys.Fs.remove(at)?; std.sys.Fs.make_dir_all(at)? } else { let _ = open_one(at) },
             .None => std.sys.Fs.make_dir_all(at)?,
         }
     }
     let whole = "$root/$path"
-    if bleet.sys.look(whole) is .Some(st) { if st.kind == .Dir { std.sys.Fs.remove_tree(whole)? } else { std.sys.Fs.remove(whole)? } }
+    if bleet.sys.look(whole) is .Some(st) { if st.kind == .Dir { remove_all(whole)? } else { std.sys.Fs.remove(whole)? } }
 }
 
 /// Contents that go out one after another, in the order the other side asked for them.
@@ -388,6 +397,64 @@ pub fn is_there(root: str, it: Item, memory: Memory) -> bool needs { std.sys.Fs,
     memory.recall(it.path, st) == .Some(it.hash)
 }
 
+/// Folders below `root`, each before what is in it; with `all`, ignored ones too. One that its owner
+/// may not enter or change is opened first. Jobs leave such folders behind, as Go's module cache does.
+pub fn opened(root: str, all: bool) -> Vec<str> needs { std.sys.Fs, bleet.sys.C } {
+    let out: Vec<str> = []
+    // A folder that was closed shows what is in it only the next time.
+    for _ in 0..256 {
+        let changed = open_one(root)
+        out = []
+        let w = walk.Walk.new(rules(root, all))
+        while w.next() is .Some(e) { if e.kind == .Dir { out.push(e.rel.clone()); if open_one("$root/${e.rel}") { changed = true } } }
+        if !changed { break }
+    }
+    out
+}
+
+priv fn open_one(path: str) -> bool needs { bleet.sys.C } {
+    let .Some(st) = bleet.sys.look(path) else { return false }
+    if st.kind != .Dir || (st.mode & 0o700) == 0o700 { return false }
+    bleet.sys.C.chmod(bleet.sys.cpath(path), (st.mode & 0o777 | 0o700).to_u32()) == 0
+}
+
+/// Deletes a folder with everything in it, closed or not.
+pub fn remove_all(path: str) needs { std.sys.Fs, bleet.sys.C } fails { std.sys.IoError } {
+    let _ = opened(path, true)
+    std.sys.Fs.remove_tree(path)?
+}
+
+/// What of `items` is not in `root` as it should be.
+pub fn missing(root: str, items: Vec<Item>, memory: Memory) -> Vec<u32> needs { std.sys.Fs, bleet.sys.C } {
+    let _ = opened(root, false)
+    let want: Vec<u32> = []
+    for k in 0..items.len() { if !is_reached_plainly(root, items[k].path) || !is_there(root, items[k], memory) { want.push(k.to_u32()) } }
+    want
+}
+
+/// Once everything of `items` is in `root`: takes away what does not belong. What was sent earlier and
+/// is gone there goes here too, and so does anything a job left behind that no ignore file names.
+pub fn settle(root: str, items: Vec<Item>, mut memory: Memory) needs { std.sys.Fs, bleet.sys.C } {
+    let keep: Set<str> = Set.new()
+    for it in items { keep.insert(it.path.clone()) }
+    for p in memory.paths() { if !keep.contains(p) { memory.drop(p); if is_reached_plainly(root, p) && bleet.sys.look("$root/$p") is .Some(st) && st.kind != .Dir { let _ = try clear_way(root, p) } } }
+    // An ignore file that a job wrote may hide more of what it left, so its going means another look.
+    for _ in 0..64 {
+        // What was ignored until now may be closed, and the rules came with this sync.
+        let _ = opened(root, false)
+        let again = false
+        for p in walked(root, false) {
+            if keep.contains(p) || (try std.sys.Fs.remove("$root/$p")) is .Err(_) { continue }
+            if p == ".gitignore" || p.ends_with("/.gitignore") { again = true }
+        }
+        if !again { break }
+    }
+    // Folders that are empty now go too, the deepest first. One with ignored files in it stays.
+    let dirs = opened(root, false)
+    dirs.reverse()
+    for d in dirs { let _ = bleet.sys.C.rmdir(bleet.sys.cpath("$root/$d")) }
+}
+
 test "paths that would leave the folder are refused" {
     for p in ["a", "a/b.txt", ".github/x", "a..b", "\u{e9}t\u{e9}"] { assert is_inside(p) }
     for p in ["", "/a", "../a", "a/../b", "a//b", "./a", "a/", ".git/config", "a/.git/x", "a\nb"] { assert !is_inside(p) }
@@ -454,5 +521,127 @@ test "a folder arrives as it left, again after a change, and a link never leads 
         }
         assert bleet.sys.C.symlink(bleet.sys.cpath("/tmp"), bleet.sys.cpath("$to/out")) == 0
         assert !is_reached_plainly(to, "out/x") && is_reached_plainly(to, "sub/deep/x")
+    }
+}
+
+/// Edits a folder at random, on either side. With `rude`, also as only a job would.
+priv fn meddle(root: str, mut r: Dice, rude: bool) needs { std.sys.Fs, std.sys.Process, std.os.Libc, bleet.sys.C } {
+    let files: Vec<str> = []
+    let dirs: Vec<str> = [root.clone()]
+    let at: u64 = 0
+    while at < dirs.len() {
+        let d = dirs[at].clone()
+        at += 1
+        for e in std.sys.Fs.list(d) ?? [] { if e.name == ".git" { continue }; if e.kind == .Dir { dirs.push("$d/${e.name}") } else { files.push("$d/${e.name}") } }
+    }
+    files.sort()
+    let d = dirs[r.roll(dirs.len())].clone()
+    let f = if files.is_empty() { "" } else { files[r.roll(files.len())].clone() }
+    let names = ["a.ts", "b.md", "c", "\u{e9} x", "sub", "deep", "cache", "lib", "n.log"]
+    let name = "$d/${names[r.roll(names.len())]}"
+    let text = "abcdefgh"[0..r.roll(9)].clone()
+    let kind = r.roll(if rude { 19 } else { 15 })
+    let _ = try {
+        if kind < 3 { if bleet.sys.look(name) is .None { std.sys.write_text(name, "$text${r.roll(1000)}")? } }
+        else if kind == 3 { if bleet.sys.look(name) is .None { std.sys.Fs.make_dir_all(name)?; std.sys.write_text("$name/in", text)? } }
+        else if kind == 4 && !f.is_empty() { std.sys.Fs.remove(f)? }
+        else if kind == 5 && d != root { std.sys.Fs.remove_tree(d)? }
+        else if kind == 6 && !f.is_empty() { std.sys.Fs.remove(f)?; std.sys.Fs.make_dir_all(f)?; std.sys.write_text("$f/in", text)? }
+        else if kind == 7 && d != root { std.sys.Fs.remove_tree(d)?; std.sys.write_text(d, text)? }
+        else if kind == 8 && d != root { std.sys.Fs.remove_tree(d)?; let _ = bleet.sys.C.symlink(bleet.sys.cpath("a.ts"), bleet.sys.cpath(d)) }
+        else if kind == 9 { let _ = bleet.sys.C.symlink(bleet.sys.cpath(["a.ts", "../x", "/etc/hostname", "nope"][r.roll(4)]), bleet.sys.cpath("$name.l")) }
+        else if kind == 10 && !f.is_empty() { std.sys.Fs.rename(f, "$name.moved")? }
+        else if kind == 11 && !f.is_empty() { mode(f, if r.roll(2) == 0 { 0o755 } else { 0o644 }) }
+        else if kind == 12 { std.sys.write_text("$root/.gitignore", ["cache\n", "*.log\n", "cache\n!cache\n", "sub\n*.md\n", ""][r.roll(5)])? }
+        else if kind < 15 && !f.is_empty() && bleet.sys.look(f) is .Some(st) && st.kind == .File && st.len > 0 {
+            // The same size, and with luck the same time.
+            let b = std.sys.Fs.read(f)?
+            b[0] = if b[0] == 'z' { 'y' } else { 'z' }
+            let fd = bleet.sys.C.open(bleet.sys.cpath(f), std.os.O_WRONLY, 0) ?? -1
+            if fd >= 0 { let _ = try bleet.sys.write_all(fd, b); let _ = bleet.sys.C.close(fd) }
+            if kind == 14 { let t = std.os.Timespec { sec: st.modified.ns / 1_000_000_000, nsec: st.modified.ns % 1_000_000_000 }; let _ = try std.os.utimens(f, std.os.FileTimes { access: t, modified: t }, 0) }
+        }
+        else if kind == 15 { std.sys.Fs.make_dir_all("$d/cache/x")?; std.sys.write_text("$d/cache/x/kept", text)? }
+        else if kind == 16 && d != root { mode(d, [0u32, 0o555, 0o300][r.roll(3)]) }
+        else if kind == 17 && !f.is_empty() { mode(f, 0) }
+        else if kind == 18 && d != root { std.sys.write_text("$d/.gitignore", ["in\n", "*\n", "*.ts\n"][r.roll(3)])? }
+    }
+}
+
+priv fn mode(path: str, bits: u32) needs { bleet.sys.C } { let _ = bleet.sys.C.chmod(bleet.sys.cpath(path), bits) }
+
+/// Numbers that look random and repeat with their seed.
+priv struct Dice { x: u64 }
+priv fn Dice.roll(mut d: Dice, n: u64) -> u64 { d.x = d.x ^ (d.x << 13); d.x = d.x ^ (d.x >> 7); d.x = d.x ^ (d.x << 17); d.x % n }
+
+/// Both sides of a sync in one process, as `run` and the helper do it.
+priv fn send(from: str, to: str, mut here: Memory, mut there: Memory, mut r: Dice) -> Listing needs { std.sys.Fs, std.sys.Process, std.sys.Clock, bleet.sys.C } fails { bleet.sys.Trouble } {
+    let l = list(from, [], mut here)?
+    let items = unpack(pack(l.items)) ?? fail bleet.sys.Trouble { why: "a list that cannot be read back" }
+    let want = missing(to, items, there)
+    let s = Sender.new(from, l.items, want)
+    let x = Receiver.new(to, items, want)
+    x.write("", mut there)?
+    while !s.is_done() { let b = std.bytes.Bytes.new(); s.read(1 + r.roll(12), mut b); x.write(b, mut there)? }
+    s.close()
+    x.close()
+    settle(to, items, mut there)
+    l
+}
+
+/// What is wrong with the copy, looking at the files themselves. `before` was sent earlier.
+priv fn differs(from: str, to: str, l: Listing, before: Vec<str>) -> str needs { std.sys.Fs, bleet.sys.C } {
+    let keep: Set<str> = Set.new()
+    for it in l.items {
+        keep.insert(it.path.clone())
+        let .Some(a) = bleet.sys.look("$from/${it.path}") else { return "${it.path} is gone here" }
+        let .Some(b) = bleet.sys.look("$to/${it.path}") else { return "${it.path} is missing there" }
+        if a.kind != b.kind { return "${it.path} is another kind there" }
+        if a.kind == .Symlink { if (std.sys.Fs.read_link("$from/${it.path}") ?? "") != (std.sys.Fs.read_link("$to/${it.path}") ?? "?") { return "${it.path} leads elsewhere" }; continue }
+        if (a.mode & 0o100) != (b.mode & 0o100) { return "${it.path} has another mode" }
+        if hash_of("$from/${it.path}") != hash_of("$to/${it.path}") { return "${it.path} has other contents" }
+    }
+    for p in walked(to, false) { if !keep.contains(p) { return "$p was left there" } }
+    // Also when an ignore file names it by now.
+    for p in before { if !keep.contains(p) && is_reached_plainly(to, p) && bleet.sys.look("$to/$p") is .Some(st) && st.kind != .Dir { return "$p is gone here and still there" } }
+    for d in opened(to, false) { if (std.sys.Fs.list("$to/$d") ?? []).is_empty() { return "$d is an empty folder there" } }
+    ""
+}
+
+test "random edits on both sides never leave a wrong file" (seed: u64) {
+    provide { std.sys.Host, bleet.sys.C, std.os.Libc } {
+        let t = std.r#test.TempDir.with_prefix("bleet")?
+        defer std.r#test.TempDir.close(move t)?
+        let from = t.join("from")?
+        let to = t.join("to")?
+        std.sys.Fs.make_dir_all(from)?
+        std.sys.Fs.make_dir_all(to)?
+        let r = Dice { x: seed * 7919 + 88172645463325252 }
+        // Half of the folders are git checkouts, where git says what belongs.
+        if seed % 2 == 0 { let c = std.sys.command("git"); for a in ["init", "-q", from.clone()] { std.sys.arg(mut c, a) }; let _ = try std.sys.run_bytes(c, 4096) }
+        let here = Memory.new()
+        here.settled = 0
+        let there = Memory.new()
+        for round in 0..60 {
+            for _ in 0..r.roll(5) { meddle(from, mut r, false) }
+            if round > 0 { for _ in 0..r.roll(5) { meddle(to, mut r, true) } }
+            if seed % 2 == 0 && r.roll(4) == 0 { let c = std.sys.command("git"); for a in ["-C", from.clone(), "add", "-A"] { std.sys.arg(mut c, a) }; let _ = try std.sys.run_bytes(c, 4096) }
+            let before = there.paths()
+            let l = try send(from, to, mut here, mut there, mut r)
+            let wrong = match l { .Ok(x) => differs(from, to, x, before), .Err(e) => e.why.clone() }
+            if !wrong.is_empty() { dbg("seed $seed round $round: $wrong") }
+            assert wrong.is_empty()
+            // Both sides forget everything now and then, and otherwise remember through a file.
+            here.save("${t.path()}/h")
+            there.save("${t.path()}/t")
+            here = if r.roll(9) == 0 { Memory.new() } else { Memory.load("${t.path()}/h") }
+            here.settled = 0
+            there = if r.roll(9) == 0 { Memory.new() } else { Memory.load("${t.path()}/t") }
+            // Past one tick of the file system's clock.
+            std.sys.Clock.sleep(std.time.millis(11))
+        }
+        let c = std.sys.command("chmod")
+        for a in ["-R", "u+rwX", t.path()] { std.sys.arg(mut c, a) }
+        let _ = try std.sys.run_bytes(c, 4096)
     }
 }

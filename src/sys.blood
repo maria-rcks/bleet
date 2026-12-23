@@ -20,6 +20,7 @@ pub shareable extern service C {
     fn fstat(fd: i32, mut st: std.sys.CStat) -> i32 = "fstat";
     fn lstat(@ptr path: [u8], mut st: std.sys.CStat) -> i32 = "lstat";
     fn fchmod(fd: i32, mode: u32) -> i32 = "fchmod";
+    fn chmod(@ptr path: [u8], mode: u32) -> i32 = "chmod";
     fn symlink(@ptr target: [u8], @ptr path: [u8]) -> i32 = "symlink";
     fn rmdir(@ptr path: [u8]) -> i32 = "rmdir";
     fn pwrite(fd: i32, buf: [u8], at: i64) -> i64 fails { std.os.Errno } = "pwrite";
