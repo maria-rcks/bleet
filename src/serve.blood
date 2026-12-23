@@ -18,6 +18,7 @@ const BLOCK: u64 = 1 << 20
 const KEEP_JOBS_S: u64 = 86_400
 const KEEP_WORK_S: u64 = 7 * 86_400
 const SWEEP_MS: u64 = 3_600_000
+const HEALTH_MS: u64 = 60_000
 const NONE: u64 = std.u64.MAX
 
 const LISTENER: u64 = 1
@@ -70,7 +71,7 @@ pub struct Serve {
     pub groups: bleet.groups.Groups, others: u64, steal: u64, jobs_us: u64, sampled: u64, boot: str,
     pub history: bleet.history.History, self_path: str, crowded: bool, changed: bool,
     teller: bleet.alert.Teller, began: bleet.alert.Began, born: u64,
-    vessels: Vec<Vessel>, passages: Vec<Passage>, billed: u64, bill_pid: i32,
+    vessels: Vec<Vessel>, passages: Vec<Passage>, billed: u64, bill_pid: i32, asked: u64, ask_pid: i32,
 }
 
 fn token(slot: u64, gen: u64) -> u64 { 256 + slot + (gen & 0xff_ffff) * (1 << 32) }
@@ -107,7 +108,7 @@ pub fn run() needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys }
         groups, others: 0, steal: 0, jobs_us: 0, sampled: 0, boot: bleet.sys.text("/proc/sys/kernel/random/boot_id").trim().clone(),
         history, self_path: std.sys.Process.self_path() ?? "", crowded: false, changed: false,
         teller: bleet.alert.Teller.load("${cfg.dir}/told.json"), began: bleet.alert.Began.new(), born: now,
-        vessels: [], passages: [], billed: 0, bill_pid: 0,
+        vessels: [], passages: [], billed: 0, bill_pid: 0, asked: 0, ask_pid: 0,
     }
     s.adopt()
     s.adopt_boats()
@@ -364,10 +365,25 @@ priv fn Serve.measure(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Na
     s.state.told = s.teller.keys()
     s.measure_jobs(ms)
     s.measure_boats()
+    s.measure_health()
     s.publish()
     for p in 0..s.peers.len() { if s.peers[p].heard > 0 && s.now - s.peers[p].heard < SILENT_MS && s.peers[p].state is .Some(x) { s.history.add(p, s.wall, x) } }
     s.alert()
     s.sweep()
+}
+
+/// Asks bloodos once a minute, in a process of its own, and takes the last answer.
+priv fn Serve.measure_health(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    let file = "${s.cfg.dir}/health.json"
+    if s.ask_pid > 0 { let status: i32 = 0; if bleet.sys.C.waitpid(s.ask_pid, mut status, 1) != 0 { s.ask_pid = 0 } }
+    if s.ask_pid == 0 && (s.asked == 0 || s.now - s.asked > HEALTH_MS) {
+        s.asked = s.now
+        let cmd = std.sys.command(s.self_path)
+        std.sys.arg(mut cmd, "__health")
+        std.sys.arg(mut cmd, file)
+        s.ask_pid = start_alone(cmd)
+    }
+    s.state.system = bleet.health.last(file, s.wall / 1_000_000_000)
 }
 
 /// Whether other users of the machine are kept out of a folder.

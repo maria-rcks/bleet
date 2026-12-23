@@ -30,9 +30,10 @@ Between four VMs in different places on a private WireGuard network that stands 
 | No machine had room | a cloud VM ran the job: 16 s from nothing with 3.6 MB of files (4 of 4), 2.5 s on one that was up, 43 s with 85 MB |
 | boat's tunnel killed mid-job | whole output, right exit code |
 | A VM idle for its time; the agent gone for good | deleted both times, no other VM touched |
+| `bloodos status --json` missing, failing, hanging, of a newer schema, or with unknown problems | absent, unknown, unknown after 3 s without holding up the agent, unknown, "Not healthy". Checked with stand-ins: the real one has only answered "still starting", because no test machine runs bloodos |
 | The agent | 0.08% of one core idle, 0.8% with jobs, 11 to 15 MB |
 
-`blood test`: 29 pass.
+`blood test`: 31 pass.
 
 ## Not done
 
@@ -40,7 +41,6 @@ Between four VMs in different places on a private WireGuard network that stands 
 - **T3 threads.** Agents are counted by program name only.
 - **macOS.** The code compiles to LLVM IR for it. It is neither linked nor run. The agent cannot measure a Mac yet, because it reads `/proc`.
 - **What fills a disk**, and logins about to expire.
-- **System health from bloodos**: `bloodos status --json`, on machines that have it. It says whether the machine is fit for use (home, SSH, network, T3 Code), and about updates and backups. bleet keeps judging reachability, load, memory and disk. No command there means unknown, not unhealthy. The page shows its known problem phrases, and of `drift` and `events` only how many and how old, because they can name files. Waits for its field description.
 
 ## Good to know
 

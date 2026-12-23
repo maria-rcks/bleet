@@ -1,0 +1,111 @@
+/// Whether a machine is fit for use, in the words of `bloodos`, which runs some of them. It decides,
+/// and we only show it. What it says is described in btools, `os/BOUNDARY.md`.
+namespace bleet.health
+
+/// What travels between machines: numbers, and phrases from the list below. `drift` and `events` name
+/// files, so only how many and how old gets this far. Ages are -1 when there is nothing to count from.
+@derive(std.Json)
+pub struct System {
+    /// `absent` without the command, `unknown` when it gave no answer, or `known`.
+    pub state: str = "absent",
+    pub healthy: bool = false, pub problems: Vec<str> = [], pub trial: bool = false,
+    pub backup_s: i64 = -1, pub tested_s: i64 = -1, pub sync_s: i64 = -1, pub sync_failed: u64 = 0,
+    pub drift: u64 = 0, pub events: u64 = 0, pub event_s: i64 = -1,
+    /// When it was asked, by this machine's clock.
+    pub at_s: i64 = 0,
+}
+
+/// The problems it can have. A new one is added to its description first.
+const PROBLEMS: [str; 4] = ["/home is not mounted", "SSH does not run", "there is no network", "T3 Code does not answer on port 3773"]
+/// Stands for a problem that is not on the list. Its text could hold anything.
+pub const OTHER: str = "it is not healthy"
+
+const LIMIT_NS: u64 = 3_000_000_000
+/// An answer older than this no longer says anything.
+const OLD_S: i64 = 300
+
+@derive(std.Json)
+priv struct Sync { time: i64 = 0, failed: Vec<std.json.Value> = [] }
+@derive(std.Json)
+priv struct Backup { time: i64 = 0, tested: i64 = 0 }
+@derive(std.Json)
+priv struct Event { time: i64 = 0 }
+@derive(std.Json)
+priv struct Said {
+    schema: u64, time: i64, healthy: bool, problems: Vec<str> = [], trial: bool = false,
+    sync: Option<Sync> = .None, backup: Option<Backup> = .None, drift: Vec<std.json.Value> = [], events: Vec<Event> = [],
+}
+
+priv fn age(now: i64, then: i64) -> i64 { if then <= 0 || then > now { -1 } else { now - then } }
+
+pub fn known_problem(s: str) -> str {
+    for p in PROBLEMS { if p == s { return p.clone() } }
+    OTHER.clone()
+}
+
+/// Reads one answer. Whatever is not schema 1 is no answer.
+fn read(text: str) -> System {
+    let s = std.json.decode<Said>(text.trim()) catch { _ => return System { state: "unknown" } }
+    if s.schema != 1 { return System { state: "unknown" } }
+    let out = System { state: "known", healthy: s.healthy, trial: s.trial, drift: s.drift.len(), events: s.events.len() }
+    for p in s.problems { let k = known_problem(p); if !out.problems.contains(k) { out.problems.push(k) } }
+    // Not healthy without a reason is still not healthy.
+    if !s.healthy && out.problems.is_empty() { out.problems.push(OTHER.clone()) }
+    // Its own clock, so that a wrong one does not matter.
+    if s.backup is .Some(b) { out.backup_s = age(s.time, b.time); out.tested_s = age(s.time, b.tested) }
+    if s.sync is .Some(y) { out.sync_s = age(s.time, y.time); out.sync_failed = y.failed.len() }
+    let last: i64 = 0
+    for e in s.events { last = std.num.max(last, e.time) }
+    out.event_s = age(s.time, last)
+    out
+}
+
+/// `bleet __health <file>`: asks once and writes the answer down. It can take seconds, and the agent
+/// does not wait for it.
+pub fn ask(path: str) -> u8 needs { std.sys.Host } {
+    let said = System {}
+    // An ordinary user's search path does not have the folder it lives in.
+    let there: str = "/usr/local/sbin/bloodos"
+    let found: Option<str> = if std.sys.Fs.exists(there) ?? false { .Some(there) } else { std.sys.which("bloodos", .AllowScripts) }
+    if found is .Some(program) {
+        let cmd = std.sys.command(program)
+        for a in ["status", "--json"] { std.sys.arg(mut cmd, a) }
+        cmd.timeout_ns = LIMIT_NS
+        said = System { state: "unknown" }
+        if (try std.sys.run_bytes(cmd, 1 << 20)) is .Ok(got) && got.status is .Code(0) { said = read(std.text.from_utf8_lossy(got.stdout)) }
+    }
+    said.at_s = std.sys.Clock.wall().ns / 1_000_000_000
+    if (try bleet.sys.replace(path, std.json.encode(said))) is .Ok(_) { 0 } else { 1 }
+}
+
+/// The last answer, as long as it is fresh.
+pub fn last(path: str, wall_s: i64) -> System needs { std.sys.Fs } {
+    let s = std.json.decode<System>(bleet.sys.text(path)) catch { _ => return System {} }
+    if s.state == "known" && (wall_s - s.at_s > OLD_S || s.at_s - wall_s > OLD_S) { return System { state: "unknown" } }
+    s
+}
+
+/// The same from another machine: nothing but what is on our lists gets through.
+pub fn plain(s: System) -> System {
+    let out = s.clone()
+    out.state = if s.state == "known" || s.state == "unknown" { s.state.clone() } else { "absent" }
+    out.problems = []
+    for p in s.problems { let k = known_problem(p); if !out.problems.contains(k) { out.problems.push(k) } }
+    out
+}
+
+test "bloodos is read as described, and what names files is only counted" {
+    let s = read("{\"schema\": 1, \"time\": 10000, \"machine\": \"m\", \"healthy\": false, \"problems\": [\"SSH does not run\", \"disk of someone@example.test is odd\"], \"trial\": true, \"sync\": {\"time\": 9400, \"since\": 0, \"commit\": \"x\", \"failed\": [\"/home/someone/x\"]}, \"drift\": [{\"what\": \"~/x\", \"how\": \"changed\", \"note\": \"\"}], \"backup\": {\"time\": 6400, \"tested\": 0, \"id\": \"i\", \"missed\": []}, \"events\": [{\"time\": 9000, \"kind\": \"drift\", \"text\": \"/home/someone/y\"}, {\"time\": 9990}], \"new\": 1}")
+    assert s.state == "known" && !s.healthy && s.trial && s.problems == ["SSH does not run", OTHER.clone()]
+    assert s.backup_s == 3600 && s.tested_s == -1 && s.sync_s == 600 && s.sync_failed == 1 && s.drift == 1 && s.events == 2 && s.event_s == 10
+    let text = std.json.encode(s)
+    assert !text.contains("someone") && !text.contains("~/x")
+}
+
+test "no answer is unknown, never unhealthy" {
+    for bad in ["", "starting", "{}", "{\"schema\": 2, \"time\": 1, \"healthy\": false}", "{\"schema\": 1, \"time\": 1}", "[1]"] { assert read(bad).state == "unknown" && read(bad).problems.is_empty() }
+    let fine = read("{\"schema\": 1, \"time\": 5, \"healthy\": true, \"problems\": [], \"sync\": null, \"backup\": null, \"drift\": [], \"events\": []}")
+    assert fine.state == "known" && fine.healthy && fine.problems.is_empty() && fine.backup_s == -1 && fine.event_s == -1
+    assert read("{\"schema\": 1, \"time\": 5, \"healthy\": false}").problems == [OTHER.clone()]
+    assert plain(System { state: "someone@example.test", problems: ["/home/someone"] }).state == "absent"
+}

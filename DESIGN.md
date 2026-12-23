@@ -43,4 +43,4 @@ The machine with the boat login offers cloud machines like its own room, and sta
 
 It has bloodapi's look, sign-in and rule for single trusted devices. `src/page.blood` builds all the page is sent. Commands and folders are not in it; a click fetches one, and hiding it drops it.
 
-Service health is the system manager's word, read through `systemctl`: systemd today, [bsys](https://github.com/maria-rcks/bsys) later. "Running" never claims that a service answers.
+Service health is the system manager's word, read through `systemctl`: systemd today, [bsys](https://github.com/maria-rcks/bsys) later. "Running" never claims that a service answers. Whether a machine is fit for use is the word of `bloodos status --json`, on machines that have it. The page shows only problems from its known list, and of what names files only how many. No answer means unknown, not unhealthy.

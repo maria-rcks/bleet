@@ -101,6 +101,8 @@ pub struct State {
     pub jobs: Vec<Job> = [], pub queue: Vec<Waiting> = [],
     /// `services` are the ones this machine is meant to run and that do not, `others_failed` the rest.
     pub services: Vec<Service> = [], pub others_failed: Vec<Service> = [], pub services_running: u64 = 0, pub services_known: bool = false,
+    /// Whether it is fit for use, on machines that bloodos runs.
+    pub system: bleet.health.System = bleet.health.System {},
     /// This machine's own clock, in seconds since 1970.
     pub wall_s: i64 = 0,
     /// What the owner has been told already, so that only one machine tells it.

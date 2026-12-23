@@ -321,12 +321,26 @@ function cloud() {
     + (all.length > 6 ? `<p class="none">and ${all.length - 6} more</p>` : "");
 }
 
+/** What bloodos says, for machines it runs. The others are left out: nothing there is not a fault. */
+function systems() {
+  const all = state.machines.filter(m => !m.down && m.known && m.system.state !== "absent");
+  if (!all.length) return "";
+  const ago = s => s < 60 ? "just now" : span(s * 1e3).split(" ")[0] + " ago";
+  return `<h2 style="margin:22px 0 8px">Systems</h2>` + all.map(m => {
+    const s = m.system;
+    if (s.state !== "known") return `<div class="item"><b>${esc(m.name)}</b><span class="two">Unknown</span></div>`;
+    const word = s.healthy ? (s.trial ? "On trial" : "Good") : `<span class="bad">Not healthy</span>`;
+    const more = [s.backup_s < 0 ? "No backup" : "Backup " + ago(s.backup_s), s.sync_failed && `${s.sync_failed} not applied`, s.drift && `${s.drift} changed here`].filter(Boolean).join(", ");
+    return `<div class="item"><div><b>${esc(m.name)}</b><div class="sub num">${more}</div></div><div class="num two">${word}</div></div>`;
+  }).join("");
+}
+
 function others() {
   const agents = state.machines.filter(m => !m.down).flatMap(m => m.agents.filter(a => a.n).map(a => ({ ...a, on: m.name })));
   const services = state.machines.filter(m => !m.down && m.services_known);
   return `<h2>Agents <span class="num">${agents.reduce((n, a) => n + a.n, 0) || ""}</span></h2>`
     + (agents.map(a => `<div class="item"><div><b>${esc(a.name)}</b> <span class="two num">${a.n > 1 ? a.n : ""}</span><div class="sub">${esc(a.on)}</div></div><div class="num">${cores(a.cpu)}<div class="sub">${gb(a.mb)}</div></div></div>`).join("") || `<p class="none">None at work.</p>`)
-    + `<h2 style="margin:22px 0 8px">Services</h2>` + state.machines.filter(m => !m.down && m.known).map(m => { const bad = m.services, odd = m.others_failed.length; return `<div class="item"><div><b>${esc(m.name)}</b>${bad.map(v => `<div class="bad">${esc(v.name)} ${v.state === "failed" ? "failed" : v.state === "restarting" ? "keeps restarting" : "does not run"}</div>`).join("")}</div><div class="num two">${m.services_known ? `${m.services_running} running` : "Not reported"}${odd ? `<div title="${esc(m.others_failed.join(", "))}">${odd} other${odd > 1 ? "s" : ""} failed</div>` : ""}</div></div>`; }).join("");
+    + systems() + `<h2 style="margin:22px 0 8px">Services</h2>` + state.machines.filter(m => !m.down && m.known).map(m => { const bad = m.services, odd = m.others_failed.length; return `<div class="item"><div><b>${esc(m.name)}</b>${bad.map(v => `<div class="bad">${esc(v.name)} ${v.state === "failed" ? "failed" : v.state === "restarting" ? "keeps restarting" : "does not run"}</div>`).join("")}</div><div class="num two">${m.services_known ? `${m.services_running} running` : "Not reported"}${odd ? `<div title="${esc(m.others_failed.join(", "))}">${odd} other${odd > 1 ? "s" : ""} failed</div>` : ""}</div></div>`; }).join("");
 }
 
 // Page
