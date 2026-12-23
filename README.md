@@ -8,7 +8,7 @@ One command to run a job on whichever machine has room, and one page that shows 
 ## How much faster
 
 <!-- numbers -->
-Best of all in 5 of 15 rows, level in 3, behind in 7.
+Best of all in 4 of 15 rows, level in 3, behind in 8.
 
 | | bleet | ssh with rsync | ssh with tar | Mutagen | GNU parallel | HyperQueue | Nomad | Netdata | Beszel | against the best other |
 |---|---|---|---|---|---|---|---|---|---|---|
@@ -18,7 +18,7 @@ Best of all in 5 of 15 rows, level in 3, behind in 7.
 | Send 1,000 files again, nothing changed | **45 ms** | 125 ms |  | 78 ms |  |  |  |  |  | 1.7x faster |
 | Send 40,000 files for the first time | **2.13 s** | 2.13 s | 2.23 s | 4.80 s |  |  |  |  |  | level |
 | Send 40,000 files again, nothing changed | 590 ms | 630 ms |  | **345 ms** |  |  |  |  |  | 1.7x slower |
-| Send 1,000 files over 5 Mbit/s and 150 ms | **744 ms** | 3.33 s | 1.94 s | 3.91 s |  |  |  |  |  | 2.6x faster |
+| Send 1,000 files over 5 Mbit/s and 150 ms | 2.36 s | 3.37 s | **1.94 s** | 3.87 s |  |  |  |  |  | 1.2x slower |
 | Type a line into a job and read its answer | 5.4 ms | **3.6 ms** |  |  |  |  |  |  |  | 1.5x slower |
 | 200 MB of output | 12 s | **12 s** |  |  | 13 s |  |  |  |  | level |
 | Memory on a worker at rest | 5.4 MB | **1.8 MB** |  |  |  | 2.8 MB | 745 MB | 379 MB | 13.2 MB | 2.9x more |
@@ -28,7 +28,7 @@ Best of all in 5 of 15 rows, level in 3, behind in 7.
 | The page, until both machines show | **274 ms** |  |  |  |  |  |  | 12 s | 794 ms | 2.9x faster |
 | Until a dead machine is noticed | **15 s** |  |  |  |  |  | 15 s | 61 s | 30 s | level |
 
-Behind in: 100 small jobs, send 1,000 files for the first time, send 40,000 files again, nothing changed, type a line into a job and read its answer, memory on a worker at rest, processor on a worker at rest and size on a worker's disk. The [log of the climb](docs/climb.md) says what limits each and what comes next.
+Behind in: 100 small jobs, send 1,000 files for the first time, send 40,000 files again, nothing changed, send 1,000 files over 5 Mbit/s and 150 ms, type a line into a job and read its answer, memory on a worker at rest, processor on a worker at rest and size on a worker's disk. The [log of the climb](docs/climb.md) says what limits each and what comes next.
 <!-- /numbers -->
 
 Bold is the best of a row. ssh, tar and rsync do less in that time: they set no limits, don't choose a machine, and lose the output when the network breaks. [How it was measured, the spread, and who was left out](docs/numbers.md).

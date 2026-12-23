@@ -174,13 +174,13 @@ def syncs(files, first):
     def row(o):
         n = files * 3 // 5 if o.second else files
         base = tree(f"tree{n}", n, seed=7 if o.second else 1)
-        state = {"n": 0, "at": base}
+        state = {"at": base}
         there("sudo find /home/bleet-jobs -mindepth 1 -maxdepth 3 -name '*tree*' -prune -exec rm -rf {} + 2>/dev/null; rm -rf bench-tree*")
 
         def fresh():
-            # A folder with a name of its own is new to every tool.
-            state["n"] += 1
-            to = WORK / f"tree{n}-{os.getpid()}-{state['n']}"
+            # A folder with a name that was never used before is new to every tool, also when another row had
+            # the same files.
+            to = WORK / f"tree{n}-{os.urandom(6).hex()}"
             state["at"].rename(to)
             state["at"] = to
             return to

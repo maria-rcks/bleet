@@ -1,6 +1,6 @@
 # Numbers
 
-Measured 2026-12-23 at commit 9764b84, between two rented virtual machines with 8 cores (AMD EPYC), 16 GB of memory and Ubuntu 24.04, 3 ms apart on a WireGuard network of their own. Every tool uses the same network.
+Measured 2026-12-23 at commit 9764b84; send 1,000 files over 5 Mbit/s and 150 ms at 8e1443e and the change after it, between two rented virtual machines with 8 cores (AMD EPYC), 16 GB of memory and Ubuntu 24.04, 3 ms apart on a WireGuard network of their own. Every tool uses the same network.
 
 `bench/setup.sh` makes two throwaway machines ready, and `python3 bench/compare.py` repeats all of it. `bench/table.py` writes this page and the README's table.
 
@@ -14,7 +14,7 @@ The tools take turns, so a slow minute hits all of them. Each answer is checked,
 | Send 1,000 files again, nothing changed | **45 ms** | 125 ms |  | 78 ms |  |  |  |  |  | 1.7x faster |
 | Send 40,000 files for the first time | **2.13 s** | 2.13 s | 2.23 s | 4.80 s |  |  |  |  |  | level |
 | Send 40,000 files again, nothing changed | 590 ms | 630 ms |  | **345 ms** |  |  |  |  |  | 1.7x slower |
-| Send 1,000 files over 5 Mbit/s and 150 ms | **744 ms** | 3.33 s | 1.94 s | 3.91 s |  |  |  |  |  | 2.6x faster |
+| Send 1,000 files over 5 Mbit/s and 150 ms | 2.36 s | 3.37 s | **1.94 s** | 3.87 s |  |  |  |  |  | 1.2x slower |
 | Type a line into a job and read its answer | 5.4 ms | **3.6 ms** |  |  |  |  |  |  |  | 1.5x slower |
 | 200 MB of output | 12 s | **12 s** |  |  | 13 s |  |  |  |  | level |
 | Memory on a worker at rest | 5.4 MB | **1.8 MB** |  |  |  | 2.8 MB | 745 MB | 379 MB | 13.2 MB | 2.9x more |
@@ -52,10 +52,10 @@ The tools take turns, so a slow minute hits all of them. Each answer is checked,
 | Send 40,000 files again, nothing changed | bleet | 590 ms | 544 ms | 638 ms | 5 |
 | Send 40,000 files again, nothing changed | ssh with rsync | 630 ms | 615 ms | 740 ms | 5 |
 | Send 40,000 files again, nothing changed | Mutagen | 345 ms | 336 ms | 531 ms | 5 |
-| Send 1,000 files over 5 Mbit/s and 150 ms | bleet | 744 ms | 743 ms | 783 ms | 3 |
-| Send 1,000 files over 5 Mbit/s and 150 ms | ssh with rsync | 3.33 s | 3.24 s | 3.69 s | 3 |
-| Send 1,000 files over 5 Mbit/s and 150 ms | ssh with tar | 1.94 s | 1.93 s | 1.95 s | 3 |
-| Send 1,000 files over 5 Mbit/s and 150 ms | Mutagen | 3.91 s | 3.88 s | 4.19 s | 3 |
+| Send 1,000 files over 5 Mbit/s and 150 ms | bleet | 2.36 s | 2.36 s | 2.41 s | 5 |
+| Send 1,000 files over 5 Mbit/s and 150 ms | ssh with rsync | 3.37 s | 3.22 s | 3.68 s | 5 |
+| Send 1,000 files over 5 Mbit/s and 150 ms | ssh with tar | 1.94 s | 1.93 s | 1.96 s | 5 |
+| Send 1,000 files over 5 Mbit/s and 150 ms | Mutagen | 3.87 s | 3.86 s | 3.89 s | 5 |
 | Type a line into a job and read its answer | bleet | 5.4 ms | 4.7 ms | 6.6 ms | 9 |
 | Type a line into a job and read its answer | ssh with rsync | 3.6 ms | 3.3 ms | 4.0 ms | 9 |
 | 200 MB of output | bleet | 12 s | 11 s | 22 s | 5 |

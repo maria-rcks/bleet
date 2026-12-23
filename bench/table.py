@@ -37,10 +37,14 @@ LEVEL = 1.1
 
 def main():
     files = [a for a in sys.argv[1:] if not a.startswith("--")]
-    rows, last = {}, None
+    rows, last, when = {}, None, []
     for f in files:
-        last = json.load(open(f))
-        rows.update({k: v for k, v in last["rows"].items() if v["got"]})
+        d = json.load(open(f))
+        got = {k: v for k, v in d["rows"].items() if v["got"]}
+        rows.update(got)
+        # A later file with a few rows says which.
+        when.append(f"at commit {d['bleet'].rstrip('+')}" + (" with a change that came right after it" if d["bleet"].endswith("+") else "") if last is None else f"{', '.join(t[0].lower() + t[1:] for n, p, t, *_ in ROWS if n in got)} at {d['bleet'].rstrip('+')}" + (" and the change after it" if d["bleet"].endswith("+") else ""))
+        last = last or d
     won, level, lost, short, long_, chart, behind = 0, 0, 0, [], [], [], []
     for name, part, title, show, on_chart in ROWS:
         if name not in rows:
@@ -87,7 +91,7 @@ def main():
         p.write_text(re.sub(r"(<!-- numbers -->\n).*?(<!-- /numbers -->)", lambda m: m[1] + part + m[2], text, flags=re.S))
         (ROOT / "docs/numbers.md").write_text(f"""# Numbers
 
-Measured {last['at'][:10]} at commit {last['bleet']}, between two rented virtual machines with {last['machine']} (AMD EPYC), 16 GB of memory and Ubuntu 24.04, 3 ms apart on a WireGuard network of their own. Every tool uses the same network.
+Measured {last['at'][:10]} {'; '.join(when)}, between two rented virtual machines with {last['machine']} (AMD EPYC), 16 GB of memory and Ubuntu 24.04, 3 ms apart on a WireGuard network of their own. Every tool uses the same network.
 
 `bench/setup.sh` makes two throwaway machines ready, and `python3 bench/compare.py` repeats all of it. `bench/table.py` writes this page and the README's table.
 

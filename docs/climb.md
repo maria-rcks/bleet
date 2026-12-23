@@ -18,11 +18,13 @@ Start, December 23, 2026, at 5dfd362: small job 90 ms, 100 small jobs 0.77 s, 40
 The tree of 40,000 files had nearly one folder for each file until here. It has one for every ten now, as most projects do, so numbers from before don't compare with later ones.
 | 40,000 files, unchanged | the worker surveys its copy while the caller surveys the original | 1.11 s | 0.48 s | kept, measured between two other machines |
 | A line typed into a job | typed input has a folder of its own, so that storing it does not ring the agent's bell and make it rest just before the answer | | 1.0 ms without a network | kept |
+| 1,000 files on a slow, far line | a machine that has never seen the folder gets all files right behind the list, without asking which it lacks | 2.80 s | 2.67 s | kept. On a fast network it makes no difference |
 
 What limits the rows we lose:
 
 - **100 small jobs**: starting processes. Each job needs three of bleet's own on the worker, and one on the caller. HyperQueue starts all hundred from one command and one process.
 - **1,000 files for the first time**: each new folder costs a question and an answer more than `tar`, which just sends. Next: send small folders along with the question.
+- **1,000 files on a slow, far line**: `tar` with zstd at its level 9 sends less. The first version of this table called this row won with 0.74 s. That was a mistake in the benchmark: the folder had a name from an earlier row, so the worker had the files already.
 - **40,000 files again**: the last two changes above are newer than the table.
 - **A line typed into a job**: it goes through a file on the worker, so that nothing is lost when the network breaks. ssh only passes it on.
 - **At rest**: `sshd` and HyperQueue's worker do nothing at all then. Next: measure less often while nobody looks at the page.
