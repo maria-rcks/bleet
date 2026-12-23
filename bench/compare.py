@@ -47,6 +47,28 @@ def web(url, data=None, headers=None, raw=False, timeout=320):
         return body if raw else (json.loads(body), f.headers)
 
 
+# Nomad and Netdata use up to a core each although nobody asks them anything. So they are frozen while the
+# others are measured, on both machines.
+LOUD = {"nomad": "nomad", "netdata": "netdata"}
+
+
+def let(*names):
+    """Freezes the loud ones except these, and waits until those are themselves again."""
+    cmd = "; ".join(f"sudo pkill -{'CONT' if k in names else 'STOP'} -x {v}" for k, v in LOUD.items()) + "; true"
+    subprocess.run(cmd, shell=True)
+    there(cmd)
+    if "nomad" in names:
+        for _ in range(120):
+            try:
+                n, _ = web(f"{NOMAD}/v1/nodes", timeout=5)
+                if n and all(x["Status"] == "ready" for x in n):
+                    break
+            except OSError:
+                pass
+            time.sleep(0.5)
+        time.sleep(3)
+
+
 def tree(name, files, seed=1):
     """A folder of made-up source files, the same for the same seed."""
     root = WORK / name
@@ -55,7 +77,9 @@ def tree(name, files, seed=1):
     r = random.Random(seed)
     words = [bytes(r.choices(b"abcdefghijklmnopqrstuvwxyz", k=r.randrange(2, 11))) for _ in range(3000)]
     for i in range(files):
-        p = root / f"pkg{i % 37}" / f"src{i % 11}" / f"m{i // 400}"
+        # Ten files to a folder, as in most projects.
+        k = i // 10
+        p = root / f"pkg{k % 37}" / f"src{k % 11}" / f"m{k}"
         p.mkdir(parents=True, exist_ok=True)
         (p / f"f{i}.ts").write_bytes(b" ".join(r.choices(words, k=r.randrange(20, 700))) + b"\n")
     return root
@@ -99,7 +123,6 @@ def small(o):
     d = tree("small", 1)
     f = next(d.rglob("*.ts"))
     rel, body = f.relative_to(d), f.read_bytes()
-    nomad_ready()
     return {
         "bleet": lambda: sh([*BLEET_RUN, "--", f"cat {rel}"], d, body),
         "ssh": lambda: sh(f"rsync -a --delete ./ worker:bench-small/ && {SSH} 'cd bench-small && cat {rel}'", d, body),
@@ -116,7 +139,6 @@ def many(o):
     d = tree("small", 1)
     f = next(d.rglob("*.ts"))
     rel, body = f.relative_to(d), f.read_bytes()
-    nomad_ready()
 
     def fan(one, width):
         start = time.perf_counter()
@@ -304,14 +326,14 @@ def dead(o):
     return {name: None for name in is_down}
 
 
-AGENTS = {"bleet": "bleet serve", "nomad": "bench/nomad agent", "netdata": "netdata", "beszel": "beszel-agent", "hq": "bench/hq worker"}
+AGENTS = {"bleet": "bleet serve", "nomad": "bench/nomad agent", "netdata": "netdata", "beszel": "beszel-agent", "hq": "bench/hq worker", "ssh": "sshd"}
 
 
 def idle(o):
     """The agent on a worker that does nothing, for a minute: processor time and memory, all of its processes."""
     look = r"""
 import os,sys,json
-want=json.loads(sys.argv[1]); out={k:[0,0] for k in want}
+want=json.loads(sys.argv[1]); out={k:[{},0] for k in want}
 for p in filter(str.isdigit, os.listdir('/proc')):
     try:
         cmd=open(f'/proc/{p}/cmdline').read().replace('\0',' '); cg=open(f'/proc/{p}/cgroup').read()
@@ -320,17 +342,21 @@ for p in filter(str.isdigit, os.listdir('/proc')):
     except OSError: continue
     for k,w in want.items():
         if (k=='netdata' and 'netdata.service' in cg) or (k!='netdata' and w in cmd and 'python3' not in cmd and 'sudo' not in cmd):
-            out[k][0]+=int(st[11])+int(st[12])+int(st[13])+int(st[14]); out[k][1]+=pss
+            # Its own time, and that of helpers that came and went.
+            out[k][0][p]=int(st[11])+int(st[12])+int(st[13])+int(st[14]); out[k][1]+=pss
 print(json.dumps(out))
 """
     ask = lambda: json.loads(subprocess.run(["ssh", "-T", "worker", "python3", "-", f"'{json.dumps(AGENTS)}'"], input=look, check=True, capture_output=True, text=True).stdout)
 
     def all_at_once():
-        time.sleep(5)
+        # What was frozen has a lot to catch up with, and that is not rest. So it starts anew and settles.
+        for cmd in (["bash", "-c"], ["ssh", "-T", "worker"]):
+            subprocess.run([*cmd, "sudo systemctl restart netdata"], check=True)
+        time.sleep(240)
         a, start = ask(), time.perf_counter()
         time.sleep(60)
         b, took = ask(), time.perf_counter() - start
-        return {k: ((b[k][0] - a[k][0]) / took, b[k][1] / 1024) for k in AGENTS}
+        return {k: (sum(max(0, v - a[k][0].get(p, 0)) for p, v in b[k][0].items()) / took, b[k][1] / 1024) for k in AGENTS}
     idle.together = all_at_once
     return {name: None for name in AGENTS}
 
@@ -375,7 +401,7 @@ ROWS = {
     "first1k": (syncs(1000, True), "s"), "same1k": (syncs(1000, False), "s"),
     "first40k": (syncs(40000, True), "s"), "same40k": (syncs(40000, False), "s"),
     "far": (far, "s"), "line": (line, "ms"), "flood": (flood, "s"),
-    "dead": (dead, "s"), "idle": (idle, "% of a core, MB"), "size": (size, "MB"), "page": (page, "s, KB"),
+    "idle": (idle, "% of a core, MB"), "size": (size, "MB"), "page": (page, "s, KB"), "dead": (dead, "s"),
 }
 FEW = {"first40k": 3, "same40k": 5, "far": 3, "many": 5, "flood": 5, "dead": 1, "idle": 1, "size": 1, "page": 5}
 
@@ -403,14 +429,27 @@ def main():
         try:
             tools = {k: v for k, v in make(o).items() if not o.only or k in o.only}
             tries = o.tries or FEW.get(name, 9)
-            if getattr(make, "together", None):
+            together = getattr(make, "together", None)
+            let(*(LOUD if together or name == "page" else ()))
+            if together or name == "page":
+                time.sleep(45)
+            if together:
                 for _ in range(tries):
                     for k, v in make.together().items():
                         if k in tools:
                             got.setdefault(k, []).append(v)
             else:
-                for t in range(tries):
-                    for k in list(tools)[t % len(tools):] + list(tools)[:t % len(tools)]:
+                calm = [k for k in tools if k != "nomad"] if name != "page" else list(tools)
+                turns = [k for t in range(tries) for k in calm[t % max(1, len(calm)):] + calm[:t % max(1, len(calm))]]
+                if "nomad" in tools and name != "size":
+                    turns += ["!nomad"] + ["nomad"] * tries
+                elif "nomad" in tools:
+                    turns.append("nomad")
+                for k in turns:
+                    if k == "!nomad":
+                        let("nomad")
+                        nomad_ready()
+                    else:
                         try:
                             got.setdefault(k, []).append(tools[k]())
                         except (Wrong, OSError, ValueError, subprocess.SubprocessError) as e:

@@ -50,5 +50,5 @@ const text = seconds ? "" : (await send("Runtime.evaluate", { expression: "docum
 console.log(JSON.stringify({ seconds, kb: bytes / 1000, text }));
 chrome.kill();
 await new Promise(r => chrome.on("exit", r));
-rmSync(dir, { recursive: true, force: true });
+rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
 process.exit(seconds ? 0 : 1);

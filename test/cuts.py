@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Breaks connections and agents while jobs run, and checks that nothing is lost, doubled or passed off as whole.
 
-  test/cuts.py <machine> [sweep] [storm] [gone] [--seed n]
+  test/cuts.py <machine> [sweep] [storm] [gone] [early] [--seed n]
 
 Runs on a throwaway machine that may send jobs to <machine>, may use sudo here, and reaches it as `ssh worker`.
 A job may fail when it has to, but only loudly: code 0 means that everything arrived.
@@ -9,7 +9,7 @@ A job may fail when it has to, but only loudly: code 0 means that everything arr
 import hashlib, os, random, re, shutil, signal, subprocess, sys, tempfile, threading, time
 
 ON = sys.argv[1]
-WHAT = [a for a in sys.argv[2:] if a in ("sweep", "storm", "gone")] or ["sweep", "storm", "gone"]
+WHAT = [a for a in sys.argv[2:] if a in ("sweep", "storm", "gone", "early")] or ["sweep", "storm", "gone", "early"]
 SEED = int(sys.argv[sys.argv.index("--seed") + 1]) if "--seed" in sys.argv else int(time.time())
 R = random.Random(SEED)
 RUN = ["bleet", "run", "--on", ON, "--cores", "1", "--memory", "256m"]
@@ -197,9 +197,32 @@ def gone():
     shutil.rmtree(d)
 
 
+def early():
+    """Interrupted at every moment of its start. Nothing may go on alone."""
+    d = folder()
+    name = "early" + os.urandom(3).hex()
+    codes = {}
+    for i in range(150):
+        p = subprocess.Popen([*RUN, "--name", name, "--", "sleep 60"], cwd=d, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        time.sleep(i % 75 * 0.0012), p.send_signal(signal.SIGINT)
+        try:
+            codes[p.wait(20)] = codes.get(p.wait(), 0) + 1
+        except subprocess.TimeoutExpired:
+            bad.append("early: an interrupted job goes on"), p.kill()
+    time.sleep(2)
+    left = [x for x in subprocess.run(["bleet", "ps"], capture_output=True, text=True).stdout.split("\n") if name in x]
+    if left:
+        bad.append(f"early: {len(left)} go on although their caller was interrupted")
+    # -2 is a caller that was interrupted before it had asked anybody.
+    if set(codes) - {130, -2}:
+        bad.append(f"early: codes {codes}")
+    print("early:", codes, flush=True)
+    shutil.rmtree(d)
+
+
 print("seed", SEED, flush=True)
 for w in WHAT:
-    {"sweep": sweep, "storm": storm, "gone": gone}[w]()
+    {"sweep": sweep, "storm": storm, "gone": gone, "early": early}[w]()
 print(f"{len(bad)} faults")
 for b in bad[:20]:
     print(" ", b)

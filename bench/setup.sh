@@ -87,7 +87,7 @@ else
   chmod 600 ~/.ssh/authorized_keys
   sudo systemctl start ssh
   rm -rf ~/.hq-server && tar -C ~ -xzf hq-access.tgz
-  systemd-run --user -q --collect --unit=bench-hq "$PWD/hq" worker start
+  systemd-run --user -q --collect --unit=bench-hq -p Restart=always "$PWD/hq" worker start
 fi
 unit bench-agent --uid="$USER" -E "KEY=$hub" -E "LISTEN=$own:45876" "$PWD/beszel-agent"
 echo "$role is ready"
