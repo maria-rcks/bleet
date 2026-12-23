@@ -45,8 +45,10 @@ fn Serve.room(s: Serve) -> bleet.room.Room needs { bleet.sys.C, std.sys.Fs } {
     let mb: u64 = 0
     for j in s.jobs { if j.stage != .Done { given += j.spec.cores; mb += j.spec.memory_mb } }
     let home = bleet.sys.home_of(s.cfg.jobs_user)
+    // A cloud machine has no owner whose work comes first, so its own small load does not count.
+    let is_boat = m.name.starts_with("boat-")
     bleet.room.Room {
-        cores: cores * 1000, others: s.others, steal: s.steal, given_cores: given * 1000, given_mb: mb,
+        cores: cores * 1000, others: if is_boat { 0 } else { s.others }, steal: if is_boat { 0 } else { s.steal }, given_cores: given * 1000, given_mb: mb,
         limit_cores: 1000 * std.num.min(if m.cores > 0 { m.cores } else { std.num.max(cores.saturating_sub(2), 1) }, cores),
         memory: s.state.memory_mb, used: s.state.used_mb, jobs_used: s.state.jobs_mb,
         limit_mb: std.num.min(if m.memory_gb > 0 { m.memory_gb * 1024 } else { s.state.memory_mb * 3 / 4 }, s.state.memory_mb),
@@ -70,6 +72,13 @@ fn Serve.offer(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, s
         let .Some(ask) = s.conns[i].ask.clone() else { continue }
         let who = s.conns[i].w.who.clone()
         let verdict: bleet.room.Verdict = if !s.state.takes { .Never { why: s.state.why_not.clone() } } else if !s.may_send(who) { .Never { why: "it takes no jobs from $who" } } else { r.judge(ask.cores, ask.memory_mb, ask.bytes >> 20) }
+        // A cloud machine, when there is no room here or the owner would rather have it there.
+        if s.may_send(who) && s.boat_for(ask) is .Some(spot) {
+            let here = s.mine().cost + s.others / std.num.max(s.state.cores, 1) / 100
+            let there = spot.2 + if s.mine().boat is .Some(c) { c.cost } else { 0 }
+            if !(verdict is .Fits) || there < here { s.offer_boat(i, ask, spot); continue }
+        }
+        if verdict is .Never { .. } && s.may_send(who) && s.mine().boat is .Some(c) && bleet.boat.size_for(ask.cores, ask.memory_mb, c.size) is .Some(_) { s.keep_waiting(i, "its cloud machines are busy"); continue }
         match verdict {
             .Never { why } => { s.conns[i].ask = .None; s.conns[i].w.send_json(bleet.talk.NO, bleet.talk.Why { why }) },
             .Later { why } => { held_up = true; if r.disk_free < r.min_free + (ask.bytes >> 20) { s.crowded = true }; s.keep_waiting(i, why) },
@@ -91,8 +100,10 @@ priv fn Serve.keep_waiting(mut s: Serve, i: u64, why: str) needs { mutual.Native
 
 priv fn Serve.hold(mut s: Serve, i: u64, ask: bleet.talk.Ask, r: bleet.room.Room) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
     let .Ok(raw) = try bleet.sys.random32() else { return }
-    let id = std.enc.hex_str(raw[0..5])
-    let from = s.conns[i].w.who.clone()
+    // A cloud machine serves one agent alone, and takes the job's number and sender from it.
+    let is_boat = s.state.name.starts_with("boat-")
+    let id = if is_boat && ask.id.len() == 10 && bleet.talk.plain_name(ask.id) == ask.id && s.find(ask.id) is .None { ask.id.clone() } else { std.enc.hex_str(raw[0..5]) }
+    let from = if is_boat && bleet.config.is_name(ask.behalf) { ask.behalf.clone() } else { s.conns[i].w.who.clone() }
     let work = "$from-${bleet.talk.plain_name(ask.folder)}"
     let known = s.kept.any({ k => k.starts_with("$work.") })
     let spec = bleet.keeper.Spec {
@@ -151,6 +162,7 @@ fn Serve.hands_gone(mut s: Serve, id: str) needs { std.sys.Host, bleet.sys.C, mu
 }
 
 fn Serve.hear_caller(mut s: Serve, i: u64, m: bleet.wire.Message) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    if s.hear_for_boat(i, m) { return }
     let body = m.body.view_of()
     if m.kind == bleet.talk.ASK { s.hear_ask(i, body) }
     else if m.kind == bleet.talk.TAKE { s.hear_take(i, body) }
@@ -421,7 +433,11 @@ fn Serve.adopt(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, s
             job.stage = .Done
             if bleet.sys.look("$dir/result.json") is .Some(st) { job.done_wall = st.modified.ns }
             job.since = s.now.saturating_sub(std.num.max((s.wall - job.done_wall) / 1_000_000, 0).to_u64())
-        } else if job.spec.boot != s.boot { job.since = s.now.saturating_sub(10_000) }
+        } else {
+            // It started when its keeper wrote this down, not when we came back.
+            if bleet.sys.look("$dir/pid") is .Some(st) { job.since = s.now.saturating_sub(std.num.max((s.wall - st.modified.ns) / 1_000_000, 0).to_u64()) }
+            if job.spec.boot != s.boot { job.since = std.num.min(job.since, s.now.saturating_sub(10_000)) }
+        }
         s.jobs.push(move job)
     }
 }

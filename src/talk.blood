@@ -46,6 +46,8 @@ pub struct Ask {
     pub what: str,
     /// Bytes in the folder, to judge how long sending takes.
     pub bytes: u64 = 0,
+    /// Set by a machine that passes a job on to a cloud machine: the job's number, and who sent it.
+    pub id: str = "", pub behalf: str = "",
 }
 
 @derive(std.Json)
@@ -63,7 +65,7 @@ pub struct Take {
 pub struct Offer {
     pub id: str, pub known: bool, pub busy: u64, pub cores_free: u64, pub memory_free_mb: u64,
     /// The cloud machine behind this offer, and how long until it runs.
-    pub boat: str = "", pub starts_s: u64 = 0,
+    pub boat: str = "", pub starts_s: u64 = 0, pub cost: u64 = 0,
 }
 
 @derive(std.Json)
@@ -103,7 +105,7 @@ pub struct State {
     pub wall_s: i64 = 0,
     /// What the owner has been told already, so that only one machine tells it.
     pub told: Vec<str> = [], pub tells: bool = false,
-    pub boats: Vec<Boat> = [], pub boat_today_cents: u64 = 0, pub boat_known: bool = false,
+    pub boats: Vec<Boat> = [], pub boat_cents: u64 = 0, pub boat_since: i64 = 0, pub boat_known: bool = false,
     /// What jobs may use at most, and right now.
     pub takes: bool = false, pub limit_cores: u64 = 0, pub limit_mb: u64 = 0, pub cap_cores: u64 = 0, pub why_not: str = "",
 }
@@ -114,8 +116,8 @@ pub struct Disk { pub at: str, pub total_mb: u64, pub free_mb: u64 }
 /// A cloud machine. `mine` was started by bleet, and only those are ever deleted.
 @derive(std.Json)
 pub struct Boat {
-    pub name: str, pub size: str = "", pub state: str = "", pub mine: bool = false, pub age_ms: u64 = 0, pub cents_today: u64 = 0,
-    pub cores: u64 = 0, pub cpu: u64 = 0, pub given: u64 = 0,
+    pub name: str, pub size: str = "", pub state: str = "", pub mine: bool = false, pub age_ms: u64 = 0,
+    pub cores: u64 = 0, pub cpu: u64 = 0, pub jobs: u64 = 0,
 }
 
 /// One machine as another one sees it. `silent_ms` counts from the last word heard.
@@ -132,6 +134,8 @@ pub struct Job {
     pub age_ms: u64 = 0, pub cpu: u64 = 0, pub mb: u64 = 0, pub code: u64 = 0, pub why: str = "",
     /// The whole command and its folder. Machines tell each other; the page asks for them on a click.
     pub line: str = "", pub place: str = "",
+    /// The cloud machine it runs on, if it is one.
+    pub boat: str = "",
 }
 
 @derive(std.Json)

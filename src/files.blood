@@ -283,13 +283,17 @@ pub fn clear_way(root: str, path: str) needs { std.sys.Fs, bleet.sys.C } fails {
 pub struct Sender {
     priv root: str, priv items: Vec<Item>, priv want: Vec<u32>, priv next: u64, priv fd: i32, priv left: u64,
     pub sent: u64, pub total: u64,
+    /// Bytes had to wait for the network once, so the rest is worth compressing.
+    pub slow: bool,
+    /// Pieces to send as they are, after one that did not get smaller.
+    pub skip: u64,
 }
 
 pub fn Sender.new(root: str, items: Vec<Item>, want: Vec<u32>) -> Sender {
     let total: u64 = 0
     let ok: Vec<u32> = []
     for w in want { if w.to_u64() < items.len() { total += items[w.to_u64()].size; ok.push(w) } }
-    Sender { root: root.clone(), items: items.clone(), want: ok, next: 0, fd: -1, left: 0, sent: 0, total }
+    Sender { root: root.clone(), items: items.clone(), want: ok, next: 0, fd: -1, left: 0, sent: 0, total, slow: false, skip: 0 }
 }
 
 pub fn Sender.is_done(s: Sender) -> bool { s.sent == s.total }

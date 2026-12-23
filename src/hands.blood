@@ -176,15 +176,17 @@ priv fn Hands.push(mut h: Hands) needs { bleet.sys.C, mutual.Native } {
     if out.is_done() { out.close() } else { h.send = .Some(move out) }
 }
 
-/// Fills a connection with file contents. When earlier bytes still wait for the network, the
-/// processor has time to make the next ones smaller.
+/// Fills a connection with file contents. The first piece goes as it is. When it still waits for the
+/// network afterwards, the processor has time to make all that follow smaller.
 pub fn push_files(mut out: bleet.files.Sender, mut w: bleet.wire.Wire) needs { bleet.sys.C, mutual.Native } {
     while !out.is_done() && w.waiting() < BACKLOG {
         let b = std.bytes.Bytes.new()
-        out.read(BLOCK, mut b)
-        if w.waiting() > BLOCK {
+        out.read(if out.sent == 0 { BLOCK / 8 } else { BLOCK }, mut b)
+        if w.waiting() > 0 { out.slow = true }
+        if out.skip > 0 { out.skip -= 1 } else if out.slow {
             let small = std.compress.zstd.compress(b)
             if small.len() < b.len() * 9 / 10 { w.send(bleet.talk.ZDATA, small); continue }
+            out.skip = 8
         }
         w.send(bleet.talk.DATA, b)
     }

@@ -72,7 +72,7 @@ pub fn ps(all_jobs: bool) -> u8 needs { std.sys.Host, bleet.sys.C, mutual.Native
     for x in all { if x.down && !x.sleeps { out.push("${x.name} IS DOWN, silent for ${span(x.silent_ms)}\n") } }
     for x in all {
         let .Some(s) = x.state else { continue }
-        for j in s.jobs { if all_jobs || j.state == "running" || j.state == "sending" { out.push("${pad(j.id, 12)}${pad(x.name, 12)}${pad(if x.down { "unknown" } else { j.state }, 10)}${pad(cores(j.cores), 10)}${pad(bleet.room.size(j.memory_mb), 8)}${pad(span(j.age_ms), 10)}${pad(j.from, 12)}${j.what}${if j.line.is_empty() { "" } else { ": ${short(j.line)}" }}\n") } }
+        for j in s.jobs { if all_jobs || j.state == "running" || j.state == "sending" || j.state == "starting" { out.push("${pad(j.id, 12)}${pad(if j.boat.is_empty() { x.name } else { j.boat }, 12)}${pad(if x.down { "unknown" } else { j.state }, 10)}${pad(cores(j.cores), 10)}${pad(bleet.room.size(j.memory_mb), 8)}${pad(span(j.age_ms), 10)}${pad(j.from, 12)}${j.what}${if j.line.is_empty() { "" } else { ": ${short(j.line)}" }}\n") } }
         for q in s.queue { out.push("${pad("", 12)}${pad(x.name, 12)}${pad("waiting", 10)}${pad(cores(q.cores), 10)}${pad(bleet.room.size(q.memory_mb), 8)}${pad(span(q.age_ms), 10)}${pad(q.from, 12)}${q.what}\n") }
     }
     let _ = try std.sys.Stdio.write_out(if out.is_empty() { "no jobs\n" } else { out })

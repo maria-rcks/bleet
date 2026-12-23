@@ -3,7 +3,14 @@
 namespace bleet.page
 
 @derive(std.Json)
-struct Page { at: i64, me: str, machines: Vec<Machine>, warnings: Vec<Warning> }
+struct Page { at: i64, me: str, machines: Vec<Machine>, warnings: Vec<Warning>, cloud: Option<Cloud> }
+
+/// Cloud machines, as the machine with the login tells of them.
+@derive(std.Json)
+struct Cloud { cents: u64, since: i64, known: bool, boats: Vec<Vm> }
+
+@derive(std.Json)
+struct Vm { name: str, size: str, state: str, mine: bool, born: i64, cores: u64, cpu: u64, jobs: u64 }
 
 @derive(std.Json)
 struct Machine {
@@ -14,7 +21,7 @@ struct Machine {
 }
 
 @derive(std.Json)
-struct Job { id: str, from: str, what: str, state: str, cores: u64, memory_mb: u64, since: i64, cpu: u64, mb: u64, code: u64, why: str }
+struct Job { id: str, from: str, what: str, state: str, cores: u64, memory_mb: u64, since: i64, cpu: u64, mb: u64, code: u64, why: str, boat: str }
 
 @derive(std.Json)
 struct Waiting { from: str, what: str, cores: u64, memory_mb: u64, since: i64 }
@@ -47,7 +54,7 @@ fn one(x: bleet.talk.Seen, at: i64, names: Vec<str>) -> Machine {
         memory_mb: s.memory_mb, used_mb: s.used_mb, jobs_mb: s.jobs_mb, swap_mb: s.swap_mb, swap_used_mb: s.swap_used_mb, heat: s.heat,
         disks: [bleet.talk.Disk { at: disk_name(d.at), total_mb: d.total_mb, free_mb: d.free_mb } for d in s.disks],
         eaters: [eater(e) for e in s.eaters], agents: [eater(e) for e in s.agents],
-        jobs: [Job { id: j.id.clone(), from: known(names, j.from), what: bleet.talk.plain_title(j.what), state: bleet.talk.plain_name(j.state), cores: j.cores, memory_mb: j.memory_mb, since: heard - j.age_ms.to_i64(), cpu: j.cpu, mb: j.mb, code: j.code, why: reason(j.why) } for j in s.jobs if is_id(j.id)],
+        jobs: [Job { id: j.id.clone(), from: known(names, j.from), what: bleet.talk.plain_title(j.what), state: bleet.talk.plain_name(j.state), cores: j.cores, memory_mb: j.memory_mb, since: heard - j.age_ms.to_i64(), cpu: j.cpu, mb: j.mb, code: j.code, why: reason(j.why), boat: if j.boat.is_empty() { "" } else { bleet.talk.plain_name(j.boat) } } for j in s.jobs if is_id(j.id)],
         queue: [Waiting { from: known(names, q.from), what: bleet.talk.plain_title(q.what), cores: q.cores, memory_mb: q.memory_mb, since: heard - q.age_ms.to_i64() } for q in s.queue],
         services: [bleet.talk.Service { name: bleet.talk.plain_name(v.name), state: if v.state == "failed" || v.state == "stopped" || v.state == "missing" { v.state.clone() } else { "restarting" } } for v in s.services],
         others_failed: [bleet.talk.plain_name(v.name) for v in s.others_failed], clock_off_s: x.clock_off_s,
@@ -69,6 +76,16 @@ fn warn(m: Machine) -> Vec<Warning> {
     out
 }
 
+fn cloud(all: Vec<bleet.talk.Seen>, at: i64) -> Option<Cloud> {
+    for x in all {
+        let .Some(s) = x.state else { continue }
+        if x.down || !s.boat_known && s.boats.is_empty() { continue }
+        let heard = at - x.silent_ms.to_i64()
+        return .Some(Cloud { cents: s.boat_cents, since: s.boat_since * 1000, known: s.boat_known, boats: [Vm { name: bleet.talk.plain_name(b.name), size: bleet.talk.plain_name(b.size), state: bleet.talk.plain_name(b.state), mine: b.mine, born: heard - b.age_ms.to_i64(), cores: b.cores, cpu: b.cpu, jobs: b.jobs } for b in s.boats] })
+    }
+    .None
+}
+
 pub fn state(s: bleet.serve.Serve) -> str {
     let at = s.wall / 1_000_000
     let names = [m.name.clone() for m in s.cfg.machines]
@@ -76,7 +93,7 @@ pub fn state(s: bleet.serve.Serve) -> str {
     let warnings: Vec<Warning> = []
     for m in machines { for w in warn(m) { warnings.push(w.clone()) } }
     if !s.wrong.is_empty() { warnings.push(Warning { kind: "config", machine: s.state.name.clone(), text: "The changed list of machines is wrong, so the old one is used" }) }
-    std.json.encode(Page { at, me: s.state.name.clone(), machines, warnings })
+    std.json.encode(Page { at, me: s.state.name.clone(), machines, warnings, cloud: cloud(s.all(), at) })
 }
 
 @derive(std.Json)
@@ -161,7 +178,7 @@ test "nothing personal passes, whatever a machine says" {
     st.jobs = [bleet.talk.Job { id: "0123456789", from: bad.clone(), what: "/home/someone/run", state: "running", cores: 1, memory_mb: 1, why: bad.clone(), line: bad.clone(), place: "/home/someone" }, bleet.talk.Job { id: bad.clone(), from: "", what: "", state: "", cores: 1, memory_mb: 1 }]
     st.queue = [bleet.talk.Waiting { from: bad.clone(), what: "x /home/someone someone@example.test", cores: 1, memory_mb: 1, age_ms: 0 }]
     let m = one(bleet.talk.Seen { name: "box", state: .Some(st) }, 1000, ["box"])
-    let text = std.json.encode(Page { at: 0, me: "box", warnings: warn(m), machines: [m] })
+    let text = std.json.encode(Page { at: 0, me: "box", warnings: warn(m), machines: [m], cloud: .None })
     assert !text.contains("example") && !text.contains("home/someone")  && text.contains("0123456789")
 }
 

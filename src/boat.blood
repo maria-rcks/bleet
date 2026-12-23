@@ -1,0 +1,224 @@
+/// The process beside every cloud machine. It creates the machine, sets it up, keeps a tunnel to it,
+/// and deletes it. It never touches one it did not create: its plan, with a random token, is on disk
+/// before anything is created, and the machine carries that token as a label.
+namespace bleet.boat
+
+@derive(std.Json)
+pub struct Plan {
+    pub token: str, pub size: str, pub name: str,
+    /// The agent's name and certificate: the only one the new machine will listen to.
+    pub keeper: str, pub keeper_key: str,
+}
+
+@derive(std.Json)
+pub struct Status { pub state: str, pub id: str = "", pub port: u64 = 0, pub key: str = "", pub why: str = "" }
+
+/// A machine lives this long unless it is told to go on, so one that is forgotten ends by itself.
+const TTL_S: u64 = 3_600
+const EXTEND_MS: u64 = 1_200_000
+/// Without a sign of the agent for this long, nobody needs the machine any more.
+const ALONE_S: i64 = 600
+
+pub fn cores_of(size: str) -> u64 { if size == "small" { 2 } else if size == "default" { 4 } else if size == "large" { 8 } else { 16 } }
+/// What a job may have of its memory. The system needs some too.
+pub fn memory_of(size: str) -> u64 { if size == "small" { 3 } else if size == "default" { 6 } else if size == "large" { 13 } else { 28 } }
+
+/// The smallest size that fits, and not below `least`.
+pub fn size_for(cores: u64, memory_mb: u64, least: str) -> Option<str> {
+    let from = false
+    for s in ["small", "default", "large", "xlarge"] {
+        if s == least { from = true }
+        if from && cores_of(s) >= cores && memory_of(s) * 1024 >= memory_mb { return .Some(s.clone()) }
+    }
+    .None
+}
+
+priv struct Ran { ok: bool, out: str }
+
+priv fn boat(args: Vec<str>, seconds: u64) -> Ran needs { std.sys.Process } {
+    let cmd = std.sys.command("boat")
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.timeout_ns = seconds * 1_000_000_000
+    let got = std.sys.run_bytes(cmd, 8 << 20) catch { _ => return Ran { ok: false, out: "" } }
+    Ran { ok: got.status is .Code(0), out: std.text.from_utf8_lossy(got.stdout) }
+}
+
+@derive(std.Json)
+priv struct Label { bleet: str = "" }
+@derive(std.Json)
+priv struct Listed { id: str, name: str = "", state: str = "", r#type: str = "", createdAt: str = "", vcpu: u64 = 0, labels: Label = Label {} }
+@derive(std.Json)
+priv struct List { sandboxes: Vec<Listed> }
+@derive(std.Json)
+priv struct Did { stdout: str = "", exitCode: Option<i64> = .None }
+
+priv fn listed() -> Option<Vec<Listed>> needs { std.sys.Process } {
+    let r = boat(["list", "--json"], 30)
+    if !r.ok { return .None }
+    let l = std.json.decode<List>(r.out) catch { _ => return .None }
+    .Some(l.sandboxes)
+}
+
+fn is_id(s: str) -> bool { s.starts_with("bx_") && s.len() < 40 && std.bytes.of_str(s).view_of().all({ b => b == '_' || b >= 'a' && b <= 'z' || b >= '0' && b <= '9' }) }
+
+/// The id in what `boat new` prints, one JSON object per line.
+fn new_id(out: str) -> str {
+    for line in out.lines() {
+        let at = std.bytes.find(line, 0, line.len(), "\"id\":\"")
+        if at >= line.len() { continue }
+        let end = std.bytes.find_byte(line, at + 6, line.len(), '"')
+        let id = line[at + 6..end].clone()
+        if is_id(id) { return id }
+    }
+    ""
+}
+
+priv struct Skipper { dir: str, plan: Plan, st: Status, tunnel: i32, extended: u64 }
+
+priv fn now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+priv fn Skipper.tell(s: Skipper) needs { std.sys.Fs } { let _ = try bleet.sys.replace("${s.dir}/status.json", std.json.encode(s.st)) }
+
+pub fn read_status(dir: str) -> Status needs { std.sys.Fs } { std.json.decode<Status>(bleet.sys.text("$dir/status.json")) catch { _ => Status { state: "starting" } } }
+
+/// Whether the agent wants it gone, or is itself gone for good.
+priv fn Skipper.is_over(s: Skipper) -> bool needs { std.sys.Clock, bleet.sys.C } {
+    if bleet.sys.look("${s.dir}/stop") is .Some(_) { return true }
+    match bleet.sys.look("${s.dir}/alive") { .Some(st) => (std.sys.Clock.wall().ns - st.modified.ns) / 1_000_000_000 > ALONE_S, .None => true }
+}
+
+/// `bleet __boat <folder>`
+pub fn skipper(dir: str) -> u8 needs { std.sys.Host, bleet.sys.C } {
+    let plan = std.json.decode<Plan>(bleet.sys.text("$dir/plan.json")) catch { _ => return 1 }
+    // One skipper per machine. LOCK_EX | LOCK_NB, and the lock ends with this process.
+    let lock = bleet.sys.C.open(bleet.sys.cpath("$dir/lock"), std.os.O_WRONLY | std.os.O_CREAT | std.os.O_CLOEXEC, 0o600) ?? -1
+    if lock < 0 || bleet.sys.C.flock(lock, 6) != 0 { return 0 }
+    let s = Skipper { dir: dir.clone(), plan, st: read_status(dir), tunnel: 0, extended: now() }
+    if s.st.state == "gone" { return 0 }
+    if s.st.id.is_empty() && !s.create() { s.st.state = "failed"; s.tell(); s.finish(); return 1 }
+    if s.st.key.is_empty() && !s.is_over() && !s.set_up() { s.st.state = "failed"; s.tell(); s.finish(); return 1 }
+    while !s.is_over() {
+        s.keep_tunnel()
+        if now() - s.extended > EXTEND_MS { s.extended = now(); let _ = boat(["extend", s.st.id.clone(), "--ttl", "$TTL_S", "--json"], 60) }
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+    s.finish()
+    0
+}
+
+priv fn Skipper.create(mut s: Skipper) -> bool needs { std.sys.Host, bleet.sys.C } {
+    // An earlier skipper may have been cut off between asking and hearing back.
+    if bleet.sys.look("${s.dir}/asked") is .Some(_) { s.find() } else {
+        let _ = try std.sys.write_text("${s.dir}/asked", "")
+        let r = boat(["new", "--type", s.plan.size.clone(), "--no-env", "--no-snapshots", "--ttl", "$TTL_S", "--name", s.plan.name.clone(), "--label", "bleet=${s.plan.token}", "--json"], 180)
+        s.st.id = new_id(r.out)
+        if s.st.id.is_empty() { s.find() }
+    }
+    s.tell()
+    if s.st.id.is_empty() { s.st.why = "boat did not start a machine" }
+    !s.st.id.is_empty()
+}
+
+/// Finds our machine by the token that only we know.
+priv fn Skipper.find(mut s: Skipper) needs { std.sys.Process } {
+    if listed() is .Some(all) { for x in all { if x.labels.bleet == s.plan.token && is_id(x.id) { s.st.id = x.id.clone() } } }
+}
+
+/// Puts bleet on the new machine, with a user for jobs, and starts it. It listens on loopback only.
+priv fn Skipper.set_up(mut s: Skipper) -> bool needs { std.sys.Host, bleet.sys.C } {
+    let me = std.sys.Process.self_path() ?? ""
+    let id = s.st.id.clone()
+    if !boat(["files", "put", id.clone(), me, "/home/user/bleet.new"], 120).ok { s.st.why = "bleet could not be copied to it"; return false }
+    let cores = cores_of(s.plan.size)
+    let script = """
+set -eu
+sudo install -m755 /home/user/bleet.new /usr/local/bin/bleet
+sudo useradd --system --create-home --home-dir /home/bleet-jobs --shell /bin/sh bleet-jobs
+sudo chmod 700 /home/bleet-jobs; chmod o-rwx /home/user
+printf 'user ALL=(bleet-jobs) NOPASSWD: SETENV: /usr/local/bin/bleet __hands, /usr/local/bin/bleet __as *, /usr/local/bin/bleet __signal *\\n' | sudo tee /etc/sudoers.d/bleet >/dev/null
+mkdir -p ~/.config/bleet ~/.config/systemd/user
+key=$$(bleet key)
+printf '{"machines":[{"name":"%s","key":"%s","address":"127.0.0.1:1"},{"name":"%s","key":"%s","address":"127.0.0.1:7117","from":["%s"],"cores":%s,"memory_gb":%s,"min_free_gb":3}],"page_port":0}' "$$1" "$$2" "$$3" "$$key" "$$1" "$$4" "$$5" > ~/.config/bleet/bleet.json
+export XDG_RUNTIME_DIR=/run/user/$$(id -u)
+systemd-run --user -q --unit bleet -p Delegate=yes -p DelegateSubgroup=agent -p KillMode=process -p Restart=always /usr/local/bin/bleet serve
+printf 'key %s\\n' "$$key"
+"""
+    let r = boat(["exec", id, "--timeout", "90", "--json", "--", "bash", "-c", script, "bleet", s.plan.keeper.clone(), s.plan.keeper_key.clone(), s.plan.name.clone(), "$cores", "${memory_of(s.plan.size)}"], 120)
+    let did = std.json.decode<Did>(r.out) catch { _ => Did {} }
+    for line in did.stdout.lines() { if line.starts_with("key ") && bleet.config.der_of(line[4..line.len()]) is .Some(_) { s.st.key = line[4..line.len()].clone() } }
+    if s.st.key.is_empty() { s.st.why = "it could not be set up"; return false }
+    s.tell()
+    true
+}
+
+/// A port of this machine that nobody uses.
+priv fn free_port() -> u64 needs { std.sys.Net } {
+    let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) catch { _ => return 0 }
+    let p = std.sys.Net.local_port(l) ?? 0
+    std.sys.Net.close_quiet(move l)
+    p.to_u64()
+}
+
+priv fn Skipper.keep_tunnel(mut s: Skipper) needs { std.sys.Host, bleet.sys.C } {
+    if s.tunnel > 0 {
+        let status: i32 = 0
+        if bleet.sys.C.waitpid(s.tunnel, mut status, 1) == 0 { return }
+        s.tunnel = 0
+        std.sys.Clock.sleep(std.time.millis(1000))
+    }
+    let port = free_port()
+    if port == 0 { return }
+    let cmd = std.sys.command("boat")
+    for a in ["forward", s.st.id.clone(), "--remote", "7117", "--local", "$port", "--json"] { std.sys.arg(mut cmd, a) }
+    s.tunnel = bleet.serve.start_alone(cmd)
+    if s.tunnel > 0 { s.st.port = port; s.st.state = "ready"; s.tell() }
+}
+
+/// Deletes the machine, and does not rest before boat says that it is gone. Its time runs out anyway.
+priv fn Skipper.finish(mut s: Skipper) needs { std.sys.Host, bleet.sys.C } {
+    if s.tunnel > 0 { let _ = bleet.sys.C.kill(-s.tunnel, 15) }
+    for _ in 0..60 {
+        if s.st.id.is_empty() { s.find() }
+        if s.st.id.is_empty() { break }
+        let _ = boat(["delete", s.st.id.clone(), "--yes", "--json"], 60)
+        if listed() is .Some(all) && !all.any({ x => x.id == s.st.id }) { break }
+        std.sys.Clock.sleep(std.time.millis(10_000))
+    }
+    s.st.state = "gone"
+    s.tell()
+}
+
+/// What the account has and has used, for the page. No name of an account or a person is in it.
+@derive(std.Json)
+pub struct Bill { pub day: i64 = 0, pub base_s: u64 = 0, pub since: i64 = 0, pub cents: u64 = 0, pub at_s: i64 = 0, pub boats: Vec<Vm> = [] }
+@derive(std.Json)
+pub struct Vm { pub id: str, pub name: str, pub size: str, pub state: str, pub cores: u64, pub born_s: i64 }
+
+@derive(std.Json)
+priv struct Limits { creditUsedSeconds: u64 = 0, creditSecondsPerDollar: u64 = 0 }
+@derive(std.Json)
+priv struct Billing { limits: Limits }
+
+/// `bleet __bill <file>`: asks boat once and writes the answer down.
+pub fn bill(path: str) -> u8 needs { std.sys.Host } {
+    let was = std.json.decode<Bill>(bleet.sys.text(path)) catch { _ => Bill {} }
+    let wall = std.sys.Clock.wall().ns / 1_000_000_000
+    let zone = std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0
+    let .Some(all) = listed() else { return 1 }
+    let r = boat(["billing", "--json"], 30)
+    let day = (wall + zone) / 86_400
+    for line in r.out.lines() {
+        let b = std.json.decode<Billing>(line) catch { _ => continue }
+        if b.limits.creditSecondsPerDollar == 0 { continue }
+        // Only the total is told, so today is what came on top of its first reading of the day.
+        if was.day != day { was.day = day; was.base_s = b.limits.creditUsedSeconds; was.since = wall }
+        was.cents = b.limits.creditUsedSeconds.saturating_sub(was.base_s) * 100 / b.limits.creditSecondsPerDollar
+    }
+    was.at_s = wall
+    was.boats = [Vm { id: x.id.clone(), name: bleet.talk.plain_title(x.name), size: bleet.talk.plain_name(x.r#type), state: bleet.talk.plain_name(x.state), cores: x.vcpu, born_s: if (try std.time.parse_rfc3339(x.createdAt)) is .Ok(t) { t.ns / 1_000_000_000 } else { wall } } for x in all]
+    if (try bleet.sys.replace(path, std.json.encode(was))) is .Ok(_) { 0 } else { 1 }
+}
+
+test "a cloud machine is as big as the job needs, and an id is only an id" {
+    assert size_for(1, 1024, "large") == .Some("large") && size_for(12, 1024, "small") == .Some("xlarge") && size_for(4, 7000, "small") == .Some("large") && size_for(17, 1, "small") is .None && size_for(1, 40000, "small") is .None
+    assert new_id("{\"event\":\"created\",\"id\":\"bx_ab12\"}\n{}") == "bx_ab12" && new_id("{\"id\":\"bx_a; rm\"}") == "" && new_id("nothing") == ""
+}

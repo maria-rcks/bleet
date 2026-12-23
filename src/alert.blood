@@ -104,13 +104,15 @@ pub fn Teller.step(mut t: Teller, now: u64, wall: i64, troubles: Vec<Trouble>, e
     }
     if now < t.next { return }
     if t.broken && now >= t.next { t.broken = false; t.fails = 1 }
-    if !speaks || command.is_empty() { return }
+    if command.is_empty() { return }
     for x in troubles {
+        if !speaks { break }
         if x.age_ms < x.after_ms || elsewhere.contains(x.key) || t.told.any({ y => y.key == x.key }) { continue }
         t.saying = [Told { key: x.key.clone(), back: x.back.clone(), at_s: wall / 1_000_000_000 }]
         t.say(now, command, x.text)
         return
     }
+    // Whoever told it also says when it is over, even if another machine speaks by now.
     for y in t.told {
         if troubles.any({ x => x.key == y.key }) { continue }
         let key = y.key.clone()

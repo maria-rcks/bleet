@@ -2,7 +2,7 @@
 
 One binary, `bleet`, on every machine. It runs heavy commands wherever there is room, and shows how every machine is doing. Written in Blood 0.0.19.
 
-- **Agent**, `bleet serve`: measures its machine, takes jobs within limits, tells the others, serves the page.
+- **Agent**, `bleet serve`: measures its machine, takes jobs within limits, tells the others, alerts the owner, serves the page.
 - **Commands**: `bleet run --cores 4 --memory 8g -- <command>`, `ps`, `logs`, `stop`.
 - **Page**, `http://<machine>:7118`: the same on every machine, so it outlives any one of them.
 
@@ -11,39 +11,36 @@ There is no central server. Agents connect to each other and exchange their stat
 ## A job
 
 1. `run` asks every machine at once. One with room **offers** and holds that room for a few seconds, one without puts the job in its queue, one that is too small refuses. So two agents that ask together never get the same cores.
-2. `run` takes the offer with the least delay: time to send what is missing, plus load, plus `cost`, the seconds the owner would rather wait than use that machine. It prints which and why.
+2. `run` takes the offer with the least delay: time to send what is missing, plus load, plus `cost`, the seconds the owner would rather wait than use that machine.
 3. It sends a list of files with hashes, and the machine asks for what it lacks.
 4. The command starts in its own control group. A small supervisor writes its output to a log, so a lost connection or a restarted agent doesn't touch it.
 5. `run` prints that log. After a cut it goes on from the same byte. Signals go there, the exit code comes back, and bleet's own failures exit with 125.
 
 If the machine dies, `run` looks for it for two minutes, then says so. It repeats a command only with `--again`, because a command can have effects outside its folder.
 
-## Files
+**Files.** What git would show goes. `.git` stays home, and so do names that look secret, unless `--with` names them. The folder stays there for next time with its ignored files, and everything else is put back to exactly what was sent. `--back <path>` brings results home, but never over a file that changed here meanwhile.
 
-- What git would show goes, by `.gitignore` and `.bleetignore`. `.git` stays home. Names that look secret (`.env`, keys, `.npmrc`) stay too, and are listed; `--with <path>` sends one.
-- The folder stays there for next time, with ignored files such as `node_modules`. Everything else is put back to exactly what was sent. A second job at once gets its own copy.
-- `--back <path>` brings results home, `--back .` every changed file. A file that also changed here is never overwritten.
-- Data that waits for a slow network is compressed.
-- The rules come from the sync in bloodtools' `remote/`. Its transport, rsync over SSH, does not: it needs logins between machines and can't survive a cut.
-
-## Limits
-
-Per machine: `cores`, `memory_gb`, `min_free_gb`, `cost`, `take`. Each job has a hard memory limit and no swap. Every two seconds, the lid over all jobs moves to what the rest of the machine leaves over.
+**Room.** Only what is really there is given: cores the provider takes away ("steal") and the owner's own work are subtracted, and the lid over all jobs follows every two seconds. Each job has a hard memory limit and no swap.
 
 ## Trust
 
-- Every machine has an X25519 key, and the config lists the public ones. Connections use Noise IK, so both sides prove their key first. A stranger gets no answer, whatever its address.
-- Whoever holds one key of the fleet can run commands on all of it, as with SSH keys.
-- Nothing depends on the time of day. Ages travel as durations.
+- Connections are TLS 1.3 by the system's OpenSSL. Each machine has its own key, and OpenSSL accepts only the certificates in the fleet's list, on both sides. Dates are not checked, so a wrong clock changes nothing.
+- A key counts only from its own machine's address. A stranger's address gets no byte at all, and a stranger's key gets no further than the handshake.
+- `from` says, per machine, who may send it jobs. Nobody may unless listed.
+- Jobs and their files are handled only by a separate user, `bleet-jobs`. It can't read the owner's files, logins or the machine's key. One narrow `sudo` rule lets the agent start its helpers as that user.
+- A key is replaced with `bleet key --new`: the list holds both until every machine has it. Taking a machine off the list ends its connections and jobs within seconds, without a restart.
 - The agent refuses to run as root or to listen on a public address.
-- Blood's cryptography is not audited. Tailscale's lies underneath.
+
+## Alerts
+
+A machine that is silent for 15 seconds is down on the page, in the tab, and on the screen of every `run` and `ps`. After a minute the owner is told outside the page: the first machine in the list that is up and has an `alert` command runs it, and the next one takes over if it can't. A full disk, a stopped service that the machine is meant to run, and a clock that is off are told the same way. A machine that hears nobody keeps quiet, because it is probably the one cut off.
+
+## Boat VMs
+
+The machine with the boat login offers cloud machines like its own room, and starts one when somebody takes the offer. One small process looks after each: it writes down a random token first, labels the VM with it, and only ever deletes the VM with that token. It deletes it when idle, and also when the agent has been gone for ten minutes. If that fails too, the VM's own time runs out within the hour. The VM holds no login. It listens on loopback only, to that one agent, through boat's tunnel.
 
 ## The page
 
-It has bloodapi's look, sign-in and rule for single trusted devices. A machine that is silent for 15 seconds is down: that goes above everything, into the tab, and onto the screen of every `run` and `ps`. `src/page.blood` builds all the page is sent. Commands and folders are not in it; a click fetches one, and hiding it drops it.
+It has bloodapi's look, sign-in and rule for single trusted devices. `src/page.blood` builds all the page is sent. Commands and folders are not in it; a click fetches one, and hiding it drops it.
 
-Service health is the system manager's word, read through `systemctl`: systemd today, [bsys](https://github.com/maria-rcks/bsys) later. "Running" never claims that a service answers. bleet itself only judges whether a machine can be reached.
-
-## Boat VMs (next)
-
-One agent with a boat login starts a VM when nobody has room, reuses it, and deletes it when idle, but only ids it wrote down when it created them. The VM listens on loopback; that agent passes connections through boat's tunnel and can't read them.
+Service health is the system manager's word, read through `systemctl`: systemd today, [bsys](https://github.com/maria-rcks/bsys) later. "Running" never claims that a service answers.

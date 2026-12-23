@@ -129,11 +129,12 @@ priv fn Run.check_signals(mut r: Run, s: std.sys.SignalWatcher) -> bool needs { 
 /// How long until the command runs there, in thousandths of a second. The least wins.
 priv fn Run.delay(r: Run, i: u64, o: bleet.talk.Offer) -> u64 {
     let send = r.list.bytes * 1000 / SPEED
-    (if o.known { send / 20 } else { send }) + o.busy * 10 + r.cfg.machines[i].cost * 1000
+    (if o.known { send / 20 } else { send }) + o.busy * 10 + (if o.boat.is_empty() { r.cfg.machines[i].cost } else { o.cost + o.starts_s }) * 1000
 }
 
 priv fn Run.reason(r: Run, i: u64, o: bleet.talk.Offer) -> str {
     let files = if o.known { ", and the files are there from last time" } else { "" }
+    if !o.boat.is_empty() { return "a cloud machine from ${r.cfg.machines[i].name}: ${o.cores_free} cores and ${o.memory_free_mb / 1024} GB free$files" }
     "${r.cfg.machines[i].name}: ${if o.cores_free == 1 { "1 core" } else { "${o.cores_free} cores" }} and ${o.memory_free_mb / 1024} GB free$files"
 }
 
@@ -253,11 +254,14 @@ priv fn Run.hand_over(mut r: Run, mut w: bleet.wire.Wire, id: str, signals: std.
                 while b.u32_le() is .Some(n) { want.push(n) }
                 out = .Some(bleet.files.Sender.new(r.root, r.list.items, want))
             }
+            if m.kind == bleet.talk.NOTE && !r.o.quiet { if (try std.json.decode_bytes<bleet.talk.Why>(m.body)) is .Ok(y) { say(y.why) } }
             if m.kind == bleet.talk.STARTED { done = .Some(.Started) }
             if m.kind == bleet.talk.NO { done = .Some(.Failed { why: if (try std.json.decode_bytes<bleet.talk.Why>(m.body)) is .Ok(y) { y.why } else { "no reason given" } }) }
         }
         if move done is .Some(d) { break d }
         if w.is_dead() || t - w.heard > DEAD_MS * 2 && w.waiting() == 0 { break .Failed { why: "the connection was lost" } }
+        // Whoever starts a cloud machine for us has to know that we still wait.
+        if w.is_open() && t - w.sent > ALIVE_MS { w.send(bleet.talk.PING, "") }
         if out is .Some(_) {
             let taken = std.mem.replace(mut out, .None)
             if move taken is .Some(s) {
@@ -336,7 +340,10 @@ priv fn Run.follow(mut r: Run, move w: bleet.wire.Wire, i: u64, id: str, signals
             }
             if !told && t - lost_at > 2_000 { told = true; say("lost $name, trying again") }
             std.sys.Clock.sleep(std.time.millis(300))
-            w = bleet.wire.dial(r.circle, r.cfg.machines[i].address, name, t)?
+            // The list may have changed, and with it the key to use.
+            let fresh = try r.reread()
+            if fresh is .Err(_) || r.cfg.at(name) is .None { continue }
+            w = bleet.wire.dial(r.circle, r.cfg.machines[r.cfg.at(name) ?? 0].address, name, t)?
             continue
         }
         if w.is_open() && t - w.sent > ALIVE_MS { w.send(bleet.talk.PING, "") }
@@ -345,6 +352,17 @@ priv fn Run.follow(mut r: Run, move w: bleet.wire.Wire, i: u64, id: str, signals
         if typing { fds.push((0, false)) }
         r.net.wait(fds, 1_000)
     }
+}
+
+priv fn Run.reread(mut r: Run) needs { std.sys.Env, std.sys.Fs, bleet.sys.C, mutual.Native } fails { bleet.sys.Trouble } {
+    let lib = bleet.config.library()?
+    let cfg = bleet.config.read()?
+    let me = bleet.config.me(cfg, lib)?
+    let circle = cfg.circle(lib, me.secret)?
+    r.circle.close()
+    r.cfg = cfg
+    r.me = me
+    r.circle = circle
 }
 
 /// Says one thing more and hangs up. A connection that is closed with something unread in it is cut

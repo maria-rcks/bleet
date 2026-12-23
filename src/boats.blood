@@ -1,0 +1,316 @@
+/// The agent's cloud machines: when to start one, how a job gets there, and when it goes.
+namespace bleet.serve
+
+/// A cloud machine this agent started.
+pub struct Vessel {
+    dir: str, plan: bleet.boat.Plan, st: bleet.boat.Status, state: Option<bleet.talk.State>, heard: u64, conn: u64, dial_at: u64,
+    fleet: bleet.config.Config, circle: Option<mutual.Circle>, busy_at: u64, touched: u64, pid: i32, since: u64, ending: bool, gone: bool, folders: Vec<str>,
+}
+
+/// A job on its way through this agent to a cloud machine.
+pub struct Passage {
+    id: str, who: str, b: u64, size: str, ask: bleet.talk.Ask, caller: u64, caller_gen: u64, up: u64,
+    taken: bool, asked: bool, passing: bool, ended: bool, pinged: u64, since: u64,
+}
+
+const BILL_MS: u64 = 60_000
+
+priv fn Serve.boats_dir(s: Serve) -> str { "${s.cfg.dir}/boats" }
+
+/// Cloud machines from before a restart of the agent. Their skippers may still be there; a second one
+/// sees that and leaves.
+fn Serve.adopt_boats(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    for e in std.sys.Fs.list(s.boats_dir()) ?? [] {
+        let dir = "${s.boats_dir()}/${e.name}"
+        let .Ok(plan) = try std.json.decode<bleet.boat.Plan>(bleet.sys.text("$dir/plan.json")) else { continue }
+        if bleet.boat.read_status(dir).state == "gone" { let _ = try std.sys.Fs.remove_tree(dir); continue }
+        s.launch(dir, plan)
+    }
+}
+
+priv fn Serve.launch(mut s: Serve, dir: str, plan: bleet.boat.Plan) -> u64 needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    let _ = try std.sys.write_text("$dir/alive", "")
+    let cmd = std.sys.command(s.self_path)
+    std.sys.arg(mut cmd, "__boat")
+    std.sys.arg(mut cmd, dir)
+    let pid = start_alone(cmd)
+    s.vessels.push(Vessel {
+        dir: dir.clone(), plan: plan.clone(), st: bleet.boat.read_status(dir), state: .None, heard: 0, conn: NONE, dial_at: 0,
+        fleet: bleet.config.Config { machines: [] }, circle: .None, busy_at: s.now, touched: s.now, pid, since: s.now, ending: false, gone: false, folders: [],
+    })
+    s.vessels.len() - 1
+}
+
+/// Starts a new cloud machine. The plan is on disk before anything is asked of boat.
+priv fn Serve.start_boat(mut s: Serve, size: str) -> Option<u64> needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    let .Ok(raw) = try bleet.sys.random32() else { return .None }
+    let token = std.enc.hex_str(raw[0..10])
+    let plan = bleet.boat.Plan { token: token.clone(), size: size.clone(), name: "boat-${token[0..4]}", keeper: s.state.name.clone(), keeper_key: s.mine().key }
+    let dir = "${s.boats_dir()}/$token"
+    let made = try { std.sys.Fs.make_dir_all(dir)?; bleet.sys.replace("$dir/plan.json", std.json.encode(plan))? }
+    if made is .Err(_) { return .None }
+    .Some(s.launch(dir, plan))
+}
+
+/// Cores and memory that a cloud machine still has to give.
+priv fn Serve.left_on(s: Serve, b: u64) -> (u64, u64) {
+    let v = s.vessels[b]
+    let cores = bleet.boat.cores_of(v.plan.size)
+    let mb = bleet.boat.memory_of(v.plan.size) * 1024
+    for p in s.passages { if p.b == b && !p.ended { cores = cores.saturating_sub(p.ask.cores); mb = mb.saturating_sub(p.ask.memory_mb) } }
+    if v.state is .Some(st) { for j in st.jobs { if (j.state == "running" || j.state == "sending") && !s.passages.any({ p => p.id == j.id }) { cores = cores.saturating_sub(j.cores); mb = mb.saturating_sub(j.memory_mb) } } }
+    (cores, mb)
+}
+
+/// The best cloud machine for a job: one that runs, one that is starting, or a new one. Gives its
+/// number, or `NONE` for a new one, its size, and how many seconds until it is up.
+fn Serve.boat_for(s: Serve, ask: bleet.talk.Ask) -> Option<(u64, str, u64)> {
+    let .Some(cfg) = s.mine().boat else { return .None }
+    let best: Option<(u64, str, u64)> = .None
+    let afloat: u64 = 0
+    for b in 0..s.vessels.len() {
+        let v = s.vessels[b]
+        if v.gone { continue }
+        afloat += 1
+        if v.ending || v.st.state == "failed" { continue }
+        let (cores, mb) = s.left_on(b)
+        if cores < ask.cores || mb < ask.memory_mb { continue }
+        let wait: u64 = if v.state is .Some(_) { 0 } else { 15u64.saturating_sub((s.now - v.since) / 1000) + 1 }
+        if best is .Some(x) && x.2 <= wait { continue }
+        best = .Some((b, v.plan.size.clone(), wait))
+    }
+    if best is .Some(_) { return best }
+    // Offers for new ones that nobody has taken yet count too.
+    for p in s.passages { if p.b == NONE { afloat += 1 } }
+    if afloat >= cfg.most { return .None }
+    let .Some(size) = bleet.boat.size_for(ask.cores, ask.memory_mb, cfg.size) else { return .None }
+    .Some((NONE, size, 18))
+}
+
+/// Offers a place on a cloud machine. A new one is only started when somebody takes the offer.
+fn Serve.offer_boat(mut s: Serve, i: u64, ask: bleet.talk.Ask, spot: (u64, str, u64)) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    let .Ok(raw) = try bleet.sys.random32() else { return }
+    let id = std.enc.hex_str(raw[0..5])
+    let who = s.conns[i].w.who.clone()
+    let (cores, mb) = if spot.0 == NONE { (bleet.boat.cores_of(spot.1), bleet.boat.memory_of(spot.1) * 1024) } else { s.left_on(spot.0) }
+    let known = spot.0 != NONE && s.vessels[spot.0].folders.contains("$who ${ask.folder}")
+    let cost: u64 = if s.mine().boat is .Some(c) { c.cost } else { 0 }
+    s.passages.push(Passage { id: id.clone(), who, b: spot.0, size: spot.1.clone(), ask: ask.clone(), caller: i, caller_gen: s.conns[i].gen, up: NONE, taken: false, asked: false, passing: false, ended: false, pinged: s.now, since: s.now })
+    s.conns[i].job = id.clone()
+    s.conns[i].w.send_json(bleet.talk.OFFER, bleet.talk.Offer { id, known, busy: 0, cores_free: cores, memory_free_mb: mb, boat: spot.1.clone(), starts_s: spot.2, cost })
+}
+
+priv fn Serve.passage_of(s: Serve, i: u64) -> Option<u64> {
+    for p in 0..s.passages.len() { if s.passages[p].caller == i && s.passages[p].caller_gen == s.conns[i].gen { return .Some(p) } }
+    .None
+}
+
+@derive(std.Json)
+priv struct WithId { id: str = "" }
+
+/// Messages about a job on a cloud machine. False when it is not one, and ours to answer.
+fn Serve.hear_for_boat(mut s: Serve, i: u64, m: bleet.wire.Message) -> bool needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    if s.passage_of(i) is .Some(p) {
+        if s.passages[p].passing && s.partner(i) is .Some(up) { s.conns[up].w.send(m.kind, m.body); s.conns[up].w.flush(s.now); return true }
+        if m.kind == bleet.talk.TAKE { s.passages[p].taken = true; s.passages[p].since = s.now }
+        // It is not up yet. What the caller says now is a list of files at most.
+        s.conns[i].kept.push(bleet.wire.Message { kind: m.kind, body: m.body.clone() })
+        return true
+    }
+    if m.kind != bleet.talk.ATTACH && m.kind != bleet.talk.BACK && m.kind != bleet.talk.SIGNAL && m.kind != bleet.talk.STOP { return false }
+    let id = if (try std.json.decode_bytes<WithId>(m.body)) is .Ok(w) { w.id } else { "" }
+    if s.find(id) is .Some(_) { return false }
+    let who = s.conns[i].w.who.clone()
+    let b = NONE
+    for k in 0..s.vessels.len() { if !s.vessels[k].gone && s.vessels[k].state is .Some(st) && st.jobs.any({ j => j.id == id && (j.from == who || s.may_send(who)) }) { b = k } }
+    for p in s.passages { if p.id == id && p.b != NONE && (p.who == who || s.may_send(who)) { b = p.b } }
+    if b == NONE { return false }
+    // A second connection to a job that is there already: only passed on.
+    let ask = bleet.talk.Ask { cores: 0, memory_mb: 0, folder: "", what: "" }
+    s.passages.push(Passage { id, who, b, size: "", ask, caller: i, caller_gen: s.conns[i].gen, up: NONE, taken: true, asked: true, passing: false, ended: false, pinged: s.now, since: s.now })
+    s.conns[i].kept.push(bleet.wire.Message { kind: m.kind, body: m.body.clone() })
+    true
+}
+
+/// What a cloud machine says about a job goes to its caller as it is.
+fn Serve.hear_through(mut s: Serve, up: u64, m: bleet.wire.Message) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    let .Some(i) = s.partner(up) else { return }
+    let .Some(p) = s.passage_of(i) else { return }
+    if s.passages[p].passing {
+        if m.kind == bleet.talk.END { s.passages[p].ended = true }
+        s.conns[i].w.send(m.kind, m.body)
+        s.conns[i].w.flush(s.now)
+        return
+    }
+    if m.kind == bleet.talk.OFFER { s.let_pass(p) }
+    if m.kind == bleet.talk.NO { s.turn_away(p, if (try std.json.decode_bytes<bleet.talk.Why>(m.body)) is .Ok(y) { y.why } else { "" }) }
+}
+
+priv fn Serve.let_pass(mut s: Serve, p: u64) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    let i = s.passages[p].caller
+    let up = s.passages[p].up
+    s.passages[p].passing = true
+    let kept = std.mem.replace(mut s.conns[i].kept, [])
+    for m in kept { s.conns[up].w.send(m.kind, m.body) }
+    s.conns[up].w.flush(s.now)
+}
+
+/// Tells a caller that its cloud machine did not work out.
+priv fn Serve.turn_away(mut s: Serve, p: u64, why: str) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    let i = s.passages[p].caller
+    let up = s.passages[p].up
+    let gen = s.passages[p].caller_gen
+    let _ = s.passages.remove(p) ?? return
+    if i < s.conns.len() && s.conns[i].gen == gen && s.conns[i].w.fd >= 0 {
+        s.conns[i].job = ""
+        s.conns[i].kept = []
+        s.conns[i].pair = NONE
+        s.conns[i].w.send_json(bleet.talk.NO, bleet.talk.Why { why: why.clone() })
+    }
+    if up != NONE { s.conns[up].pair = NONE; s.drop_conn(up) }
+}
+
+/// Moves every job on its way one step on.
+fn Serve.follow_passages(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    let p: u64 = 0
+    while p < s.passages.len() {
+        if !s.step_passage(p) { p += 1 }
+    }
+}
+
+/// True when the passage is over and off the table.
+priv fn Serve.step_passage(mut s: Serve, p: u64) -> bool needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    let i = s.passages[p].caller
+    let here = i < s.conns.len() && s.conns[i].gen == s.passages[p].caller_gen && s.conns[i].w.fd >= 0
+    if !here {
+        // The caller is gone. A job that runs goes on, and its machine tells of it.
+        let _ = s.passages.remove(p) ?? return false
+        return true
+    }
+    if s.passages[p].passing { return false }
+    if !s.passages[p].taken { if s.now - s.passages[p].since > HOLD_MS { s.turn_away(p, "nothing came for ${HOLD_MS / 1000} seconds"); return true }; return false }
+    if s.passages[p].b == NONE {
+        let size = s.passages[p].size.clone()
+        let .Some(b) = s.start_boat(size) else { s.turn_away(p, "it cannot start a cloud machine"); return true }
+        s.passages[p].b = b
+        s.conns[i].w.send_json(bleet.talk.NOTE, bleet.talk.Why { why: "starting a cloud machine with ${bleet.boat.cores_of(size)} cores" })
+    }
+    if s.now - s.passages[p].pinged > 4_000 { 
+        s.passages[p].pinged = s.now
+        s.conns[i].w.send(bleet.talk.PING, "")
+        let u = s.passages[p].up
+        if u != NONE && s.conns[u].w.is_open() { s.conns[u].w.send(bleet.talk.PING, "") }
+    }
+    let b = s.passages[p].b
+    if s.vessels[b].gone || s.vessels[b].ending || s.vessels[b].st.state == "failed" { s.turn_away(p, if s.vessels[b].st.why.is_empty() { "its cloud machine went away" } else { s.vessels[b].st.why }); return true }
+    if s.now - s.passages[p].since > 240_000 { s.turn_away(p, "its cloud machine does not come up"); return true }
+    s.vessels[b].busy_at = s.now
+    // Its state shows that it is up.
+    if s.vessels[b].state is .None { return false }
+    let up = s.passages[p].up
+    if up == NONE || s.conns[up].w.fd < 0 {
+        let .Some(w) = s.dial_boat(b) else { return false }
+        let u = s.add(move w, .Through(b))
+        s.passages[p].up = u
+        s.passages[p].asked = s.passages[p].ask.cores == 0
+        s.join(i, u)
+        return false
+    }
+    if !s.conns[up].w.is_open() { return false }
+    if s.passages[p].ask.cores == 0 { s.let_pass(p); return false }
+    if !s.passages[p].asked {
+        s.passages[p].asked = true
+        let folder = "${s.passages[p].who} ${s.passages[p].ask.folder}"
+        if !s.vessels[b].folders.contains(folder) { s.vessels[b].folders.push(folder) }
+        let ask = s.passages[p].ask.clone()
+        ask.id = s.passages[p].id.clone()
+        ask.behalf = s.passages[p].who.clone()
+        s.conns[up].w.send_json(bleet.talk.ASK, ask)
+    }
+    false
+}
+
+priv fn Serve.dial_boat(mut s: Serve, b: u64) -> Option<bleet.wire.Wire> needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    let v = s.vessels[b].st.clone()
+    if v.port == 0 || v.key.is_empty() { return .None }
+    if s.vessels[b].circle is .None {
+        let secret = if (try bleet.config.me(s.cfg, s.lib)) is .Ok(me) { me.secret } else { return .None }
+        let fleet = bleet.config.Config { machines: [bleet.config.Machine { name: s.vessels[b].plan.name.clone(), key: v.key.clone(), address: "127.0.0.1:${v.port}" }] }
+        let .Ok(c) = try fleet.circle(s.lib, secret) else { return .None }
+        s.vessels[b].circle = .Some(c)
+        s.vessels[b].fleet = fleet
+    }
+    let .Some(c) = s.vessels[b].circle else { return .None }
+    let w = bleet.wire.dial(c, "127.0.0.1:${v.port}", s.vessels[b].plan.name, s.now) catch { _ => return .None }
+    .Some(w)
+}
+
+/// Looks after all cloud machines, every two seconds.
+fn Serve.measure_boats(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    let idle_ms: u64 = if s.mine().boat is .Some(c) { c.idle_min * 60_000 } else { 0 }
+    for b in 0..s.vessels.len() { if !s.vessels[b].gone { s.measure_boat(b, idle_ms) } }
+    if s.mine().boat is .None && !s.vessels.any({ v => !v.gone }) { s.state.boats = []; s.state.boat_known = false; return }
+    let file = "${s.cfg.dir}/bill.json"
+    if s.billed == 0 || s.now - s.billed > BILL_MS {
+        s.billed = s.now
+        let cmd = std.sys.command(s.self_path)
+        std.sys.arg(mut cmd, "__bill")
+        std.sys.arg(mut cmd, file)
+        s.bill_pid = start_alone(cmd)
+    }
+    if s.bill_pid > 0 { let status: i32 = 0; if bleet.sys.C.waitpid(s.bill_pid, mut status, 1) != 0 { s.bill_pid = 0 } }
+    let bill = std.json.decode<bleet.boat.Bill>(bleet.sys.text(file)) catch { _ => bleet.boat.Bill {} }
+    let wall = s.wall / 1_000_000_000
+    s.state.boat_known = bill.at_s > 0 && wall - bill.at_s < 600
+    s.state.boat_cents = bill.cents
+    s.state.boat_since = bill.since
+    let out: Vec<bleet.talk.Boat> = []
+    for x in bill.boats {
+        let one = bleet.talk.Boat { name: x.name.clone(), size: x.size.clone(), state: x.state.clone(), age_ms: std.num.max(wall - x.born_s, 0).to_u64() * 1000, cores: x.cores }
+        for v in s.vessels { if v.st.id == x.id { one.mine = true; if v.state is .Some(st) { one.cpu = st.cpu; one.jobs = running(st) } } }
+        out.push(one)
+    }
+    // One that just started is not on boat's list yet.
+    for v in s.vessels { if !v.gone && !bill.boats.any({ x => x.id == v.st.id }) { out.push(bleet.talk.Boat { name: v.plan.name.clone(), size: v.plan.size.clone(), state: if v.ending { "ending" } else { v.st.state.clone() }, mine: true, age_ms: s.now - v.since, cores: bleet.boat.cores_of(v.plan.size), cpu: if v.state is .Some(st) { st.cpu } else { 0 }, jobs: if v.state is .Some(st) { running(st) } else { 0 } }) } }
+    s.state.boats = out
+}
+
+priv fn running(st: bleet.talk.State) -> u64 {
+    let n: u64 = 0
+    for j in st.jobs { if j.state == "running" || j.state == "sending" { n += 1 } }
+    n
+}
+
+priv fn Serve.measure_boat(mut s: Serve, b: u64, idle_ms: u64) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    if s.vessels[b].pid > 0 { let status: i32 = 0; if bleet.sys.C.waitpid(s.vessels[b].pid, mut status, 1) != 0 { s.vessels[b].pid = 0 } }
+    let dir = s.vessels[b].dir.clone()
+    s.vessels[b].st = bleet.boat.read_status(dir)
+    if s.vessels[b].st.state == "gone" {
+        s.vessels[b].gone = true
+        if s.vessels[b].conn != NONE { s.drop_conn(s.vessels[b].conn) }
+        let _ = try std.sys.Fs.remove_tree(dir)
+        return
+    }
+    if s.now - s.vessels[b].touched > 30_000 { s.vessels[b].touched = s.now; let _ = try std.sys.write_text("$dir/alive", "") }
+    if s.vessels[b].heard > 0 && s.now - s.vessels[b].heard > SILENT_MS { s.vessels[b].state = .None }
+    if s.vessels[b].state is .Some(st) && running(st) > 0 { s.vessels[b].busy_at = s.now }
+    if s.now - s.vessels[b].busy_at > idle_ms && !s.vessels[b].ending && s.vessels[b].st.state == "ready" { s.vessels[b].ending = true; let _ = try std.sys.write_text("$dir/stop", "") }
+    let c = s.vessels[b].conn
+    if c != NONE { if s.conns[c].w.is_open() { s.conns[c].w.send_json(bleet.talk.STATE, bleet.talk.State { name: s.state.name.clone(), wall_s: s.state.wall_s }) }; return }
+    if s.now < s.vessels[b].dial_at || s.vessels[b].ending { return }
+    s.vessels[b].dial_at = s.now + 1_000
+    if s.dial_boat(b) is .Some(w) { let n = s.add(move w, .Boat(b)); s.vessels[b].conn = n }
+}
+
+fn Serve.hear_boat(mut s: Serve, b: u64, m: bleet.wire.Message) {
+    if m.kind != bleet.talk.STATE { return }
+    if (try std.json.decode_bytes<bleet.talk.State>(m.body)) is .Ok(st) { s.vessels[b].state = .Some(st); s.vessels[b].heard = s.now }
+}
+
+/// Jobs on cloud machines, as part of what this machine tells.
+fn Serve.boat_jobs(s: Serve) -> Vec<bleet.talk.Job> {
+    let out: Vec<bleet.talk.Job> = []
+    for v in s.vessels { if !v.gone && v.state is .Some(st) { for j in st.jobs { let x = j.clone(); x.boat = v.plan.name.clone(); out.push(x) } } }
+    for p in s.passages { if p.taken && !p.passing && p.ask.cores > 0 { out.push(bleet.talk.Job { id: p.id.clone(), from: p.who.clone(), what: bleet.talk.plain_title(p.ask.what), state: "starting", cores: p.ask.cores, memory_mb: p.ask.memory_mb, age_ms: s.now - p.since, boat: if p.b == NONE { "" } else { s.vessels[p.b].plan.name.clone() } }) } }
+    out
+}

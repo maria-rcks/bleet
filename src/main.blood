@@ -66,6 +66,8 @@ priv fn go(args: Vec<str>) -> u8 needs { std.sys.Host, bleet.sys.C, mutual.Nativ
     if verb == "__enter" { return bleet.keeper.enter(rest) }
     if verb == "__as" { return bleet.keeper.become(rest) }
     if verb == "__signal" { return bleet.keeper.signal(rest) }
+    if verb == "__boat" && rest.len() == 1 { return bleet.boat.skipper(rest[0]) }
+    if verb == "__bill" && rest.len() == 1 { return bleet.boat.bill(rest[0]) }
     if verb == "__hands" { return bleet.hands.run() }
     if verb == "--help" || verb == "help" || verb == "-h" { let _ = try std.sys.Stdio.write_out(HELP); return 0 }
     fail usage("there is no command $verb")

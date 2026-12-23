@@ -33,12 +33,14 @@ pub struct Machine {
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 pub struct Boat {
-    /// small, default, large or xlarge.
+    /// The smallest one worth starting: small, default, large or xlarge. A job that needs more gets it.
     pub size: str = "large",
     /// How many at once.
     pub most: u64 = 2,
     /// Minutes without a job after which one is deleted.
     pub idle_min: u64 = 10,
+    /// As a machine's `cost`: seconds the owner would rather wait than use one.
+    pub cost: u64 = 0,
 }
 
 @derive(std.Json)

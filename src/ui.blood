@@ -50,7 +50,8 @@ header { display: flex; align-items: center; gap: 12px; min-height: 36px; }
 .seg button { padding: 5px 13px; color: var(--ink2); border-radius: 7px; }
 .seg button:hover { color: var(--ink); }
 .seg button[aria-pressed=true] { background: var(--soft); color: var(--ink); font-weight: 500; }
-#down:empty, #warnings:empty { display: none; }
+#down:empty, #warnings:empty, #cloud:empty { display: none; }
+.stack { display: grid; gap: 20px; }
 #down { display: grid; gap: 12px; }
 .down { background: #b3211f; color: #fff; border-radius: 11px; padding: 24px 28px; }
 .down b { display: block; font-size: 44px; line-height: 1.1; font-weight: 600; letter-spacing: -.035em; overflow-wrap: anywhere; }
@@ -204,7 +205,7 @@ function draw(id, html) {
 }
 
 const isDown = m => m.down && !m.sleeps;
-const running = m => m.jobs.filter(j => j.state === "running" || j.state === "sending");
+const running = m => m.jobs.filter(j => !j.boat && (j.state === "running" || j.state === "sending"));
 
 function downs() {
   const out = state.machines.filter(isDown).map(m => {
@@ -294,18 +295,30 @@ function graph(m, i) {
 const graphs = () => state && state.machines.forEach((m, i) => { if ($(".tip", document.getElementById("g" + i)).hidden) graph(m, i); });
 
 function jobs() {
-  const all = state.machines.flatMap(m => m.jobs.map(j => ({ ...j, on: m.name, lost: m.down })));
-  const live = all.filter(j => j.state === "running" || j.state === "sending").sort((a, b) => a.since - b.since), old = all.filter(j => !live.includes(j)).sort((a, b) => b.since - a.since).slice(0, 4);
+  const all = state.machines.flatMap(m => m.jobs.map(j => ({ ...j, on: j.boat || m.name, lost: m.down })));
+  const live = all.filter(j => ["running", "sending", "starting"].includes(j.state)).sort((a, b) => a.since - b.since), old = all.filter(j => !live.includes(j)).sort((a, b) => b.since - a.since).slice(0, 4);
   // One job waits at every machine it asked. It is one line here.
   const queue = new Map();
   for (const m of state.machines) if (!m.down) for (const q of m.queue) { const k = [q.from, q.what, q.cores, q.memory_mb].join(); const had = queue.get(k); if (!had || q.since < had.since) queue.set(k, q); }
   const way = j => esc([j.from, j.on].filter(Boolean).join(" to ")), size = j => `${j.cores} core${j.cores > 1 ? "s" : ""}, ${gb(j.memory_mb)}`;
   const row = (j, right, sub) => `<div class="item"><div><b>${esc(j.what)}</b><div class="sub num">${sub}</div>${j.id ? veil("/api/job?id=" + j.id, "Command") : ""}</div><div class="num">${right}</div></div>`;
   return `<h2>Jobs <span class="num">${live.length || ""}</span></h2>`
-    + live.map(j => row(j, `${j.lost ? '<span class="bad">Unknown</span>' : tick(j.since)}<div class="sub">${j.lost ? "" : j.state === "sending" ? "Sending files" : `${cores(j.cpu)}, ${gb(j.mb)}`}</div>`, `${way(j)}, ${size(j)}`)).join("")
+    + live.map(j => row(j, `${j.lost ? '<span class="bad">Unknown</span>' : tick(j.since)}<div class="sub">${j.lost ? "" : j.state === "starting" ? "Starting its machine" : j.state === "sending" ? "Sending files" : `${cores(j.cpu)}, ${gb(j.mb)}`}</div>`, `${way(j)}, ${size(j)}`)).join("")
     + [...queue.values()].map(q => row(q, `<span class="low">Waiting</span><div class="sub">${tick(q.since)}</div>`, `${esc(q.from)}, ${size(q)}`)).join("")
     + old.map(j => row(j, `${j.state === "done" ? '<span class="two">Done</span>' : `<span class="bad">${j.state === "lost" ? "Lost" : "Exit " + j.code}</span>`}<div class="sub">${tick(j.since)} ago</div>`, way(j) + (j.why ? `, ${esc(j.why)}` : ""))).join("")
     + (live.length || queue.size || old.length ? "" : `<p class="none">None lately.</p>`);
+}
+
+function cloud() {
+  const c = state.cloud;
+  if (!c) return "";
+  // Until a whole day has been watched, the sum says since when.
+  const from = c.since - new Date(c.since).setHours(0, 0, 0, 0) > 10 * MIN ? "since " + clock(c.since) : "today";
+  const all = [...c.boats].sort((a, b) => b.mine - a.mine || a.born - b.born);
+  const doing = b => !b.mine ? "" : b.state === "ending" ? "Ending" : b.state === "failed" ? "Failed" : b.jobs ? `${pct(b.cpu)}<div class="sub">${b.jobs} job${b.jobs > 1 ? "s" : ""}</div>` : b.state === "starting" ? "Starting" : "Free";
+  return `<h2>Boat <span class="num">${all.length || ""}</span></h2>${c.known ? `<div class="item"><b>Cost</b><span class="num">$${(c.cents / 100).toFixed(2)} <span class="two">${from}</span></span></div>` : ""}`
+    + all.slice(0, 6).map(b => `<div class="item"><div><b>${esc(b.name)}</b><div class="sub num">${b.cores ? b.cores + " cores" : esc(b.size)}, ${tick(b.born)}</div></div><div class="num">${doing(b)}</div></div>`).join("")
+    + (all.length > 6 ? `<p class="none">and ${all.length - 6} more</p>` : "");
 }
 
 function others() {
@@ -323,7 +336,7 @@ function frame() {
   app.innerHTML = `<main><header><h1>bleet</h1><div class="seg" role="group" aria-label="Time range">${[["hour", "Hour"], ["day", "Day"], ["week", "Week"]].map(([k, t]) => `<button data-do="range" data-v="${k}" aria-pressed="${k === range}">${t}</button>`).join("")}</div></header>
     <div id="down"></div><section class="panel" id="warnings"></section>
     <div id="machines">${state.machines.map((m, i) => `<section class="panel" id="m${i}"><div class="top" id="t${i}"></div><div class="graph" id="g${i}"><svg role="img" aria-label="Processor over time on ${esc(m.name)}"></svg><div class="tip" hidden></div></div><div class="bars" id="b${i}"></div><div id="e${i}"></div></section>`).join("")}</div>
-    <div class="pair"><section class="panel" id="jobs"></section><section class="panel" id="others"></section></div></main>`;
+    <div class="pair"><section class="panel" id="jobs"></section><div class="stack"><section class="panel" id="cloud"></section><section class="panel" id="others"></section></div></div></main>`;
 }
 const ICON = bad => `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">${bad ? '<rect width="16" height="16" rx="4" fill="#d3302d"/><path d="M8 3.5v5.5M8 12v.01" stroke="#fff" stroke-width="2.2" stroke-linecap="round"/>' : '<path d="M3.5 13V9M8 13V3M12.5 13V6.500" stroke="#338ced" stroke-width="2.600" stroke-linecap="round"/>'}</svg>`)}`;
 let names = "", icon = null;
@@ -337,6 +350,7 @@ function show(next) {
   state.machines.forEach(machine);
   graphs();
   draw("jobs", jobs());
+  draw("cloud", cloud());
   draw("others", others());
 }
 /** What is down goes into the tab too, for whoever looks at something else. */
