@@ -47,6 +47,8 @@ pub fn is_kept(dir: str) -> bool needs { bleet.sys.C } {
 
 /// `bleet __keep <folder>`
 pub fn keep(dir: str) -> u8 needs { std.sys.Host, bleet.sys.C } {
+    // A command may close its input before all of it is there. That must not end us.
+    std.sys.Process.ignore_sigpipe()
     let spec = std.json.decode<Spec>(bleet.sys.text("$dir/spec.json")) catch { _ => return 125 }
     let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC | std.os.O_CLOEXEC
     let end = bleet.sys.C.open(bleet.sys.cpath("$dir/end"), flags, 0o600) catch { _ => return 125 }
