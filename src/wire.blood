@@ -14,8 +14,9 @@ pub struct Wire {
     /// When something last arrived, in monotonic milliseconds.
     pub heard: u64,
     pub sent: u64,
-    /// Whom we meant to call.
+    /// Whom we meant to call, or the address a call came from.
     priv want: str = "",
+    priv from: str = "",
     priv tls: Option<mutual.Session> = .None,
     priv rx: std.bytes.Bytes,
     priv rx_at: u64 = 0,
@@ -46,9 +47,10 @@ pub fn dial(circle: mutual.Circle, address: str, name: str, now: u64) -> Wire ne
     w
 }
 
-/// A connection that was accepted.
-pub fn hear(circle: mutual.Circle, fd: i32, now: u64) -> Wire needs { mutual.Native } {
+/// A connection that was accepted, from the address `from`.
+pub fn hear(circle: mutual.Circle, fd: i32, from: str, now: u64) -> Wire needs { mutual.Native } {
     let w = blank(fd, .Shaking, now)
+    w.from = from.clone()
     w.tls = circle.session(true)
     if w.tls is .None { w.phase = .Dead }
     w
@@ -143,6 +145,8 @@ priv fn Wire.fill(mut w: Wire, now: u64, fleet: bleet.config.Config) -> bool nee
             // OpenSSL has checked the certificate against the list. This finds whose it is.
             w.who = fleet.name_of(std.enc.base64_str(open.who(), .Standard))
             if w.who.is_empty() || !w.want.is_empty() && w.who != w.want { w.phase = .Dead; return false }
+            // A copied key is of no use on another machine.
+            if !w.from.is_empty() && !fleet.is_at(w.who, w.from) { w.phase = .Dead; w.who = ""; return false }
         }
     }
     if w.phase == .Open {
@@ -194,7 +198,7 @@ priv fn fleet_of(l: mutual.Library, all: Vec<(str, [u8; 32])>) -> bleet.config.C
     bleet.config.parse("{\"machines\":[${std.text.join(ms, ",")}]}")?
 }
 
-test "two ends talk, long messages arrive whole, and neither a stranger nor the wrong machine is heard" {
+test "two ends talk, long messages arrive whole, and neither a stranger, the wrong machine nor a copied key is heard" {
     provide { std.sys.Host, bleet.sys.C, std.Unsafe } { provide { mutual.Native } {
         let l = bleet.config.library()?
         let a: [u8; 32] = [7; 32]
@@ -205,18 +209,19 @@ test "two ends talk, long messages arrive whole, and neither a stranger nor the 
         let port = std.sys.Net.local_port(listener)?
         let both = fleet_of(l, [("a", a), ("b", b), ("c", c)])?
         let without_a = fleet_of(l, [("b", b), ("c", c)])?
-        for case in 0..3 {
+        for case in 0..4 {
             let theirs = if case == 1 { without_a.clone() } else { both.clone() }
             let ours = both.circle(l, a)?
             let circle = theirs.circle(l, b)?
-            // In the last case the caller means `c` and reaches `b`.
+            // Case 1: the caller is not listed. 2: it means `c` and reaches `b`. 3: its key is listed,
+            // but it calls from an address that is not its machine's.
             let x = dial(ours, "127.0.0.1:$port", if case == 2 { "c" } else { "b" }, 0)?
-            let y = hear(circle, std.os.into_raw(std.sys.Net.accept(listener)?), 0)
+            let y = hear(circle, std.os.into_raw(std.sys.Net.accept(listener)?), if case == 3 { "100.64.0.9" } else { "127.0.0.1" }, 0)
             let at_x: Vec<Message> = []
             let at_y: Vec<Message> = []
             for _ in 0..50 { x.pump(1, both, mut at_x); y.pump(1, theirs, mut at_y) }
             if case > 0 {
-                assert if case == 1 { !y.is_open() && y.who.is_empty() } else { x.is_dead() }
+                assert if case == 2 { x.is_dead() } else { !y.is_open() && y.who.is_empty() }
                 x.close()
                 y.close()
                 continue

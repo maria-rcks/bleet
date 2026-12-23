@@ -129,6 +129,12 @@ pub fn Config.name_of(c: Config, key: str) -> str {
     ""
 }
 
+/// Whether the machine `name` is at `address`, which has no port.
+pub fn Config.is_at(c: Config, name: str, address: str) -> bool {
+    for m in c.machines { if m.name == name { return m.address.starts_with("$address:") || m.address.starts_with("[$address]:") } }
+    false
+}
+
 pub fn Config.at(c: Config, name: str) -> Option<u64> {
     for i in 0..c.machines.len() { if c.machines[i].name == name { return .Some(i) } }
     .None

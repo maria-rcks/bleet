@@ -4,7 +4,7 @@ Description=bleet
 StartLimitIntervalSec=0
 
 [Service]
-ExecStart=%h/bin/bleet serve
+ExecStart=/usr/local/bin/bleet serve
 Restart=always
 RestartSec=2
 # The agent makes control groups for its jobs below its own.

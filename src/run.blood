@@ -447,6 +447,7 @@ priv fn Run.fetch(mut r: Run, mut w: bleet.wire.Wire, id: str, signals: std.sys.
                     }
                 }
                 w.send(bleet.talk.WANT, list)
+                std.sys.Fs.make_dir_all(staging) catch { _ => fail bleet.sys.Trouble { why: "cannot write in this folder" } }
                 let x = bleet.files.Receiver.new(staging, items, want)
                 x.write("", mut memory)?
                 recv = .Some(x)

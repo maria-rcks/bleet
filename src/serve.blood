@@ -158,9 +158,7 @@ priv fn take_one(listener: i32) -> i32 needs { std.sys.Net } {
 
 /// Whether a call comes from where a listed machine is. A stranger is hung up on before a single byte.
 priv fn Serve.is_expected(s: Serve, from: str) -> bool {
-    if from.is_empty() { return false }
-    for m in s.cfg.machines { if m.address.starts_with("$from:") || m.address.starts_with("[$from]:") { return true } }
-    false
+    !from.is_empty() && s.cfg.machines.any({ m => s.cfg.is_at(m.name, from) })
 }
 
 priv fn Serve.accept(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
@@ -169,8 +167,9 @@ priv fn Serve.accept(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Nat
         if fd < 0 { return }
         let open: u64 = 0
         for c in s.conns { if !c.w.is_dead() { open += 1 } }
-        if open >= 256 || !s.is_expected(bleet.web.peer_of(fd)) { let _ = bleet.sys.C.close(fd); continue }
-        let w = bleet.wire.hear(s.circle, fd, s.now)
+        let from = bleet.web.peer_of(fd)
+        if open >= 256 || !s.is_expected(from) { let _ = bleet.sys.C.close(fd); continue }
+        let w = bleet.wire.hear(s.circle, fd, from, s.now)
         let _ = s.add(move w, .Called)
     }
 }
