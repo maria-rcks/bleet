@@ -24,7 +24,7 @@ bleet: 3 files came back
 
 ## Set it up
 
-Build it with `blood pkg fetch` and then `blood build bleet.main -o ./bleet` (Blood 0.0.19, clang 16 or newer, lld).
+Build it with `blood pkg fetch` and then `blood build bleet.main -o ./bleet` (Blood 0.0.20, clang 16 or newer, lld).
 
 A machine that takes jobs needs Linux with systemd, `sudo` and OpenSSL 3. One that sends them needs OpenSSL 3, and `git` for folders that are git checkouts. The page shows more where there are `sqlite3` and `curl`. For a Mac, run `docs/build-mac.sh DIR` on Linux: that program has OpenSSL inside and needs nothing installed.
 

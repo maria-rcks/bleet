@@ -3,7 +3,7 @@
 > [!WARNING]
 > This is how bleet is meant to work. It doesn't yet, everywhere: [STATUS.md](STATUS.md#known-faults) lists where it falls short.
 
-One binary, `bleet`, on every machine. It runs heavy commands on other machines, and shows how every machine is doing. Written in Blood 0.0.19.
+One binary, `bleet`, on every machine. It runs heavy commands on other machines, and shows how every machine is doing. Written in Blood 0.0.20.
 
 - **Agent**, `bleet serve`: measures its machine, takes jobs within limits, tells the others, serves the page.
 - **Commands**: `bleet run --cores 4 --memory 8g -- <command>`, `ps`, `logs`, `stop`.
