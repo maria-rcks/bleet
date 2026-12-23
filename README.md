@@ -5,6 +5,9 @@
 
 One command to run a job on whichever machine has room, and one page that shows them all.
 
+> [!WARNING]
+> Being repaired: don't use it for real work yet. After a power cut, `--back` can empty your own files, and other users of a job machine can fake a job's result.
+
 ## How much faster
 
 <!-- numbers -->
