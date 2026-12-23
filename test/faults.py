@@ -4,6 +4,8 @@
   test/faults.py <machine> [case ...]     without a case: all of them. The last one, `power`, cuts the machine's power
 
 Runs on a throwaway machine that may send jobs to <machine>, may use sudo on both, and reaches it as `ssh worker`.
+This machine has to take jobs from itself too, for the cases `again`, `again-output`, `no-way` and `lost-output`, and
+the worker needs a page key.
 After a power cut `~/after-boot.sh` on the worker has to bring its network back, if anything is needed for that.
 """
 import base64, glob, json, os, re, shutil, signal, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request

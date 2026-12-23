@@ -33,6 +33,7 @@ priv fn Serve.may_touch(s: Serve, who: str, j: u64) -> bool { s.may_send(who) ||
 /// Takes a job that never started off the table.
 fn Serve.forget(mut s: Serve, j: u64) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
     let h = s.jobs[j].hands
+    if s.jobs[j].pid > 0 { s.strays.push(s.jobs[j].pid) }
     let _ = s.groups.remove(s.jobs[j].spec.id)
     let _ = s.jobs.remove(j) ?? return
     if h != NONE { s.drop_conn(h) }
@@ -406,7 +407,8 @@ priv fn Serve.signal(mut s: Serve, j: u64, number: u64) needs { std.sys.Host, bl
     if pid < 2 || !bleet.sys.text("/proc/$pid/cgroup").contains("/jobs/$id") { return }
     let cmd = std.sys.command(bleet.keeper.sudo())
     for a in ["-n", "-u", s.cfg.jobs_user.clone(), s.self_path.clone(), "__signal", "$pid", "$number"] { std.sys.arg(mut cmd, a) }
-    let _ = start_alone(cmd)
+    let p = start_alone(cmd)
+    if p > 0 { s.strays.push(p) }
 }
 
 /// The files are there: starts the command inside its limits.

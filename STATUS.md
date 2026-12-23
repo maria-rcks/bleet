@@ -4,7 +4,7 @@ December 23, 2026. The agent, `run`, `ps`, `logs`, `stop`, the page with outages
 
 ## Known faults
 
-Somebody else went through 793257e and made twenty faults happen on machines of their own. Until they have looked again, bleet isn't for real work. What each was, and what is done about it:
+Somebody else went through 793257e and made twenty faults happen on machines of their own. What each was, and what is done about it:
 
 | | Fault | Now |
 |---|---|---|
@@ -33,9 +33,11 @@ Somebody else went through 793257e and made twenty faults happen on machines of 
 
 The names are cases of `test/faults.py`. Each was seen to fail on a build that has the fault. Nine more old mistakes were put back one at a time, and the tests found every one.
 
+On December 23 they looked again, at 8abcfb7, and found these repairs to hold. They found one more fault, repaired since: the agent never collected the process that brings a signal to a job, so each interrupted job left a dead one behind (`test/safety.py`).
+
 Found and repaired on the way: a caller could wait for ever for results that went into its old, broken connection (`no-way`).
 
-**All jobs of a machine share one user.** So a job can still read and change another job's folder, stop its processes, and get at what they have open. It cannot speak for another job's end or number. Send jobs that must not trust each other to different machines.
+**All jobs of a machine share one user.** So a job can still read and change another job's folder, stop its processes, and open the input and output of the commands in it. bleet's own processes beside them are closed to it, so it cannot speak for another job's end or number. Send jobs that must not trust each other to different machines.
 
 ## Tested
 

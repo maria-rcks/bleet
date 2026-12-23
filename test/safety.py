@@ -7,7 +7,7 @@ Runs on a throwaway machine that may send jobs to <machine>, may use sudo here, 
 with the user that its agent runs as. It copies this machine's key there for a moment, so never use it with
 machines you care about.
 """
-import json, os, shutil, socket, subprocess, sys, tempfile, threading, time
+import json, os, shutil, socket, subprocess, sys, tempfile, threading, time, signal
 
 ON = sys.argv[1]
 CONF = os.path.expanduser(os.environ.get("BLEET_CONFIG", "~/.config/bleet"))
@@ -167,6 +167,12 @@ q = job("echo DID")
 claim("a machine takes jobs only from those in its own `from`", "DID" not in p.stdout and p.returncode == 125 and "takes no jobs from" in p.stderr and "DID" in q.stdout, (p, q))
 for _ in range(12):
     job("true")
+# Each signal on its way to a job is a process of its own.
+for _ in range(8):
+    p = subprocess.Popen([*RUN, "--", "sleep 30"], cwd=work, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(0.4)
+    p.send_signal(signal.SIGINT)
+    p.wait(20)
 time.sleep(3)
 p = there(f"ps -o stat=,args= --ppid $({AGENT}) | grep ^Z")
 claim("the agent collects every process it started", p.stdout == "", p)
