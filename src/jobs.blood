@@ -125,9 +125,17 @@ fn Serve.refuse(mut s: Serve, i: u64, why: str) needs { std.sys.Host, bleet.sys.
     s.conns[i].w.send_json(bleet.talk.NO, bleet.talk.Why { why: why.clone() })
 }
 
-/// The connection of whoever sent a job, or follows it.
+/// Whoever comes back for a job has it from now on. Their old connection can look alive here long after it broke
+/// there, and what a helper sends would go to it and be lost.
+priv fn Serve.take_over(mut s: Serve, i: u64, id: str) {
+    for k in 0..s.conns.len() { if k != i && s.conns[k].role == .Called && s.conns[k].job == id && !s.conns[k].looks { s.conns[k].job = ""; s.conns[k].attached = false; s.conns[k].pair = NONE } }
+    s.conns[i].job = id.clone()
+    s.conns[i].looks = false
+}
+
+/// The connection of whoever sent a job.
 priv fn Serve.caller_of(s: Serve, id: str) -> Option<u64> {
-    for i in 0..s.conns.len() { if s.conns[i].w.fd >= 0 && s.conns[i].role == .Called && s.conns[i].job == id { return .Some(i) } }
+    for i in 0..s.conns.len() { if s.conns[i].w.fd >= 0 && s.conns[i].role == .Called && s.conns[i].job == id && !s.conns[i].looks { return .Some(i) } }
     .None
 }
 
@@ -344,10 +352,11 @@ priv fn Serve.hear_attach(mut s: Serve, i: u64, body: [u8]) needs { std.sys.Host
         s.forget(j)
     }
     if s.find(a.id) is .Some(j) && s.may_touch(who, j) && (s.jobs[j].stage == .Running || s.jobs[j].stage == .Done) {
-        s.conns[i].job = a.id.clone()
+        if a.look { s.conns[i].job = a.id.clone(); s.conns[i].looks = true } else { s.take_over(i, a.id) }
         s.conns[i].attached = true
         s.conns[i].ended = false
         s.conns[i].log_at = a.at
+        if a.look { return }
         if s.jobs[j].hands != NONE { s.join(i, s.jobs[j].hands) }
         if s.jobs[j].spec.stdin { s.tell_input(i, j, true) }
     } else { s.conns[i].w.send_json(bleet.talk.END, bleet.talk.End { code: 125, lost: true, why: bleet.talk.NO_SUCH_JOB }) }
@@ -359,7 +368,7 @@ priv fn Serve.hear_back(mut s: Serve, i: u64, m: bleet.wire.Message) needs { std
     let who = s.conns[i].w.who.clone()
     let j = s.find(b.id) ?? NONE
     if j == NONE || !s.may_touch(who, j) || s.jobs[j].stage != .Done || s.jobs[j].spec.at.is_empty() || s.jobs[j].free_at == 0 { s.conns[i].w.send_json(bleet.talk.NO, bleet.talk.Why { why: "that job's folder is gone" }); return }
-    s.conns[i].job = b.id.clone()
+    s.take_over(i, b.id)
     s.jobs[j].free_at = std.num.max(s.jobs[j].free_at, s.now + FETCH_MS)
     let .Some(h) = s.need_hands(j) else { return }
     s.join(i, h)

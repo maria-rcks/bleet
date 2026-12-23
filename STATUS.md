@@ -24,11 +24,11 @@ Somebody else went through 793257e and made twenty faults happen on machines of 
 | 14 | `bleet run` ended after 64 KB when its output was a pipe that doesn't block | repaired: `nonblocking` |
 | 15 | Results were dropped when the clock jumped | repaired: `clock` |
 | 16 | The number of a job was lost with its caller | repaired: `number` |
-| 17 | The page counts shared memory once for each process of a job | **still there** |
+| 17 | The page counted shared memory once for each process of a job | repaired: `memory` |
 | | `jobs_user` could be root or the owner | repaired: `as-whom` |
 | | A short page key was accepted in a token | repaired: a unit test in `src/page.blood` |
 | 18 | After one cut a large result came home far slower | repaired: `cut-result` |
-| 19 | "cannot put the job inside its limits" when the agent restarts | waits up to four seconds now. **Not proven** |
+| 19 | "cannot put the job inside its limits" when the agent restarts | repaired, it waits up to four seconds for the group: `restarts`, `test/cuts.py` |
 | 20 | An input that cannot be read counted as empty | repaired: `unreadable` |
 
 The names are cases of `test/faults.py`. Each failed on the build before its repair, except `as-whom`, whose fault needs wider `sudo` rights than `docs/setup-user.sh` gives.

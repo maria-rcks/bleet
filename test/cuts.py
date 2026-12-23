@@ -13,6 +13,8 @@ WHAT = [a for a in sys.argv[2:] if a in ("sweep", "storm", "gone", "early")] or 
 SEED = int(sys.argv[sys.argv.index("--seed") + 1]) if "--seed" in sys.argv else int(time.time())
 R = random.Random(SEED)
 RUN = ["bleet", "run", "--on", ON, "--cores", "1", "--memory", "256m"]
+# On whichever machine: one that starts twice does so on another one. This machine has to take jobs too.
+ANY = ["bleet", "run", "--cores", "1", "--memory", "256m"]
 bad, count = [], {}
 lock = threading.Lock()
 
@@ -63,15 +65,16 @@ def folder():
     return d
 
 
-def results(k, big, code="0"):
+def results(k, big, run=RUN):
     """A job makes files and says what they are. They have to be here, all of them, or it has to say so."""
     d = folder()
     mark = f"/var/tmp/mark-{os.urandom(6).hex()}"
-    p = subprocess.run([*RUN, "--back", "out", "--", f"set -e; echo ran >> {mark}; mkdir -p out/deep; head -c {big} /dev/urandom > out/big; for i in 1 2 3 4 5 6 7 8; do echo $i $RANDOM > out/deep/$i; done; cd out; find . -type f | sort | xargs sha256sum"],
+    p = subprocess.run([*run, "--back", "out", "--", f"set -e; echo ran >> {mark}; mkdir -p out/deep; head -c {big} /dev/urandom > out/big; for i in 1 2 3 4 5 6 7 8; do echo $i $RANDOM > out/deep/$i; done; cd out; find . -type f | sort | xargs sha256sum"],
                        cwd=d, capture_output=True, timeout=400)
     here = b"".join(hashlib.sha256(open(os.path.join(d, "out", n), "rb").read()).hexdigest().encode() + b"  " + n.encode() + b"\n" for n in sorted(["./big", *[f"./deep/{i}" for i in range(1, 9)]]) if os.path.exists(os.path.join(d, "out", n)))
     judge("results", p, here == p.stdout and here.count(b"\n") == 9, f"here {here.count(bytes([10]))} files, there {p.stdout.count(bytes([10]))}, same {here == p.stdout}")
-    ran = there(f"cat {mark} 2>/dev/null | wc -l; sudo rm -f {mark}").strip()
+    count_it = f"cat {mark} 2>/dev/null | wc -l; sudo rm -f {mark}"
+    ran = str(int(there(count_it) or 0) + int(subprocess.run(count_it, shell=True, capture_output=True, text=True).stdout))
     with lock:
         if ran not in ("0", "1") or p.returncode == 0 and ran != "1":
             bad.append(f"results: the command ran {ran} times, code {p.returncode}")
@@ -137,7 +140,7 @@ def printed(k, lines):
 
 def sweep():
     """One break per job, a little later each time, from before the first word to after the last."""
-    for name, job, end, step in (("folder", lambda k: sent(k, 60, 400_000), 0.6, 0.0075), ("results", lambda k: results(k, 3_000_000), 0.75, 0.0075), ("input", lambda k: typed(k, 4000, 0), 0.4, 0.008)):
+    for name, job, end, step in (("folder", lambda k: sent(k, 60, 400_000), 0.6, 0.0075), ("results", lambda k: results(k, 3_000_000), 0.75, 0.0075), ("anywhere", lambda k: results(k, 300_000, ANY), 0.5, 0.0075), ("input", lambda k: typed(k, 4000, 0), 0.4, 0.008)):
         for restart in (False, True):
             n = int(end / step) if not restart else 24
             for i in range(n):
@@ -146,7 +149,7 @@ def sweep():
                 time.sleep(i * (step if not restart else end / n))
                 (restart_agent if restart else kill_connections)()
                 t.join()
-        print(f"sweep over {name}: {count.get(name)}", flush=True)
+        print(f"sweep over {name}: {count.get({'anywhere': 'results'}.get(name, name))}", flush=True)
 
 
 def storm():
@@ -160,7 +163,7 @@ def storm():
         while time.time() < stop:
             k += 1
             f(k, *a)
-    for f, *a in ((results, 40_000_000), (results, 200_000), (sent, 300, 100_000), (typed, 500, 0.01), (typed, 300_000, 0), (typed, 60, 0.1), (printed, 400)):
+    for f, *a in ((results, 40_000_000), (results, 200_000), (results, 200_000, ANY), (sent, 300, 100_000), (typed, 500, 0.01), (typed, 300_000, 0), (typed, 60, 0.1), (printed, 400)):
         t = threading.Thread(target=many, args=(f, *a))
         t.start()
         jobs.append(t)

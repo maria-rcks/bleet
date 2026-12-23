@@ -798,6 +798,7 @@ priv fn Run.fetch(mut r: Run, move w: bleet.wire.Wire, name: str, id: str, signa
     let kept: Vec<str> = []
     let later = "They stay ${if r.cloud { "on the cloud machine for about ten minutes" } else { "on $name for a day" }}. This brings them home: bleet back $id"
     let asked = false
+    let asked_at: u64 = 0
     let listed = false
     let lost_at: u64 = 0
     let told = false
@@ -809,6 +810,7 @@ priv fn Run.fetch(mut r: Run, move w: bleet.wire.Wire, name: str, id: str, signa
         w.pump(t, r.cfg, mut got)
         if w.is_open() && !asked {
             asked = true
+            asked_at = t
             w.send_json(bleet.talk.BACK, bleet.talk.Back { id: id.clone(), paths: paths.clone() })
             w.flush(t)
         }
@@ -859,6 +861,8 @@ priv fn Run.fetch(mut r: Run, move w: bleet.wire.Wire, name: str, id: str, signa
             }
         }
         if recv is .Some(x) && x.got == x.total { break }
+        // It is there and says nothing about them. To store many can take long, and asking again does no harm.
+        if asked && !listed && t - asked_at > 60_000 { again = true }
         if again || w.is_dead() || t - w.heard > DEAD_MS || !w.is_open() && t - w.heard > DIAL_MS {
             if lost_at == 0 { lost_at = std.num.max(w.heard, 1) }
             w.close()

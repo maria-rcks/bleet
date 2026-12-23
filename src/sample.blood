@@ -134,15 +134,27 @@ priv fn shares(seen: Map<u64, Seen>, all: Vec<bleet.talk.Eater>) -> Map<str, u64
         if x.n < 2 || x.mb < 16_384 || out.len() >= 10 || asked >= 200 { continue }
         let seems: u64 = 0
         let fair: u64 = 0
+        let groups: Map<str, u64> = Map.new()
         for pid in seen.keys() {
             let .Some(p) = seen.get_view(pid) else { continue }
             if p.name != x.name || asked >= 200 { continue }
             asked += 1
             let kb = field(bleet.sys.text("/proc/$pid/smaps_rollup"), "Pss")
-            // Of another user's process only this much can be read: what no file is behind.
-            let w = words(bleet.sys.text("/proc/$pid/statm"))
             seems += p.mb4 * 4
-            fair += if kb > 0 { kb } else if w.len() > 2 { num(w[1]).saturating_sub(num(w[2])) * 4 } else { p.mb4 * 4 }
+            if kb > 0 { fair += kb; continue }
+            // The kernel does not say it of another user's process. But it says how much is in use by all of
+            // the group that the process is in, and a job has one of its own.
+            let t = bleet.sys.text("/proc/$pid/status")
+            let its = field(t, "RssAnon") + field(t, "RssShmem")
+            let line = bleet.sys.text("/proc/$pid/cgroup").trim()
+            let group = if line.starts_with("0::/") { line[3..line.len()].clone() } else { "" }
+            groups.insert(group.clone(), (groups.get(group) ?? 0) + its)
+        }
+        for g in groups.keys() {
+            let its = groups.get(g) ?? 0
+            let m = bleet.sys.text("/sys/fs/cgroup$g/memory.stat")
+            let most = (field(m, "anon") + field(m, "shmem")) / 1024
+            fair += if !g.is_empty() && most > 0 { std.num.min(its, most) } else { its }
         }
         if seems > 0 { out.insert(x.name.clone(), std.num.min(fair * 1000 / seems, 1000)) }
     }

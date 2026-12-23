@@ -6,7 +6,7 @@
 Runs on a throwaway machine that may send jobs to <machine>, may use sudo on both, and reaches it as `ssh worker`.
 After a power cut `~/after-boot.sh` on the worker has to bring its network back, if anything is needed for that.
 """
-import base64, glob, json, os, re, shutil, signal, subprocess, sys, tempfile, threading, time
+import base64, glob, json, os, re, shutil, signal, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
 
 ON = sys.argv[1]
 RUN = ["bleet", "run", "--on", ON, "--cores", "1", "--memory", "256m"]
@@ -384,6 +384,82 @@ def cut_result():
         shutil.rmtree(d)
 
 
+def page(path, token=None, body=None):
+    """What the worker's page answers: a code, and the text."""
+    host = next(m for m in json.load(open(os.path.expanduser("~/.config/bleet/bleet.json")))["machines"] if m["name"] == ON)["address"].split(":")[0]
+    q = urllib.request.Request(f"http://{host}:7118{path}", data=body and json.dumps(body).encode(), headers={"content-type": "application/json", **({"authorization": "Bearer " + token} if token else {})})
+    try:
+        with urllib.request.urlopen(q, timeout=10) as r:
+            return r.status, r.read().decode()
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode()
+
+
+def signed_in():
+    return json.loads(page("/api/sign-in", body={"key": there("cat ~/.config/bleet/page-key").strip()})[1])["token"]
+
+
+def page_key():
+    """Nobody gets anything from the page without its key."""
+    asked = {p: page(p)[0] for p in ("/api/state", "/api/history", "/api/events", "/api/job", "/api/runs", "/api/folder", "/api/login", "/api/thread")}
+    wrong = page("/api/state", token="page.99999999999." + "0" * 64)[0], page("/api/sign-in", body={"key": "not the key, but long"})[0]
+    right = page("/api/state", token=signed_in())[0]
+    check("page-key", set(asked.values()) == {401} and wrong == (401, 401) and right == 200, f"without a key {asked}, with a wrong one {wrong}, with the right one {right}")
+
+
+def memory():
+    """A job of many processes that share their memory: the page shows about what the job really uses."""
+    code = "import os,time\nb=bytearray(os.urandom(1<<20)*200)\nfor _ in range(15):\n    if os.fork()==0: time.sleep(70); os._exit(0)\ntime.sleep(70)"
+    p = subprocess.Popen(["bleet", "run", "--on", ON, "--cores", "1", "--memory", "900m", "--", "python3", "-c", code], cwd=folder(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    token = signed_in()
+    seen = []
+    for _ in range(13):
+        time.sleep(5)
+        m = next(x for x in json.loads(page("/api/state", token=token)[1])["machines"] if x["name"] == ON)
+        seen += [e["mb"] for e in m["eaters"] if e["name"].startswith("python") and e["n"] > 10]
+    p.kill()
+    there("sudo pkill -u bleet-jobs python3")
+    check("memory", seen and 150 < seen[-1] < 400, f"about 200 MB are in use, the page showed {seen} MB")
+
+
+def missing_user():
+    """A machine whose user for jobs is not there takes none, and says why."""
+    conf = "~/.config/bleet/bleet.json"
+    try:
+        there(f"cp {conf} /var/tmp/bleet.json.saved; python3 - <<'E'\nimport json,os\np=os.path.expanduser('{conf}')\nc=json.load(open(p)); c['jobs_user']='nobody-such'\njson.dump(c,open(p,'w'))\nE\n{CTL} restart bleet")
+        time.sleep(4)
+        p = run(folder(), "--", "echo DID")
+        check("missing-user", p.returncode == 125 and "is not set up" in p.stderr and not p.stdout, f"code {p.returncode}, {p.stdout!r}: {p.stderr[-160:]}")
+    finally:
+        there(f"cp /var/tmp/bleet.json.saved {conf}; {CTL} restart bleet")
+        time.sleep(3)
+
+
+def again_output():
+    """The output of a run that was lost is not mixed with the one that counts."""
+    p = subprocess.Popen(["bleet", "run", "--cores", "1", "--memory", "256m", "--again", "--", "echo from $$; for i in 1 2 3 4 5 6; do echo $i; sleep 0.5; done"], cwd=folder(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    time.sleep(1.6)
+    there("sudo pkill -9 -f '[b]leet __keep'")
+    subprocess.run(["sudo", "pkill", "-9", "-f", "[b]leet __keep"])
+    out, err = p.communicate(timeout=200)
+    check("again-output", p.returncode == 0 and out.count("from") == 1 and out.split("\n")[1:7] == list("123456") and "starting over" in err, f"code {p.returncode}: {out!r}: {err[-160:]}")
+
+
+def restarts():
+    """The agent starts again at every moment around the end of a job, which then still ends as it did."""
+    wrong = []
+    for i in range(24):
+        p = subprocess.Popen([*RUN, "--", "sleep 0.5; echo out; exit 7"], cwd=folder(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        time.sleep(0.42 + i * 0.012)
+        there(f"{CTL} restart bleet")
+        out, err = p.communicate(timeout=60)
+        if (p.returncode, out) != (7, "out\n"):
+            wrong.append((i, p.returncode, out, err[-120:]))
+        # systemd gives up on a service that starts too often.
+        there(f"{CTL} reset-failed bleet")
+    check("restarts", not wrong, f"{len(wrong)} of 24: {wrong[:3]}")
+
+
 def as_whom():
     """Jobs never run as root or as the machine's owner."""
     conf = "~/.config/bleet/bleet.json"
@@ -438,7 +514,7 @@ def power_once():
     power((1,))
 
 
-CASES = {f.__name__.replace("_", "-"): f for f in (secret, ignored, fake, steal, inject, profile, again, names, closing, lost_output, full, changing, unreadable, nonblocking, looking, no_way, clock, number, cut_result, as_whom, power, power_once)}
+CASES = {f.__name__.replace("_", "-"): f for f in (secret, ignored, fake, steal, inject, profile, again, names, closing, lost_output, full, changing, unreadable, nonblocking, looking, no_way, clock, number, cut_result, as_whom, page_key, memory, missing_user, again_output, restarts, power, power_once)}
 for name in sys.argv[2:] or [n for n in CASES if not n.startswith("power")]:
     try:
         CASES[name]()

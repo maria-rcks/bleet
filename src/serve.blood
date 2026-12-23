@@ -86,6 +86,8 @@ pub struct Conn {
     kept: Vec<bleet.wire.Message>,
     /// To a helper: the way for open files.
     aside: i32,
+    /// Somebody who only looks at the job in `job`.
+    looks: bool,
 }
 
 pub struct Peer { pub state: Option<bleet.talk.State>, pub heard: u64, pub since: i64, pub clock_off_s: i64, conn: u64, dial_at: u64, pub runs: bleet.runs.Held }
@@ -268,7 +270,7 @@ fn Serve.add(mut s: Serve, move w: bleet.wire.Wire, role: Role) -> u64 needs { s
     let gen = if slot < s.conns.len() { s.conns[slot].gen + 1 } else { 1 }
     let watching = w.interest(false)
     let _ = try std.sys.Poll.register(mut s.poller, w.fd, std.sys.Token { raw: token(slot, gen) }, watching)
-    let c = Conn { w, gen, watching, role, pair: NONE, pair_gen: 0, ask: .None, asked: 0, told: false, job: "", attached: false, log_at: 0, ended: false, runs_told: 0, kept: [], aside: -1 }
+    let c = Conn { w, gen, watching, role, pair: NONE, pair_gen: 0, ask: .None, asked: 0, told: false, job: "", attached: false, log_at: 0, ended: false, runs_told: 0, kept: [], aside: -1, looks: false }
     if slot < s.conns.len() { s.conns[slot] = c } else { s.conns.push(c) }
     slot
 }
@@ -297,7 +299,8 @@ fn Serve.drop_conn(mut s: Serve, i: u64) needs { std.sys.Host, bleet.sys.C, mutu
     s.conns[i].attached = false
     s.conns[i].kept = []
     s.conns[i].pair = NONE
-    let id = s.conns[i].job.clone()
+    // Somebody who only looked leaves nothing behind.
+    let id = if s.conns[i].looks { "" } else { s.conns[i].job.clone() }
     s.conns[i].job = ""
     match s.conns[i].role {
         .Peer { p } => { s.peers[p].conn = NONE; s.peers[p].dial_at = s.now + REDIAL_MS },
