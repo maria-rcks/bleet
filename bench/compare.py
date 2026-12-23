@@ -208,6 +208,9 @@ def echo(cmd, cwd):
             if i >= 10:
                 took.append(time.perf_counter() - start)
             time.sleep(0.02)
+        p.stdin.close()
+        if p.wait(20):
+            raise Wrong(f"{cmd}: exit {p.returncode}")
         return statistics.median(took)
     finally:
         p.kill(), p.wait()
