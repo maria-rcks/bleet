@@ -39,6 +39,10 @@ pub fn dial(circle: mutual.Circle, address: str, name: str, now: u64) -> Wire ne
     let a = std.sys.SocketAddr.parse(address) catch { _ => fail bleet.sys.Trouble { why: "$address is not an address" } }
     let started = std.sys.Net.connect_start(a) catch { std.sys.IoError { kind, .. } => fail bleet.sys.Trouble { why: "${kind.message()}" } }
     let fd = match move started { std.os.TcpConnectStart.Connected { fd } => std.os.into_raw(move fd), std.os.TcpConnectStart.InProgress { fd } => std.os.into_raw(move fd) }
+    // Without this a small message waits until the one before it was acknowledged, for up to 200 ms.
+    // IPPROTO_TCP, TCP_NODELAY
+    let on: [u8; 4] = [1, 0, 0, 0]
+    let _ = bleet.sys.C.setsockopt(fd, 6, 1, on, 4)
     let w = blank(fd, .Dialing, now)
     w.want = name.clone()
     w.tls = circle.session(false)

@@ -34,6 +34,7 @@ pub shareable extern service C {
     @target(os: "macos") fn mac_cores(host: u32, flavor: i32, mut cores: u32, mut at: u64, mut words: u32) -> i32 = "host_processor_info";
     @target(os: "macos") fn mac_copy(from: u64, @ptr mut out: [u8], n: u64) = "bcopy";
     @target(os: "macos") fn mac_unmap(at: u64, n: u64) -> i32 = "munmap";
+    fn setsockopt(fd: i32, level: i32, name: i32, @ptr value: [u8], len: u32) -> i32 = "setsockopt";
     fn flock(fd: i32, how: i32) -> i32 = "flock";
     fn socketpair(family: i32, kind: i32, protocol: i32, mut fds: std.sys.PipePair) -> i32 = "socketpair";
     fn waitpid(pid: i32, mut status: i32, flags: i32) -> i32 = "waitpid";
