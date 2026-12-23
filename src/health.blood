@@ -1,5 +1,5 @@
 /// Whether a machine is fit for use, in the words of `bloodos`, which runs some of them. It decides,
-/// and we only show it. What it says is described in btools, `os/BOUNDARY.md`.
+/// and we only show it. What it says is described in https://github.com/maria-rcks/bos, `BOUNDARY.md`.
 namespace bleet.health
 
 /// What travels between machines: numbers, and phrases from the list below. `drift` and `events` name

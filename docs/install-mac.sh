@@ -34,6 +34,8 @@ cat > "$plist" <<E
 </dict></plist>
 E
 launchctl bootout "gui/$(id -u)/$label" 2>/dev/null || true
+# The old one can take a moment to end, and until then its place is taken.
+for i in 1 2 3 4 5 6 7 8 9 10; do launchctl print "gui/$(id -u)/$label" >/dev/null 2>&1 || break; sleep 1; done
 launchctl bootstrap "gui/$(id -u)" "$plist"
 sleep 2
 launchctl print "gui/$(id -u)/$label" | grep -E "state =|pid =|last exit code"

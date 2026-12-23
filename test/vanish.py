@@ -10,7 +10,9 @@ import json, os, random, socket, struct, subprocess, sys, threading, time
 
 host, port = sys.argv[1].rsplit(":", 1)
 seconds = float(sys.argv[2]) if len(sys.argv) > 2 else 120
-key = open(os.path.expanduser(sys.argv[3] if len(sys.argv) > 3 else "~/.config/bleet/page-key")).read().strip()
+keyfile = os.path.expanduser(sys.argv[3] if len(sys.argv) > 3 else "~/.config/bleet/page-key")
+# A device in `trusted` needs no key, and may have none.
+key = open(keyfile).read().strip() if os.path.exists(keyfile) else ""
 count, stop = {}, time.time() + seconds
 
 
@@ -43,7 +45,7 @@ def whole(data):
     return got
 
 
-token = json.loads(whole(ask("/api/sign-in", body=json.dumps({"key": key}))).split(b"\r\n\r\n", 1)[1])["token"]
+token = json.loads(whole(ask("/api/sign-in", body=json.dumps({"key": key}))).split(b"\r\n\r\n", 1)[1])["token"] if key else ""
 
 
 def reset(s):
