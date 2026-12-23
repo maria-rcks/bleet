@@ -1,8 +1,5 @@
 # bleet
 
-> [!WARNING]
-> Many faults were repaired on December 23, and nobody but the one who repaired them has looked since. [STATUS.md](STATUS.md#known-faults) lists them.
-
 One binary, `bleet`, on every machine. It runs heavy commands on other machines, and shows how every machine is doing. Written in Blood 0.0.20.
 
 - **Agent**, `bleet serve`: measures its machine, takes jobs within limits, tells the others, serves the page.

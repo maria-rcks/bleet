@@ -5,12 +5,9 @@
 
 One command to run a job on another of your machines, and one page that shows them all.
 
-> [!WARNING]
-> Being repaired: don't use it for real work yet. After a power cut, `--back` can empty your own files, and other users of a job machine can fake a job's result. [STATUS.md](STATUS.md#known-faults) lists the known faults.
-
 ## Use it
 
-Written in [Blood](https://blood-lang.org). Early work: do not rely on it. [DESIGN.md](DESIGN.md) says how it works, [STATUS.md](STATUS.md) what is done and tested.
+Written in [Blood](https://blood-lang.org). Early work: do not rely on it. All jobs on a machine share one user, so send only jobs there that may trust each other. [DESIGN.md](DESIGN.md) says how it works, [STATUS.md](STATUS.md) what is done and tested.
 
 ```console
 $ bleet run --cores 8 --memory 16g --name "release build" --back dist -- make release

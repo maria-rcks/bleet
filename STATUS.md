@@ -1,6 +1,6 @@
 # Status
 
-December 23, 2026. The agent, `run`, `ps`, `logs`, `stop`, the page with outages, agents' runs, full disks and logins, and boat VMs work on Linux. The agent and its page run on one Mac. No machine that matters takes jobs, and none should until the faults below are gone.
+December 23, 2026. The agent, `run`, `ps`, `logs`, `stop`, the page with outages, agents' runs, full disks and logins, and boat VMs work on Linux. The agent and its page run on one Mac. No machine that matters takes jobs yet.
 
 ## Known faults
 
@@ -33,7 +33,7 @@ Somebody else went through 793257e and made twenty faults happen on machines of 
 
 The names are cases of `test/faults.py`. Each was seen to fail on a build that has the fault. Nine more old mistakes were put back one at a time, and the tests found every one.
 
-On December 23 they looked again, at 8abcfb7, and found these repairs to hold. They found one more fault, repaired since: the agent never collected the process that brings a signal to a job, so each interrupted job left a dead one behind (`test/safety.py`).
+On December 23 they looked again. For 3fea75f they say that the eight they had called urgent are gone, and so is the one with `.env`, most of them after new attacks of their own. For the rest they ran the tests named above, at 8abcfb7. They had found one more on the way there: the agent never collected the process that brings a signal to a job, so each interrupted job left a dead one behind (`test/safety.py`).
 
 Found and repaired on the way: a caller could wait for ever for results that went into its old, broken connection (`no-way`).
 
