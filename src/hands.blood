@@ -25,7 +25,8 @@ const BLOCK: u64 = 1 << 20
 const BACKLOG: u64 = 4 << 20
 
 priv struct Hands {
-    w: bleet.wire.Wire, base: str, at: str, lock: i32, memory: bleet.files.Memory,
+    /// `new`: nothing was in its folder when it took it.
+    w: bleet.wire.Wire, base: str, at: str, new: bool, lock: i32, memory: bleet.files.Memory,
     recv: Option<bleet.files.Receiver>, send: Option<bleet.files.Sender>, back: Vec<bleet.files.Item>,
     /// What a login gives this user, `PATH` above all.
     login: Vec<str>,
@@ -37,7 +38,7 @@ pub fn run() -> u8 needs { std.sys.Host, bleet.sys.C, mutual.Native } {
     std.sys.Process.ignore_sigpipe()
     let base = "${bleet.config.home()}/bleet-work"
     let _ = try std.sys.Fs.make_dir_all(base)
-    let h = Hands { w: bleet.wire.plain(0, "agent", now()), base, at: "", lock: -1, memory: bleet.files.Memory.new(), recv: .None, send: .None, back: [], login: [] }
+    let h = Hands { w: bleet.wire.plain(0, "agent", now()), base, at: "", new: false, lock: -1, memory: bleet.files.Memory.new(), recv: .None, send: .None, back: [], login: [] }
     let poller = std.sys.Poll.open() catch { _ => return 1 }
     let watching = std.sys.Interest.of(.Readable)
     if (try std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 0 }, watching)) is .Err(_) { return 1 }
@@ -121,6 +122,7 @@ priv fn Hands.rest(mut h: Hands) needs { bleet.sys.C, mutual.Native } {
 
 /// Takes a folder for itself. False when somebody has it.
 priv fn Hands.take(mut h: Hands, at: str) -> bool needs { std.sys.Fs, bleet.sys.C } {
+    let new = bleet.sys.look(at) is .None
     if (try std.sys.Fs.make_dir_all("$at/files")) is .Err(_) { return false }
     let fd = bleet.sys.C.open(bleet.sys.cpath("$at/lock"), std.os.O_WRONLY | std.os.O_CREAT | std.os.O_CLOEXEC, 0o600) ?? -1
     if fd < 0 { return false }
@@ -128,6 +130,7 @@ priv fn Hands.take(mut h: Hands, at: str) -> bool needs { std.sys.Fs, bleet.sys.
     if bleet.sys.C.flock(fd, 6) != 0 { let _ = bleet.sys.C.close(fd); return false }
     h.lock = fd
     h.at = at.clone()
+    h.new = new
     h.memory = bleet.files.Memory.load("$at/index")
     true
 }
@@ -182,7 +185,8 @@ priv fn Hands.store(mut h: Hands, plain: [u8]) needs { std.sys.Host, bleet.sys.C
 /// Everything is here: what does not belong goes.
 priv fn Hands.tidy(mut h: Hands, items: Vec<bleet.files.Item>) needs { std.sys.Host, bleet.sys.C, mutual.Native } {
     let root = "${h.at}/files"
-    bleet.files.settle(root, items, mut h.memory)
+    if !h.new { bleet.files.settle(root, items, mut h.memory) }
+    h.new = false
     h.memory.save("${h.at}/index")
     h.w.send_json(bleet.talk.READY, Place { at: root })
 }

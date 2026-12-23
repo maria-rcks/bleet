@@ -385,12 +385,14 @@ pub fn Sender.read(mut s: Sender, max: u64, mut out: std.bytes.Bytes) needs { bl
 pub struct Receiver {
     pub root: str, pub items: Vec<Item>, pub want: Vec<u32>,
     priv next: u64, priv fd: i32, priv left: u64, priv hash: std.hash.Blake3, pub got: u64, pub total: u64,
+    /// Folders that are there and plain, so that the way to their other files is clear.
+    priv ready: Set<str>,
 }
 
 pub fn Receiver.new(root: str, items: Vec<Item>, want: Vec<u32>) -> Receiver {
     let total: u64 = 0
     for w in want { total += items[w.to_u64()].size }
-    Receiver { root: root.clone(), items: items.clone(), want: want.clone(), next: 0, fd: -1, left: 0, hash: std.hash.Blake3.new(), got: 0, total }
+    Receiver { root: root.clone(), items: items.clone(), want: want.clone(), next: 0, fd: -1, left: 0, hash: std.hash.Blake3.new(), got: 0, total, ready: Set.new() }
 }
 
 pub fn Receiver.close(mut r: Receiver) needs { bleet.sys.C } { if r.fd >= 0 { let _ = bleet.sys.C.close(r.fd); r.fd = -1 } }
@@ -417,13 +419,29 @@ priv fn Receiver.begin(mut r: Receiver, mut memory: Memory) needs { std.sys.Fs, 
     let i = r.want[r.next].to_u64()
     let it = r.items[i].clone()
     r.next += 1
-    clear_way(r.root, it.path) catch { std.sys.IoError { .. } => fail bleet.sys.Trouble { why: "cannot make a folder; the disk may be full" } }
+    let end = it.path.len()
+    while end > 0 && std.bytes.of_str(it.path)[end - 1] != '/' { end -= 1 }
+    let dir = it.path[0..end].clone()
+    if !r.ready.contains(dir) {
+        clear_way(r.root, it.path) catch { std.sys.IoError { .. } => fail bleet.sys.Trouble { why: "cannot make a folder; the disk may be full" } }
+        r.ready.insert(dir)
+    }
+    let whole = bleet.sys.cpath("${r.root}/${it.path}")
     if it.kind == .Link {
-        if bleet.sys.C.symlink(bleet.sys.cpath(it.link), bleet.sys.cpath("${r.root}/${it.path}")) != 0 { fail bleet.sys.Trouble { why: "cannot make a link" } }
+        if bleet.sys.C.symlink(bleet.sys.cpath(it.link), whole) != 0 {
+            clear_way(r.root, it.path) catch { std.sys.IoError { .. } => fail bleet.sys.Trouble { why: "cannot make a link" } }
+            if bleet.sys.C.symlink(bleet.sys.cpath(it.link), whole) != 0 { fail bleet.sys.Trouble { why: "cannot make a link" } }
+        }
         return
     }
     let mode: u32 = if it.kind == .Program { 0o755 } else { 0o644 }
-    r.fd = bleet.sys.C.open(bleet.sys.cpath("${r.root}/${it.path}"), std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, mode) catch { _ => fail bleet.sys.Trouble { why: "cannot write a file; the disk may be full" } }
+    // Never into something that is there: it could be a link that leads outside.
+    let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC
+    r.fd = bleet.sys.C.open(whole, flags, mode) catch { _ => -1 }
+    if r.fd < 0 {
+        clear_way(r.root, it.path) catch { std.sys.IoError { .. } => fail bleet.sys.Trouble { why: "cannot make a folder; the disk may be full" } }
+        r.fd = bleet.sys.C.open(whole, flags, mode) catch { _ => fail bleet.sys.Trouble { why: "cannot write a file; the disk may be full" } }
+    }
     let _ = bleet.sys.C.fchmod(r.fd, mode)
     r.left = it.size
     r.hash = std.hash.Blake3.new()
