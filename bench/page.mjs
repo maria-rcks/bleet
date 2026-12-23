@@ -10,13 +10,15 @@ let v;
 for (let i = 0; i < 100 && !v; i++) { await nap(100); v = await fetch(`http://127.0.0.1:${port}/json/version`).then(r => r.json()).catch(() => 0); }
 const ws = new WebSocket(v.webSocketDebuggerUrl);
 await new Promise(r => ws.onopen = r);
-let n = 0, bytes = 0, last = Date.now();
+let n = 0, last = Date.now();
+// Bytes of each request: what came so far, and the browser's own sum once it is through.
+let sizes = new Map();
 const want = new Map();
 ws.onmessage = e => {
   const m = JSON.parse(e.data);
   if (m.id) return want.get(m.id)(m.result ?? m.error);
-  if (m.method === "Network.dataReceived") { bytes += m.params.encodedDataLength; last = Date.now(); }
-  if (m.method === "Network.responseReceived") { bytes += m.params.response.headersText?.length ?? 0; last = Date.now(); }
+  if (m.method === "Network.dataReceived") { sizes.set(m.params.requestId, (sizes.get(m.params.requestId) ?? 0) + (m.params.encodedDataLength || m.params.dataLength)); last = Date.now(); }
+  if (m.method === "Network.loadingFinished") { sizes.set(m.params.requestId, m.params.encodedDataLength); last = Date.now(); }
 };
 const send = (method, params = {}, sessionId) => new Promise(r => { want.set(++n, r); ws.send(JSON.stringify({ id: n, method, params, sessionId })); });
 const { targetId } = await send("Target.createTarget", { url: "about:blank" });
@@ -34,7 +36,7 @@ if (before) {
 await send("Network.enable", {}, sessionId);
 await send("Network.clearBrowserCache", {}, sessionId);
 await send("Network.setCacheDisabled", { cacheDisabled: true }, sessionId);
-bytes = 0;
+sizes = new Map();
 const start = performance.now();
 await send("Page.navigate", { url }, sessionId);
 let seconds = 0;
@@ -47,7 +49,7 @@ while (!seconds && performance.now() - start < 45000) {
 const limit = Date.now() + 6000;
 while (Date.now() - last < 3000 && Date.now() < limit) await nap(100);
 const text = seconds ? "" : (await send("Runtime.evaluate", { expression: "document.body?.innerText.slice(0, 200)", returnByValue: true }, sessionId)).result?.value;
-console.log(JSON.stringify({ seconds, kb: bytes / 1000, text }));
+console.log(JSON.stringify({ seconds, kb: [...sizes.values()].reduce((a, b) => a + b, 0) / 1000, text }));
 chrome.kill();
 await new Promise(r => chrome.on("exit", r));
 rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
