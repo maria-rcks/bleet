@@ -31,6 +31,7 @@ Four VMs in different places, 6 to 22 ms apart, on a private WireGuard network t
 - **T3 threads**. Agents are counted by program name only, and no VM ran one, so that list has only been seen empty.
 - **macOS**. The code compiles to LLVM IR for it. It is neither linked nor run, and the agent cannot measure a Mac yet, because it reads `/proc`.
 - **What fills a disk**, logins about to expire, and telling the owner that a machine is down when no page is open. `run` and `ps` do say it.
+- **System health from bloodos**: `bloodos status --json`, on machines that have it. It says whether the machine is fit for use (home, SSH, network, T3 Code), and about updates and backups. bleet keeps judging reachability, load, memory and disk. No command there means unknown, not unhealthy. The page shows its known problem phrases, and of `drift` and `events` only how many and how old, because they can name files. Waits for its field description.
 - Blood has no audited cryptography.
 
 ## Good to know
