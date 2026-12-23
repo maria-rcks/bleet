@@ -5,7 +5,7 @@ namespace bleet.keeper
 /// What the agent leaves in a job's folder for its keeper, and for itself after a restart.
 @derive(std.Json)
 pub struct Spec {
-    pub id: str, pub from: str, pub argv: Vec<str>, pub cwd: str, pub env: Vec<str>, pub group: str, pub stdin: bool = false, pub back: bool = false,
+    pub id: str, pub from: str, pub argv: Vec<str>, pub cwd: str, pub env: Vec<str>, pub group: str, pub stdin: bool = false, pub back: bool = false, pub paths: Vec<str> = [],
     pub cores: u64, pub memory_mb: u64, pub what: str, pub line: str, pub place: str, pub work: str, pub boot: str,
     /// The user it runs as, and the folder it has.
     pub user: str, pub at: str = "",
@@ -27,7 +27,14 @@ const BELL: u64 = 9
 const PATIENT: u64 = 200
 
 @derive(std.Json)
-pub struct Note { pub code: u64, pub signal: u64, pub cut: bool = false }
+pub struct Note {
+    pub code: u64, pub signal: u64, pub cut: bool = false,
+    /// How long the log was then. After a power cut it can be shorter.
+    pub log: u64 = 0,
+}
+
+/// Whether all of the job's output is there.
+pub fn is_whole(dir: str, n: Note) -> bool needs { bleet.sys.C } { n.log == 0 || bleet.sys.look("$dir/log") is .Some(st) && st.len >= n.log }
 
 pub fn read_note(dir: str) -> Option<Note> needs { std.sys.Fs } {
     let t = bleet.sys.text("$dir/end").trim().clone()
@@ -66,8 +73,11 @@ pub fn keep(dir: str) -> u8 needs { std.sys.Host, bleet.sys.C } {
     let _ = try bleet.sys.write_all(end, blank)
     let log = bleet.sys.C.open(bleet.sys.cpath("$dir/log"), flags, 0o600) catch { _ => return 125 }
     let note = watch(dir, spec, log)
+    note.log = bleet.sys.size_of(log)
     let text = std.json.encode(note)
     let _ = try bleet.sys.C.pwrite(end, text, 0)
+    // The agent has seen it already. From here on a power cut takes nothing away.
+    let _ = bleet.sys.C.fsync(log)
     let _ = bleet.sys.C.fsync(end)
     0
 }

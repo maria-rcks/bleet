@@ -258,6 +258,8 @@ def changing():
 def reboot():
     was = there("cat /proc/sys/kernel/random/boot_id")
     subprocess.run(["ssh", "-T", "worker", "nohup sudo sh -c 'echo b > /proc/sysrq-trigger' > /dev/null 2>&1 &"], capture_output=True, timeout=20)
+    # A shared connection to it would hang.
+    subprocess.run(["ssh", "-O", "exit", "worker"], capture_output=True)
     time.sleep(8)
     for _ in range(60):
         try:
@@ -271,9 +273,9 @@ def reboot():
     return False
 
 
-def power():
+def power(rests=(1, 40)):
     """The machine loses its power right after a job ended, or after its results have rested a while."""
-    for rest in (1, 40):
+    for rest in rests:
         files = {f"source{i}.txt": "".join(f"{k}\n" for k in range(i * 1000)) for i in range(1, 6)}
         d = folder(**files)
         abandoned(d, "--back", ".", "--", "sleep 2; head -c 3000000 /dev/urandom > result.bin; sha256sum < result.bin > result.sum")
@@ -288,8 +290,12 @@ def power():
         check(f"power-{rest}", whole and (p.returncode == 0 and got or p.returncode != 0 and not os.path.exists(d + "/result.bin")), f"own files whole: {whole}, results whole: {got}, code {p.returncode}: {p.stderr[-250:]}")
 
 
-CASES = {f.__name__.replace("_", "-"): f for f in (secret, ignored, fake, steal, inject, profile, again, names, lost_output, full, changing, power)}
-for name in sys.argv[2:] or [n for n in CASES if n != "power"]:
+def power_once():
+    power((1,))
+
+
+CASES = {f.__name__.replace("_", "-"): f for f in (secret, ignored, fake, steal, inject, profile, again, names, lost_output, full, changing, power, power_once)}
+for name in sys.argv[2:] or [n for n in CASES if not n.startswith("power")]:
     try:
         CASES[name]()
     except (subprocess.SubprocessError, OSError, ValueError) as e:

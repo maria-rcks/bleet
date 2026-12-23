@@ -227,13 +227,21 @@ pub fn Memory.note(mut m: Memory, path: str, st: std.sys.Stat, hash: [u8; 32]) {
 }
 
 pub fn Memory.drop(mut m: Memory, path: str) { if m.of.remove(path) is .Some(_) { m.changed = true } }
+/// What was noted for `path`, whatever it looks like by now.
+pub fn Memory.was(m: Memory, path: str) -> Option<[u8; 32]> { if m.of.get_view(path) is .Some(k) { .Some(k.hash) } else { .None } }
 pub fn Memory.paths(m: Memory) -> Vec<str> { m.of.keys() }
+
+/// The first line of a memory. After a power cut files can be other than they look, so it counts only until the
+/// machine starts again.
+priv fn heading() -> str needs { std.sys.Fs } { "bleet 2 ${bleet.sys.boot_id()}\n" }
 
 /// Reads what `save` wrote. A damaged file is an empty memory: it only saves work.
 pub fn Memory.load(path: str) -> Memory needs { std.sys.Fs } {
     let m = Memory.new()
     let raw = std.sys.Fs.read(path) catch { _ => return m }
-    let r = std.bytes.Reader.new(raw)
+    let first = std.bytes.of_str(heading()).clone()
+    if raw.len() < first.len() || raw.view_of()[0..first.len()] != first.view_of() { return m }
+    let r = std.bytes.Reader.new(raw.view_of()[first.len()..raw.len()])
     loop {
         let .Some(size) = r.u64_le() else { break }
         let .Some(mtime) = r.u64_le() else { break }
@@ -251,6 +259,7 @@ pub fn Memory.load(path: str) -> Memory needs { std.sys.Fs } {
 
 pub fn Memory.save(mut m: Memory, path: str) needs { std.sys.Fs } {
     let b = std.bytes.Bytes.new()
+    b.push_str(heading())
     m.of.for_each({ k, v =>
         b.push_u64_le(v.size)
         b.push_u64_le(v.mtime)
@@ -419,12 +428,14 @@ pub struct Receiver {
     priv next: u64, priv fd: i32, priv left: u64, priv hash: std.hash.Blake3, pub got: u64, pub total: u64,
     /// Folders that are there and plain, so that the way to their other files is clear.
     priv ready: Set<str>,
+    /// Files that are not what the list said: they changed while they were sent.
+    pub wrong: Vec<str>,
 }
 
 pub fn Receiver.new(root: str, items: Vec<Item>, want: Vec<u32>) -> Receiver {
     let total: u64 = 0
     for w in want { total += items[w.to_u64()].size }
-    Receiver { root: root.clone(), items: items.clone(), want: want.clone(), next: 0, fd: -1, left: 0, hash: std.hash.Blake3.new(), got: 0, total, ready: Set.new() }
+    Receiver { root: root.clone(), items: items.clone(), want: want.clone(), next: 0, fd: -1, left: 0, hash: std.hash.Blake3.new(), got: 0, total, ready: Set.new(), wrong: [] }
 }
 
 pub fn Receiver.close(mut r: Receiver) needs { bleet.sys.C } { if r.fd >= 0 { let _ = bleet.sys.C.close(r.fd); r.fd = -1 } }
@@ -483,7 +494,9 @@ priv fn Receiver.begin(mut r: Receiver, mut memory: Memory) needs { std.sys.Fs, 
 priv fn Receiver.finish(mut r: Receiver, mut memory: Memory) needs { bleet.sys.C } {
     r.close()
     let it = r.items[r.want[r.next - 1].to_u64()]
-    if bleet.sys.look("${r.root}/${it.path}") is .Some(st) { memory.note(it.path, st, r.hash.finish()) }
+    let hash = r.hash.finish()
+    if hash != it.hash { r.wrong.push(it.path.clone()) }
+    if bleet.sys.look("${r.root}/${it.path}") is .Some(st) { memory.note(it.path, st, hash) }
 }
 
 /// Whether the file at `it.path` already is `it`.

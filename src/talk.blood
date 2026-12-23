@@ -21,6 +21,8 @@ pub const WANT: u8 = 6
 /// The same list as `FILES`, with the contents of all of them right behind it: for a folder that the other
 /// machine has never seen, nobody has to ask which ones it lacks.
 pub const ALL_FILES: u8 = 43
+/// To a helper: the job has ended, and its results have to be stored for good.
+pub const SEAL: u8 = 44
 /// Asks for every machine's state, and carries the answer.
 pub const ALL: u8 = 7
 // To the machine that runs the job.
@@ -83,6 +85,8 @@ pub struct Take {
     pub stdin: bool = false,
     /// It will ask for files afterwards, so they stay until it has said that they arrived.
     pub back: bool = false,
+    /// Which ones. The machine stores them for good as soon as the job has ended.
+    pub paths: Vec<str> = [],
     /// The folder's path on the machine that asks. Shown only on a click.
     pub place: str = "",
 }
@@ -106,7 +110,14 @@ pub struct Attach { pub id: str, pub at: u64 }
 pub struct Signal { pub id: str, pub number: u64 }
 
 @derive(std.Json)
-pub struct Back { pub id: str, pub paths: Vec<str> }
+pub struct Back {
+    pub id: str, pub paths: Vec<str>,
+    /// The agent's word to its helper: the machine has been up ever since the job ran.
+    pub fresh: bool = false,
+}
+
+/// How a machine begins to say that a file did not arrive as it was announced. It is sent again then.
+pub const CHANGED: str = "it changed while it was sent: "
 
 /// A state without what only machines that may send jobs here get to see: commands, folders, titles,
 /// paths and the names of accounts.
@@ -246,7 +257,7 @@ test "a state from a newer machine is still read" {
 }
 
 test "no two messages have the same number" {
-    let all: Vec<u8> = [STATE, RUNS, PING, DATA, ZDATA, FILES, WANT, ALL, ASK, TAKE, INPUT, INPUT_END, FETCHED, SIGNAL, ATTACH, BACK, STOP, WORK, READY, SWEEP, OFFER, WAIT, NO, STARTED, LOG, END, OK, NOTE, REST, RUN, HELLO, VIA, AFRESH, ALL_FILES, INPUT_AT]
+    let all: Vec<u8> = [STATE, RUNS, PING, DATA, ZDATA, FILES, WANT, ALL, ASK, TAKE, INPUT, INPUT_END, FETCHED, SIGNAL, ATTACH, BACK, STOP, WORK, READY, SWEEP, OFFER, WAIT, NO, STARTED, LOG, END, OK, NOTE, REST, RUN, HELLO, VIA, AFRESH, ALL_FILES, SEAL, INPUT_AT]
     let seen: Set<u8> = Set.new()
     for k in all { assert seen.insert(k) }
 }

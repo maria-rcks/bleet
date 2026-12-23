@@ -311,6 +311,35 @@ pub fn make_last(dir: str, name: str) needs { C } {
     }
 }
 
+/// Waits until these files below `root`, and their names, are on the disk itself. False when it cannot take them.
+pub fn store(root: str, paths: Vec<str>) -> bool needs { C } {
+    let ok = true
+    if paths.len() > 64 && std.os.linux() {
+        // syncfs: one wait for all of them.
+        let fd = C.open(cpath(root), std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { _ => return false }
+        let nr: i64 = match std.os.host_cpu() { .X86_64 => 306, .Aarch64 => 267 }
+        ok = C.linux_call(nr, fd.to_i64(), 0, 0) == 0
+        let _ = C.close(fd)
+        return ok
+    }
+    let folders: Set<str> = Set.new()
+    let all: Vec<str> = []
+    for p in paths { all.push("$root/$p"); let _ = folders.insert((std.path.parent("$root/$p") ?? root).clone()) }
+    let _ = folders.insert(root.clone())
+    folders.for_each({ d => all.push(d.clone()) })
+    for p in all {
+        // A link has nothing of its own to store.
+        if look(p) is .Some(st) && st.kind == .Symlink { continue }
+        let fd = C.open(cpath(p), std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { _ => { ok = false; continue } }
+        if C.fsync(fd) != 0 { ok = false }
+        let _ = C.close(fd)
+    }
+    ok
+}
+
+/// Names this run of the machine. Empty where the system has no such name.
+pub fn boot_id() -> str needs { std.sys.Fs } { text("/proc/sys/kernel/random/boot_id").trim().clone() }
+
 /// Writes a file that only its owner can read, beside `path` first. It does not wait for the disk.
 pub fn replace_private(path: str, data: str) -> bool needs { std.sys.Fs, C } {
     let beside = "$path.new"

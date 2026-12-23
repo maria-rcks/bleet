@@ -79,6 +79,8 @@ priv struct Run {
     list: bleet.files.Listing, net: Net, watcher_fd: i32, struck: u64, last_signal: u64, refused: Vec<str>,
     /// When a connection broke while files were on their way. The machine is asked again for a while.
     lost: u64 = 0,
+    /// When this began, by the clock on the wall.
+    began: i64 = 0,
     /// What came in one breath with the word that the job started.
     early: Vec<bleet.wire.Message>,
     /// The connection broke when the job may just have started. The machine has to say whether it did.
@@ -88,6 +90,7 @@ priv struct Run {
 }
 
 pub fn run(move o: Options) -> u8 needs { std.tasks.Tasks, std.sys.Host, bleet.sys.C, mutual.Native } fails { bleet.sys.Trouble } {
+    let began = std.sys.Clock.wall().ns
     let ways = bleet.door.ways()?
     let cfg = ways.cfg.clone()
     std.sys.Process.ignore_sigpipe()
@@ -104,7 +107,7 @@ pub fn run(move o: Options) -> u8 needs { std.tasks.Tasks, std.sys.Host, bleet.s
     let signals = std.sys.Signals.open([.Int, .Term, .Hup]) catch { _ => fail bleet.sys.Trouble { why: "cannot watch for signals" } }
     defer { let _ = try signals.close() }
     let watcher_fd = if std.sys.Signals.poll_fd(signals) is .Some(fd) { fd.raw_fd() } else { -1 }
-    let r = Run { ways, cfg, o, root: root.clone(), at: if cwd == root { "" } else { cwd[root.len() + 1..cwd.len()].clone() }, folder: folder.clone(), list, net: Net.open()?, watcher_fd, struck: 0, last_signal: 0, refused: [], early: [] }
+    let r = Run { ways, cfg, o, root: root.clone(), at: if cwd == root { "" } else { cwd[root.len() + 1..cwd.len()].clone() }, folder: folder.clone(), list, net: Net.open()?, watcher_fd, struck: 0, last_signal: 0, refused: [], early: [], began }
     let first: Option<Try> = .None
     if early {
         let done = std.sync.WaitFlag.new()
@@ -162,6 +165,12 @@ pub fn run(move o: Options) -> u8 needs { std.tasks.Tasks, std.sys.Host, bleet.s
                 say("lost ${r.cfg.machines[i].name} while sending${if tries < 4 { ", trying again" } else { "" }}")
                 if tries < 4 { std.sys.Clock.sleep(std.time.millis(200)) }
             },
+            .Failed { why } if why.starts_with(bleet.talk.CHANGED) => {
+                w.close()
+                say("${why[bleet.talk.CHANGED.len()..why.len()]} changed while it was sent${if tries < 4 { ", sending it again" } else { "" }}")
+                r.list = scan(root, r.o.with, cache, folder).open()?
+                if r.lost == 0 { r.lost = now() }
+            },
             .Failed { why } => {
                 w.close()
                 let name = r.cfg.machines[i].name.clone()
@@ -201,7 +210,7 @@ priv fn tell_left_out(list: bleet.files.Listing, quiet: bool) needs { std.sys.St
 priv fn Run.take(r: Run, mut w: bleet.wire.Wire) needs { std.sys.Env, std.sys.Clock, bleet.sys.C, mutual.Native } {
     let env: Vec<str> = []
     for name in r.o.env { if name.contains("=") { env.push(name.clone()) } else if std.sys.Env.var(name) is .Some(v) { env.push("$name=$v") } }
-    w.send_json(bleet.talk.TAKE, bleet.talk.Take { argv: r.o.argv.clone(), at: r.at.clone(), env, stdin: r.o.stdin, back: !r.o.back.is_empty(), place: "${r.root}${if r.at.is_empty() { "" } else { "/${r.at}" }}" })
+    w.send_json(bleet.talk.TAKE, bleet.talk.Take { argv: r.o.argv.clone(), at: r.at.clone(), env, stdin: r.o.stdin, back: !r.o.back.is_empty(), paths: r.wanted(), place: "${r.root}${if r.at.is_empty() { "" } else { "/${r.at}" }}" })
     w.flush(now())
 }
 
@@ -666,7 +675,14 @@ priv fn print_records(mut held: std.bytes.Bytes, spool: i32) -> bool needs { ble
 /// Brings results home. Never over a file that changed here meanwhile, and never through a link.
 /// What is needed to fetch the results of a job later, beside the list of what was sent.
 @derive(std.Json)
-priv struct Receipt { on: str, root: str, at: str, back: Vec<str> }
+priv struct Receipt {
+    on: str, root: str, at: str, back: Vec<str>,
+    /// When it began, by this machine's clock, and what stayed here for its name.
+    began: i64 = 0, secrets: Vec<str> = [],
+}
+
+/// Where the results are, seen from the top of the folder.
+priv fn Run.wanted(r: Run) -> Vec<str> { [if p == "." || r.at.is_empty() { p.clone() } else { "${r.at}/$p" } for p in r.o.back] }
 
 priv fn cache_folder() -> str needs { std.sys.Env } { "${std.sys.Env.var("XDG_CACHE_HOME") ?? "${bleet.config.home()}/.cache"}/bleet" }
 
@@ -674,7 +690,7 @@ priv fn Run.note_down(r: Run, cache: str, on: str, id: str) needs { std.sys.Fs, 
     if r.o.back.is_empty() { return }
     let _ = try std.sys.Fs.make_dir_all(cache)
     let _ = try std.sys.Fs.write("$cache/back-$id.list", bleet.files.pack(r.list.items).into_vec())
-    let _ = bleet.sys.replace_private("$cache/back-$id.json", std.json.encode(Receipt { on: on.clone(), root: r.root.clone(), at: r.at.clone(), back: r.o.back.clone() }))
+    let _ = bleet.sys.replace_private("$cache/back-$id.json", std.json.encode(Receipt { on: on.clone(), root: r.root.clone(), at: r.at.clone(), back: r.o.back.clone(), began: r.began, secrets: r.list.secrets.clone() }))
 }
 
 /// `bleet back <job>`: brings home the results of a job whose caller could not wait for them.
@@ -690,7 +706,7 @@ pub fn back(id: str) -> u8 needs { std.sys.Host, bleet.sys.C, mutual.Native } fa
     defer { let _ = try signals.close() }
     let watcher_fd = if std.sys.Signals.poll_fd(signals) is .Some(fd) { fd.raw_fd() } else { -1 }
     let o = Options { cores: 1, memory_mb: 1, on: c.on.clone(), name: "", with: [], back: c.back.clone(), env: [], stdin: false, again: false, quiet: false, argv: [] }
-    let r = Run { ways, cfg, o, root: c.root.clone(), at: c.at.clone(), folder: "", list: bleet.files.Listing { items, secrets: [], odd: 0, bytes: 0 }, net: Net.open()?, watcher_fd, struck: 0, last_signal: 0, refused: [], early: [] }
+    let r = Run { ways, cfg, o, root: c.root.clone(), at: c.at.clone(), folder: "", list: bleet.files.Listing { items, secrets: c.secrets.clone(), odd: 0, bytes: 0 }, net: Net.open()?, watcher_fd, struck: 0, last_signal: 0, refused: [], early: [], began: c.began }
     let i = r.cfg.at(c.on) ?? fail bleet.sys.Trouble { why: "${c.on} is not in the list of machines any more" }
     let w = r.ways.dial(i, now())?
     r.fetch(move w, c.on, id, signals)?
@@ -700,7 +716,7 @@ pub fn back(id: str) -> u8 needs { std.sys.Host, bleet.sys.C, mutual.Native } fa
 /// Brings the results home, across lost connections. They stay where they are until this side has them all
 /// and has said so.
 priv fn Run.fetch(mut r: Run, move w: bleet.wire.Wire, name: str, id: str, signals: std.sys.SignalWatcher) needs { std.sys.Host, bleet.sys.C, mutual.Native } fails { bleet.sys.Trouble } {
-    let paths = [if p == "." { p.clone() } else if r.at.is_empty() { p.clone() } else { "${r.at}/$p" } for p in r.o.back]
+    let paths = r.wanted()
     for p in paths { if p != "." && !bleet.files.is_inside(p) { fail bleet.sys.Trouble { why: "--back $p is not a path inside this folder" } } }
     let sent: Map<str, bleet.files.Item> = Map.new()
     for it in r.list.items { sent.insert(it.path.clone(), it.clone()) }
@@ -731,7 +747,7 @@ priv fn Run.fetch(mut r: Run, move w: bleet.wire.Wire, name: str, id: str, signa
                 let why = if (try std.json.decode_bytes<bleet.talk.Why>(m.body)) is .Ok(y) { y.why } else { "" }
                 refusals += 1
                 // Its helper can be on its way out after a lost connection.
-                if refusals > 8 || why.contains("is gone") { w.close(); drop_staging(staging, mut recv); fail bleet.sys.Trouble { why: "the results could not be fetched: $why" } }
+                if refusals > 8 || why.contains(" gone") { w.close(); drop_staging(staging, mut recv); fail bleet.sys.Trouble { why: "the results could not be fetched: $why" } }
                 again = true
                 break
             }
@@ -797,6 +813,9 @@ priv fn Run.fetch(mut r: Run, move w: bleet.wire.Wire, name: str, id: str, signa
     if move half is .Some(x) { x.close() }
     let n: u64 = 0
     let bad: Vec<str> = []
+    // First all of it has to be on this disk, or a power cut here would leave empty files in place of good ones.
+    if !wanted.is_empty() && !bleet.sys.store(staging, [it.path.clone() for it in wanted if bleet.sys.look("$staging/${it.path}") is .Some(_)]) { w.close(); fail bleet.sys.Trouble { why: "this disk did not take the results. $later" } }
+    let put_here: Vec<str> = []
     for it in wanted {
         // The hash of what arrived has to be the one that was announced.
         if !bleet.files.is_there(staging, it, memory) { bad.push(it.path.clone()); continue }
@@ -805,12 +824,14 @@ priv fn Run.fetch(mut r: Run, move w: bleet.wire.Wire, name: str, id: str, signa
         let to = "${r.root}/${it.path}"
         let up = std.path.parent(to) ?? r.root
         let put = try { std.sys.Fs.make_dir_all(up)?; std.sys.Fs.rename("$staging/${it.path}", to)? }
-        if put is .Ok(_) { n += 1 } else { bad.push(it.path.clone()) }
+        if put is .Ok(_) { n += 1; put_here.push(it.path.clone()) } else { bad.push(it.path.clone()) }
     }
     let _ = try std.sys.Fs.remove_tree(staging)
     if !r.o.quiet && (n > 0 || kept.is_empty()) { say(if n == 1 { "1 file came back" } else { "$n files came back" }) }
-    for p in kept { say("kept your own $p: it changed here, or something is in its way") }
+    for p in kept { say("kept your own $p: it was not sent, or it has changed here, or something is in its way") }
     if !bad.is_empty() { w.close(); fail bleet.sys.Trouble { why: "${bad[0]}${if bad.len() > 1 { " and ${bad.len() - 1} more" } else { "" }} did not arrive as it was, or could not be written here. $later" } }
+    // The machine deletes its copy at the next word.
+    if !put_here.is_empty() && !bleet.sys.store(r.root, put_here) { w.close(); fail bleet.sys.Trouble { why: "this disk did not take the results. $later" } }
     // Now they may go there. Without this word they wait for a day, which harms nobody.
     last_word(mut w, r.cfg, bleet.talk.FETCHED, id, 0)
     for end in ["json", "list"] { let _ = try std.sys.Fs.remove("${cache_folder()}/back-$id.$end") }
@@ -832,8 +853,12 @@ priv fn Run.may_replace(r: Run, it: bleet.files.Item, sent: Map<str, bleet.files
     if mine.hash == it.hash && mine.kind == it.kind { return .Same }
     match sent.get_view(it.path) {
         .Some(was) => if was.hash == mine.hash && was.kind == mine.kind { .Yes } else { .No },
-        // Ignored here and not sent, so asking for it by name is asking for the new one.
-        .None => .Yes,
+        // It was never sent, so the job has not seen it. Asking for it by name is asking for the new one, unless
+        // it stayed here for its name or has changed since.
+        .None => {
+            let named = r.wanted().any({ p => p != "." && (it.path == p || it.path.starts_with("$p/")) })
+            if named && !bleet.files.is_secret(it.path) && !r.list.secrets.contains(it.path) && st.changed.ns < r.began { .Yes } else { .No }
+        },
     }
 }
 

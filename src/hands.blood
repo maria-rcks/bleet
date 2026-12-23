@@ -33,6 +33,10 @@ priv struct Hands {
     /// `new`: nothing was in its folder when it took it.
     w: bleet.wire.Wire, base: str, at: str, new: bool, survey: Option<bleet.files.Survey>, settled: bool, lock: i32, memory: bleet.files.Memory,
     recv: Option<bleet.files.Receiver>, send: Option<bleet.files.Sender>, back: Vec<bleet.files.Item>,
+    /// The job whose results are in `back`.
+    sealed: str,
+    /// Nobody waits for an answer.
+    mute: bool,
 }
 
 priv fn now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
@@ -43,7 +47,7 @@ pub fn run() -> u8 needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.Pro
     bleet.sys.shut_out()
     let base = "${bleet.config.home()}/bleet-work"
     let _ = try std.sys.Fs.make_dir_all(base)
-    let h = Hands { w: bleet.wire.plain(0, "agent", now()), base, at: "", new: false, survey: .None, settled: false, lock: -1, memory: bleet.files.Memory.new(), recv: .None, send: .None, back: [] }
+    let h = Hands { w: bleet.wire.plain(0, "agent", now()), base, at: "", new: false, survey: .None, settled: false, lock: -1, memory: bleet.files.Memory.new(), recv: .None, send: .None, back: [], sealed: "", mute: false }
     let poller = std.sys.Poll.open() catch { _ => return 1 }
     let watching = std.sys.Interest.of(.Readable)
     if (try std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 0 }, watching)) is .Err(_) { return 1 }
@@ -67,7 +71,7 @@ pub fn run() -> u8 needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.Pro
 
 priv fn Hands.refuse(mut h: Hands, why: str) needs { bleet.sys.C, mutual.Native } {
     if h.recv is .Some(_) { let r = std.mem.replace(mut h.recv, .None); if move r is .Some(x) { x.close() } }
-    h.w.send_json(bleet.talk.NO, bleet.talk.Why { why: why.clone() })
+    if !h.mute { h.w.send_json(bleet.talk.NO, bleet.talk.Why { why: why.clone() }) }
 }
 
 priv fn Hands.hear(mut h: Hands, m: bleet.wire.Message) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
@@ -75,7 +79,8 @@ priv fn Hands.hear(mut h: Hands, m: bleet.wire.Message) needs { std.sys.Host, bl
     else if m.kind == bleet.talk.FILES || m.kind == bleet.talk.ALL_FILES { h.expect(m.body, m.kind == bleet.talk.ALL_FILES) }
     else if m.kind == bleet.talk.DATA { h.store(m.body) }
     else if m.kind == bleet.talk.ZDATA { h.unpack(m.body) }
-    else if m.kind == bleet.talk.BACK { h.list(m.body) }
+    else if m.kind == bleet.talk.SEAL { h.mute = true; let _ = h.results(m.body); h.mute = false }
+    else if m.kind == bleet.talk.BACK { if h.results(m.body) { h.w.send(bleet.talk.FILES, bleet.files.pack(h.back)) } }
     else if m.kind == bleet.talk.WANT {
         let want: Vec<u32> = []
         let r = std.bytes.Reader.new(m.body)
@@ -112,6 +117,7 @@ priv fn Hands.rest(mut h: Hands) needs { bleet.sys.C, mutual.Native } {
     h.survey = .None
     h.settled = false
     h.back = []
+    h.sealed = ""
     h.memory = bleet.files.Memory.new()
     h.w.send(bleet.talk.OK, "")
 }
@@ -135,6 +141,8 @@ priv fn Hands.settle(mut h: Hands, body: [u8]) needs { std.sys.Host, bleet.sys.C
     let .Ok(w) = try std.json.decode_bytes<Work>(body) else { h.refuse("a broken request"); return }
     if !h.at.is_empty() { return }
     defer { h.touch() }
+    // Results of an earlier job are nobody's any more once the next one has the folder.
+    defer { if w.at.is_empty() && h.lock >= 0 { for e in std.sys.Fs.list(h.at) ?? [] { if e.name.starts_with("results-") { let _ = try std.sys.Fs.remove("${h.at}/${e.name}") } } } }
     if !w.at.is_empty() {
         // Its last helper may be on its way out, and holds the folder until then.
         let mine = false
@@ -190,6 +198,7 @@ priv fn Hands.store(mut h: Hands, plain: [u8]) needs { std.sys.Host, bleet.sys.C
     if wrote is .Err(e) { r.close(); h.refuse(e.why); return }
     if r.got < r.total { h.recv = .Some(move r); return }
     r.close()
+    if !r.wrong.is_empty() { h.memory.save("${h.at}/index"); h.refuse("${bleet.talk.CHANGED}${r.wrong[0]}"); return }
     h.tidy(r.items)
 }
 
@@ -202,13 +211,53 @@ priv fn Hands.tidy(mut h: Hands, items: Vec<bleet.files.Item>) needs { std.sys.H
     h.w.send_json(bleet.talk.READY, Place { at: root })
 }
 
-/// The files a job changed, or the ones asked for by name.
-priv fn Hands.list(mut h: Hands, body: [u8]) needs { std.sys.Host, bleet.sys.C, mutual.Native } {
-    let .Ok(b) = try std.json.decode_bytes<bleet.talk.Back>(body) else { return }
-    if h.at.is_empty() { h.refuse("it knows no such folder"); return }
+priv const SEALED: str = "bleet results 1\n"
+
+/// Puts a job's results into `back`: the files it changed, by the list that was stored when it ended. Nothing
+/// else ever goes home. False when it has none to give, and has said why.
+///
+/// After a power cut a file can be empty or full of zeros and look like one that the job changed. So the list
+/// and the files are stored for good right after the job, and afterwards only the list says what a result is.
+priv fn Hands.results(mut h: Hands, body: [u8]) -> bool needs { std.sys.Host, bleet.sys.C, mutual.Native } {
+    let .Ok(b) = try std.json.decode_bytes<bleet.talk.Back>(body) else { return false }
+    if h.at.is_empty() { h.refuse("it knows no such folder"); return false }
+    if !bleet.talk.is_job(b.id) { h.refuse("a broken request"); return false }
+    if h.sealed == b.id { return true }
+    let root = "${h.at}/files"
+    let at = "${h.at}/results-${b.id}"
+    let raw = std.sys.Fs.read(at) ?? []
+    let head = SEALED.len() + 32
+    let whole = raw.len() >= head && std.text.from_utf8_lossy(raw.view_of()[0..SEALED.len()]) == SEALED && std.enc.hex_str(std.hash.blake3(raw.view_of()[head..raw.len()])) == std.enc.hex_str(raw.view_of()[SEALED.len()..head])
+    if whole {
+        let .Some(items) = bleet.files.unpack(raw.view_of()[head..raw.len()]) else { h.refuse("the list of its results is damaged, and they are gone"); return false }
+        for it in items {
+            let fresh = bleet.files.Memory.new()
+            let now: Option<bleet.files.Item> = if bleet.sys.look("$root/${it.path}") is .Some(st) { bleet.files.item(root, it.path, st, mut fresh) } else { .None }
+            if !(now is .Some(x) && x.hash == it.hash && x.kind == it.kind) { h.refuse("${it.path} is not what the job made any more, and the result is gone"); return false }
+        }
+        h.back = items
+        h.sealed = b.id.clone()
+        return true
+    }
+    if !b.fresh { h.refuse("the machine went down before it had stored them, and they are gone"); return false }
+    let items = h.changed(b.paths)
+    if !bleet.sys.store(root, [it.path.clone() for it in items]) { h.refuse("its disk did not take them"); return false }
+    let list = bleet.files.pack(items)
+    let out = std.bytes.Bytes.new()
+    out.push_str(SEALED)
+    out.push_bytes(std.hash.blake3(list))
+    out.push_bytes(list)
+    if (try std.sys.Fs.write(at, out.into_vec())) is .Err(_) || !bleet.sys.store(h.at, ["results-${b.id}"]) { h.refuse("its disk did not take them"); return false }
+    h.back = items
+    h.sealed = b.id.clone()
+    true
+}
+
+/// The files below these paths that are not what was sent.
+priv fn Hands.changed(h: Hands, paths: Vec<str>) -> Vec<bleet.files.Item> needs { std.sys.Host, bleet.sys.C } {
     let root = "${h.at}/files"
     let names: Vec<str> = []
-    for p in b.paths {
+    for p in paths {
         if p == "." { for x in bleet.files.walked(root, false) { names.push(x.clone()) }; continue }
         if !bleet.files.is_inside(p) { continue }
         if bleet.sys.look("$root/$p") is .Some(st) { if st.kind == .Dir { for x in bleet.files.walked("$root/$p", true) { names.push("$p/$x") } } else { names.push(p.clone()) } }
@@ -223,8 +272,7 @@ priv fn Hands.list(mut h: Hands, body: [u8]) needs { std.sys.Host, bleet.sys.C, 
         let fresh = bleet.files.Memory.new()
         if bleet.files.item(root, p, st, mut fresh) is .Some(it) { items.push(it) }
     }
-    h.w.send(bleet.talk.FILES, bleet.files.pack(items))
-    h.back = items
+    items
 }
 
 priv fn Hands.push(mut h: Hands) needs { bleet.sys.C, mutual.Native } {

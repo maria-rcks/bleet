@@ -233,6 +233,7 @@ priv fn Serve.hear_take(mut s: Serve, i: u64, body: [u8]) needs { std.sys.Host, 
     s.jobs[j].spec.env = [e.clone() for e in t.env if e.contains("=") && !e.starts_with("=")]
     s.jobs[j].spec.stdin = t.stdin
     s.jobs[j].spec.back = t.back
+    s.jobs[j].spec.paths = t.paths.clone()
     s.jobs[j].spec.line = std.text.join(t.argv, " ")
     s.jobs[j].spec.place = t.place.clone()
     let .Some(h) = s.need_hands(j) else { s.refuse(i, "the user ${s.cfg.jobs_user} is not set up"); return }
@@ -361,7 +362,7 @@ priv fn Serve.hear_back(mut s: Serve, i: u64, m: bleet.wire.Message) needs { std
     s.jobs[j].free_at = std.num.max(s.jobs[j].free_at, s.now + FETCH_MS)
     let .Some(h) = s.need_hands(j) else { return }
     s.join(i, h)
-    s.conns[h].w.send(m.kind, m.body)
+    s.conns[h].w.send_json(m.kind, bleet.talk.Back { id: b.id.clone(), paths: b.paths.clone(), fresh: s.jobs[j].spec.boot == s.boot })
 }
 
 priv fn Serve.hear_signal(mut s: Serve, i: u64, body: [u8]) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
@@ -525,6 +526,7 @@ priv fn Serve.look_after(mut s: Serve, j: u64) needs { std.sys.Host, bleet.sys.C
     if note is .Some(n) {
         end = bleet.talk.End { code: n.code, signal: n.signal, lost: false, why: if s.groups.ran_out(id) { "ran out of the ${bleet.room.size(s.jobs[j].spec.memory_mb)} it asked for" } else { "" }, ..end }
         // Whatever it said itself: an output with a hole in it is no success.
+        if !bleet.keeper.is_whole(dir, n) { end = bleet.talk.End { code: 125, signal: 0, why: "ended with ${n.code}, but the machine lost its power and some of its output with it", ..end } }
         if n.cut { end = bleet.talk.End { code: 125, signal: 0, why: "was stopped: it printed more than 1 GB, or the disk there was full, and some of its output is lost", ..end } }
     }
     if !s.jobs[j].broken.is_empty() { end = bleet.talk.End { code: 125, signal: 0, lost: false, why: s.jobs[j].broken.clone(), ..end } }
@@ -540,6 +542,8 @@ priv fn Serve.look_after(mut s: Serve, j: u64) needs { std.sys.Host, bleet.sys.C
     s.jobs[j].cpu = 0
     s.jobs[j].free_at = s.now + (if s.jobs[j].spec.back { RESULTS_MS } else { FETCH_MS })
     s.changed = true
+    // Whoever wants them may be gone, and the power can go too.
+    if s.jobs[j].spec.back && s.need_hands(j) is .Some(h) { s.conns[h].w.send_json(bleet.talk.SEAL, bleet.talk.Back { id, paths: s.jobs[j].spec.paths.clone(), fresh: s.jobs[j].spec.boot == s.boot }) }
 }
 
 /// Passes on what the job has printed since, and then how it ended. True when there can be more at once.
@@ -578,6 +582,7 @@ fn Serve.adopt(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, s
         let .Ok(spec) = try std.json.decode<bleet.keeper.Spec>(bleet.sys.text("$dir/spec.json")) else { continue }
         let job = Job { spec, stage: .Running, since: s.now, moved: s.now, end: .None, cpu: 0, mb: 0, cpu_us: 0, pid: 0, hands: NONE, free_at: 0, done_wall: s.wall, broken: "", owed: 0 }
         if (try std.json.decode<bleet.talk.End>(bleet.sys.text("$dir/result.json"))) is .Ok(end) {
+            if bleet.keeper.read_note(dir) is .Some(n) && !bleet.keeper.is_whole(dir, n) { end = bleet.talk.End { code: 125, signal: 0, why: "ended with ${n.code}, but the machine lost its power and some of its output with it", ..end } }
             job.end = .Some(end)
             job.stage = .Done
             if bleet.sys.look("$dir/result.json") is .Some(st) { job.done_wall = st.modified.ns }
