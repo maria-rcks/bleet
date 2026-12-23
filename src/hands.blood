@@ -67,7 +67,7 @@ priv fn Hands.refuse(mut h: Hands, why: str) needs { bleet.sys.C, mutual.Native 
 
 priv fn Hands.hear(mut h: Hands, m: bleet.wire.Message) needs { std.sys.Host, bleet.sys.C, mutual.Native } {
     if m.kind == bleet.talk.WORK { h.settle(m.body) }
-    else if m.kind == bleet.talk.FILES { h.expect(m.body) }
+    else if m.kind == bleet.talk.FILES || m.kind == bleet.talk.ALL_FILES { h.expect(m.body, m.kind == bleet.talk.ALL_FILES) }
     else if m.kind == bleet.talk.DATA { h.store(m.body) }
     else if m.kind == bleet.talk.ZDATA { h.unpack(m.body) }
     else if m.kind == bleet.talk.BACK { h.list(m.body) }
@@ -164,18 +164,21 @@ priv fn Hands.settle(mut h: Hands, body: [u8]) needs { std.sys.Host, bleet.sys.C
 }
 
 /// The list of what the folder should hold: finds what is missing and asks for it.
-priv fn Hands.expect(mut h: Hands, body: [u8]) needs { std.sys.Host, bleet.sys.C, mutual.Native } {
+priv fn Hands.expect(mut h: Hands, body: [u8], all: bool) needs { std.sys.Host, bleet.sys.C, mutual.Native } {
     let .Some(items) = bleet.files.unpack(body) else { h.refuse("a broken list of files"); return }
     if h.at.is_empty() || h.recv is .Some(_) { h.refuse("a broken request"); return }
     let root = "${h.at}/files"
     let ready = std.mem.replace(mut h.survey, .None)
     let s = ready ?? bleet.files.survey(root, h.memory)
-    let want = bleet.files.missing(root, items, h.memory, s)
+    // With all of them on their way, all of them are written, whatever is here.
+    let want: Vec<u32> = if all { [k.to_u32() for k in 0..items.len()] } else { bleet.files.missing(root, items, h.memory, s) }
     h.settled = want.is_empty() && bleet.files.is_settled(items, h.memory, s)
     if h.settled { bleet.files.drop_empty(root, s.dirs) }
-    let list = std.bytes.Bytes.new()
-    for k in want { list.push_u32_le(k) }
-    h.w.send(bleet.talk.WANT, list)
+    if !all {
+        let list = std.bytes.Bytes.new()
+        for k in want { list.push_u32_le(k) }
+        h.w.send(bleet.talk.WANT, list)
+    }
     h.recv = .Some(bleet.files.Receiver.new(root, items, want))
     h.store("")
 }

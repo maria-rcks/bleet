@@ -114,7 +114,7 @@ priv fn Serve.hold(mut s: Serve, i: u64, ask: bleet.talk.Ask, r: bleet.room.Room
     }
     s.jobs.push(Job { spec, stage: .Held, since: s.now, moved: s.now, end: .None, cpu: 0, mb: 0, cpu_us: 0, pid: 0, hands: NONE, free_at: 0, done_wall: 0, broken: "", owed: 0 })
     s.conns[i].job = id.clone()
-    s.conns[i].w.send_json(bleet.talk.OFFER, bleet.talk.Offer { id, known, busy: s.others / std.num.max(s.state.cores, 1), cores_free: r.cores_left() / 1000, memory_free_mb: r.memory_left() })
+    s.conns[i].w.send_json(bleet.talk.OFFER, bleet.talk.Offer { all: true, id, known, busy: s.others / std.num.max(s.state.cores, 1), cores_free: r.cores_left() / 1000, memory_free_mb: r.memory_left() })
 }
 
 fn Serve.refuse(mut s: Serve, i: u64, why: str) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
@@ -187,7 +187,7 @@ fn Serve.hear_caller(mut s: Serve, i: u64, m: bleet.wire.Message) needs { std.sy
     let body = m.body.view_of()
     if m.kind == bleet.talk.ASK { s.hear_ask(i, body) }
     else if m.kind == bleet.talk.TAKE { s.hear_take(i, body) }
-    else if m.kind == bleet.talk.FILES || m.kind == bleet.talk.DATA || m.kind == bleet.talk.ZDATA || m.kind == bleet.talk.WANT { s.pass_on(i, m) }
+    else if m.kind == bleet.talk.FILES || m.kind == bleet.talk.ALL_FILES || m.kind == bleet.talk.DATA || m.kind == bleet.talk.ZDATA || m.kind == bleet.talk.WANT { s.pass_on(i, m) }
     else if m.kind == bleet.talk.BACK { s.hear_back(i, m) }
     else if m.kind == bleet.talk.INPUT || m.kind == bleet.talk.INPUT_END { s.hear_input(i, body, m.kind == bleet.talk.INPUT_END) }
     else if m.kind == bleet.talk.FETCHED { s.hear_fetched(i, body) }

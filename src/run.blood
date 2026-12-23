@@ -125,7 +125,7 @@ pub fn run(move o: Options) -> u8 needs { std.tasks.Tasks, std.sys.Host, bleet.s
         let .Some(offer) = t.offer.clone() else { continue }
         let w = t.w
         if !r.o.quiet { say(r.reason(i, offer)) }
-        match r.hand_over(mut w, offer.id, signals) {
+        match r.hand_over(mut w, offer.id, offer.known || !offer.all, signals) {
             .Started | .Unsure => {
                 r.cloud = !offer.boat.is_empty()
                 r.note_down(cache, r.cfg.machines[i].name, offer.id)
@@ -306,9 +306,9 @@ test "a job is called by its program, and a script is a script" {
 priv enum Handed { Started, Unsure, Struck, Failed { why: str } }
 
 /// Sends the folder and starts the command.
-priv fn Run.hand_over(mut r: Run, mut w: bleet.wire.Wire, id: str, signals: std.sys.SignalWatcher) -> Handed needs { std.sys.Host, bleet.sys.C, mutual.Native } {
-    w.send(bleet.talk.FILES, bleet.files.pack(r.list.items))
-    let out: Option<bleet.files.Sender> = .None
+priv fn Run.hand_over(mut r: Run, mut w: bleet.wire.Wire, id: str, known: bool, signals: std.sys.SignalWatcher) -> Handed needs { std.sys.Host, bleet.sys.C, mutual.Native } {
+    w.send(if known { bleet.talk.FILES } else { bleet.talk.ALL_FILES }, bleet.files.pack(r.list.items))
+    let out: Option<bleet.files.Sender> = if known { .None } else { .Some(bleet.files.Sender.new(r.root, r.list.items, [k.to_u32() for k in 0..r.list.items.len()])) }
     let began = now()
     let shown = r.o.quiet
     let result: Handed = loop {

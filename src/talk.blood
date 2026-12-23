@@ -18,6 +18,9 @@ pub const ZDATA: u8 = 4
 /// A list of files, and which of them the other side wants.
 pub const FILES: u8 = 5
 pub const WANT: u8 = 6
+/// The same list as `FILES`, with the contents of all of them right behind it: for a folder that the other
+/// machine has never seen, nobody has to ask which ones it lacks.
+pub const ALL_FILES: u8 = 43
 /// Asks for every machine's state, and carries the answer.
 pub const ALL: u8 = 7
 // To the machine that runs the job.
@@ -89,6 +92,8 @@ pub struct Offer {
     pub boat: str = "", pub starts_s: u64 = 0, pub cost: u64 = 0,
 }
 
+    /// It understands `ALL_FILES`.
+    pub all: bool = false,
 @derive(std.Json)
 pub struct Why { pub why: str }
 
@@ -239,7 +244,7 @@ test "a state from a newer machine is still read" {
 }
 
 test "no two messages have the same number" {
-    let all: Vec<u8> = [STATE, RUNS, PING, DATA, ZDATA, FILES, WANT, ALL, ASK, TAKE, INPUT, INPUT_END, FETCHED, SIGNAL, ATTACH, BACK, STOP, WORK, READY, SWEEP, OFFER, WAIT, NO, STARTED, LOG, END, OK, NOTE, REST, RUN, HELLO, VIA, AFRESH, INPUT_AT]
+    let all: Vec<u8> = [STATE, RUNS, PING, DATA, ZDATA, FILES, WANT, ALL, ASK, TAKE, INPUT, INPUT_END, FETCHED, SIGNAL, ATTACH, BACK, STOP, WORK, READY, SWEEP, OFFER, WAIT, NO, STARTED, LOG, END, OK, NOTE, REST, RUN, HELLO, VIA, AFRESH, ALL_FILES, INPUT_AT]
     let seen: Set<u8> = Set.new()
     for k in all { assert seen.insert(k) }
 }
