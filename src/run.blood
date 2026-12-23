@@ -113,17 +113,23 @@ pub fn run(move o: Options) -> u8 needs { std.tasks.Tasks, std.sys.Host, bleet.s
     if early {
         let done = std.sync.WaitFlag.new()
         let with = r.o.with.clone()
-        let picked: Result<Option<Try>, bleet.sys.Trouble> = .Ok(.None)
+        // The machine that was chosen, or none. In a list, so that what is sent goes over it and not over a copy.
+        let won: Vec<Try> = []
+        let trouble = ""
         let got = scope {
             let look = fork { scan_and_tell(root, with, cache, folder, done) }
-            picked = try r.choose(signals)
-            if picked is .Ok(.Some(t)) && t.offer is .Some(_) { r.take(mut t.w) }
+            match try r.choose(signals) {
+                .Ok(x) => { if x is .Some(t) { won.push(t) } },
+                .Err(e) => trouble = e.why.clone(),
+            }
+            if won.len() > 0 && won[0].offer is .Some(_) { r.take(mut won[0].w) }
             // Whoever holds a place for us has to hear that we are still here.
-            while !done.wait_timeout(20_000_000) { if picked is .Ok(.Some(t)) { r.keep_warm(mut t.w) } }
+            while !done.wait_timeout(20_000_000) { if won.len() > 0 { r.keep_warm(mut won[0].w) } }
             std.tasks.Task.join_ok(move look)
         }
         std.sync.WaitFlag.close(move done)
-        first = .Some(picked? ?? return (128 + r.last_signal).to_u8())
+        if !trouble.is_empty() { fail bleet.sys.Trouble { why: trouble } }
+        first = .Some(won.pop() ?? return (128 + r.last_signal).to_u8())
         let all = try got.open()
         match move all {
             .Ok(list) => r.list = list,
