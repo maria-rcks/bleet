@@ -326,11 +326,11 @@ def dead(o):
     return {name: None for name in is_down}
 
 
-AGENTS = {"bleet": "bleet serve", "nomad": "bench/nomad agent", "netdata": "netdata", "beszel": "beszel-agent", "hq": "bench/hq worker", "ssh": "sshd"}
+AGENTS = {"bleet": "bleet serve", "nomad": "bench/nomad agent", "netdata": "netdata", "beszel": "beszel-agent", "hq": "bench/hq worker", "ssh": "sshd: /usr/sbin/sshd"}
 
 
 def idle(o):
-    """The agent on a worker that does nothing, for a minute: processor time and memory, all of its processes."""
+    """The agent on a worker that does nothing: processor time and memory, all of its processes."""
     look = r"""
 import os,sys,json
 want=json.loads(sys.argv[1]); out={k:[{},0] for k in want}
@@ -349,10 +349,9 @@ print(json.dumps(out))
     ask = lambda: json.loads(subprocess.run(["ssh", "-T", "worker", "python3", "-", f"'{json.dumps(AGENTS)}'"], input=look, check=True, capture_output=True, text=True).stdout)
 
     def all_at_once():
-        # What was frozen has a lot to catch up with, and that is not rest. So it starts anew and settles.
-        for cmd in (["bash", "-c"], ["ssh", "-T", "worker"]):
-            subprocess.run([*cmd, "sudo systemctl restart netdata"], check=True)
-        time.sleep(240)
+        # The same for everybody: started anew, left alone for ten minutes, then watched for one.
+        there("sudo systemctl restart netdata bench-nomad bench-agent ssh; XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user restart bench-hq bleet")
+        time.sleep(600)
         a, start = ask(), time.perf_counter()
         time.sleep(60)
         b, took = ask(), time.perf_counter() - start
