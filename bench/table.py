@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Turns a result file of bench/compare.py into the README's table, docs/numbers.md and the rows for the chart.
+"""Turns a result file of bench/compare.py into the README's picture and count, and docs/numbers.md.
 
-  bench/table.py bench/results/<file>.json           shows the README's part and the chart's rows
-  bench/table.py bench/results/<file>.json --write   also writes both files
+  bench/table.py bench/results/<file>.json           shows the README's part
+  bench/table.py bench/results/<file>.json --write   also writes the pictures and both pages
 
 Several files can be named; for each row the last one counts.
 """
 import json, pathlib, re, statistics, sys
+
+from races import races, words
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 TOOLS = [("bleet", "bleet"), ("ssh", "ssh with rsync"), ("tar", "ssh with tar"), ("mutagen", "Mutagen"), ("parallel", "GNU parallel"), ("hq", "HyperQueue"), ("nomad", "Nomad"), ("netdata", "Netdata"), ("beszel", "Beszel")]
@@ -14,25 +16,32 @@ VERSIONS = {"ssh": "OpenSSH 9.6p1 with rsync 3.2.8 and a kept connection", "tar"
             "nomad": "2.1.1, asked through its API, with the file as the job's payload", "netdata": "2.13.1", "beszel": "0.21.2"}
 s = lambda v: f"{v * 1000:.0f} ms" if v < .9995 else f"{v:.2f} s" if v < 9.995 else f"{v:.0f} s"
 mb = lambda v: f"{v:.1f} MB" if v < 99.5 else f"{v:,.0f} MB"
-# row, part of its values, title, how to show it, whether it goes on the chart
+# test, part of its values, title, how to show it
 ROWS = [
-    ("small", 0, "A small job, start to finish", s, True),
-    ("many", 0, "100 small jobs", s, True),
-    ("first1k", 0, "Send 1,000 files for the first time", s, False),
-    ("same1k", 0, "Send 1,000 files again, nothing changed", s, False),
-    ("first40k", 0, "Send 40,000 files for the first time", s, True),
-    ("same40k", 0, "Send 40,000 files again, nothing changed", s, True),
-    ("far", 0, "Send 1,000 files over 5 Mbit/s and 150 ms", s, True),
-    ("line", 0, "Type a line into a job and read its answer", lambda v: f"{v * 1000:.1f} ms", False),
-    ("flood", 0, "200 MB of output", s, False),
-    ("idle", 1, "Memory on a worker at rest", mb, True),
-    ("idle", 0, "Processor on a worker at rest", lambda v: f"{v:.2f}%", False),
-    ("size", 0, "Size on a worker's disk", mb, True),
-    ("page", 1, "The page, all that is loaded", lambda v: f"{v:,.0f} KB", False),
-    ("page", 0, "The page, until both machines show", s, True),
-    ("dead", 0, "Until a dead machine is noticed", s, False),
+    ("small", 0, "A small job, start to finish", s),
+    ("many", 0, "100 small jobs", s),
+    ("first1k", 0, "Send 1,000 files for the first time", s),
+    ("same1k", 0, "Send 1,000 files again, nothing changed", s),
+    ("first40k", 0, "Send 40,000 files for the first time", s),
+    ("same40k", 0, "Send 40,000 files again, nothing changed", s),
+    ("far", 0, "Send 1,000 files over 5 Mbit/s and 150 ms", s),
+    ("line", 0, "Type a line into a job and read its answer", lambda v: f"{v * 1000:.1f} ms"),
+    ("flood", 0, "200 MB of output", s),
+    ("idle", 1, "Memory on a worker at rest", mb),
+    ("idle", 0, "Processor on a worker at rest", lambda v: f"{v:.2f}%"),
+    ("size", 0, "Size on a worker's disk", mb),
+    ("page", 1, "The page, all that is loaded", lambda v: f"{v:,.0f} KB"),
+    ("page", 0, "The page, until both machines show", s),
+    ("dead", 0, "Until a dead machine is noticed", s),
 ]
 LEVEL = 1.1
+# What the picture shows: a test, its title there, its unit, and what a value is multiplied by for that.
+PICTURE = [
+    (("small", 0), "Run a small job elsewhere", "ms", 1000), (("many", 0), "Run 100 small jobs", "ms", 1000),
+    (("first40k", 0), "Send 40,000 files", "ms", 1000), (("far", 0), "Send 1,000 files over a slow line", "ms", 1000),
+    (("page", 0), "Open the page", "ms", 1000), (("idle", 1), "Memory of a machine that waits", "MB", 1),
+]
+SHORT = {"ssh": "ssh + rsync", "tar": "ssh + tar", "parallel": "GNU parallel"}
 
 
 def main():
@@ -43,16 +52,17 @@ def main():
         got = {k: v for k, v in d["rows"].items() if v["got"]}
         rows.update(got)
         # A later file with a few rows says which.
-        when.append(f"at commit {d['bleet'].rstrip('+')}" + (" with a change that came right after it" if d["bleet"].endswith("+") else "") if last is None else f"{', '.join(t[0].lower() + t[1:] for n, p, t, *_ in ROWS if n in got)} at {d['bleet'].rstrip('+')}" + (" and the change after it" if d["bleet"].endswith("+") else ""))
+        when.append(f"at commit {d['bleet'].rstrip('+')}" + (" with a change that came right after it" if d["bleet"].endswith("+") else "") if last is None else f"{', '.join(t[0].lower() + t[1:] for n, p, t, _ in ROWS if n in got)} at {d['bleet'].rstrip('+')}" + (" and the change after it" if d["bleet"].endswith("+") else ""))
         last = last or d
-    won, level, lost, short, long_, chart, behind = 0, 0, 0, [], [], [], []
-    for name, part, title, show, on_chart in ROWS:
+    won, level, lost, short, long_, behind, medians = 0, 0, 0, [], [], [], {}
+    for name, part, title, show in ROWS:
         if name not in rows:
             continue
         pick = lambda all_: [v[part] if isinstance(v, list) else v for v in all_]
         got = {t: pick(v) for t, v in rows[name]["got"].items() if v}
         mid = {t: statistics.median(v) for t, v in got.items()}
         ours = mid["bleet"]
+        medians[name, part] = mid
         rival = min((t for t in mid if t != "bleet"), key=mid.get)
         times = max(ours, 1e-9) / max(mid[rival], 1e-9)
         better = {"size": "smaller", "idle": "less", "page": "less" if part else "faster"}.get(name, "faster")
@@ -76,28 +86,37 @@ def main():
         for t, label in TOOLS:
             if t in got:
                 long_.append(f"| {title} | {label} | {show(mid[t])} | {show(min(got[t]))} | {show(max(got[t]))} | {len(got[t])} |")
-        if on_chart:
-            first = "ssh" if "ssh" in mid else rival
-            chart.append({"row": title, "bleet": show(ours), "original": [dict(TOOLS)[first], show(mid[first])], "best rival": [dict(TOOLS)[rival], show(mid[rival])], "against the best": verdict})
-    count = f"Best of all in {won} of {won + level + lost} rows, level in {level}, behind in {lost}."
+    tests = [(title, unit, {SHORT.get(t, dict(TOOLS)[t]): v * by for t, v in medians[key].items()}) for key, title, unit, by in PICTURE if key in medians]
     table = "| | " + " | ".join(n for _, n in TOOLS) + " | against the best other |\n|---|" + "---|" * (len(TOOLS) + 1) + "\n" + "\n".join(short)
-    named = ", ".join(behind[:-1]) + " and " + behind[-1] if len(behind) > 1 else "".join(behind)
-    part = f"{count}\n\n{table}\n\nBehind in: {named}. The [log of the climb](docs/climb.md) says what limits each and what comes next.\n"
-    print(part, "\n", json.dumps(chart, indent=1), "\nbehind:", "; ".join(behind))
+    part = f"""## How much faster
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/races-dark.svg">
+  <img src="docs/races-light.svg" alt="{words(tests)}">
+</picture>
+
+Best in {won} of {won + level + lost} tests, level in {level}, behind in {lost}. ssh, tar and rsync set no limits, choose no machine, and lose the output when the network breaks. [All tests, and where bleet is behind](docs/numbers.md).
+
+"""
+    print(part, "behind in:", "; ".join(behind))
     wrong = {f"{r}: {t}": len(w) for r, v in rows.items() for t, w in v["wrong"].items()}
     if "--write" in sys.argv:
         p = ROOT / "README.md"
         text = p.read_text()
-        p.write_text(re.sub(r"(<!-- numbers -->\n).*?(<!-- /numbers -->)", lambda m: m[1] + part + m[2], text, flags=re.S))
+        p.write_text(re.sub(r"(## How much faster\n.*?)?(?=## Use it\n)", lambda m: part, text, count=1, flags=re.S))
+        for mode, svg in races("bleet", tests).items():
+            (ROOT / f"docs/races-{mode}.svg").write_text(svg)
         (ROOT / "docs/numbers.md").write_text(f"""# Numbers
 
 Measured {last['at'][:10]} {'; '.join(when)}, between two rented virtual machines with {last['machine']} (AMD EPYC), 16 GB of memory and Ubuntu 24.04, 3 ms apart on a WireGuard network of their own. Every tool uses the same network.
 
-`bench/setup.sh` makes two throwaway machines ready, and `python3 bench/compare.py` repeats all of it. `bench/table.py` writes this page and the README's table.
+`bench/setup.sh` makes two throwaway machines ready, and `python3 bench/compare.py` repeats all of it. `bench/table.py` writes this page and the README's picture.
 
 The tools take turns, so a slow minute hits all of them. Each answer is checked, and a wrong one counts as a failure and not as a time. {'No tool gave a wrong answer.' if not wrong else 'Failures: ' + ', '.join(f'{k} ({n})' for k, n in wrong.items()) + '.'} "Level" means less than 10% apart, which is about what the same tool differs by from one run to the next.
 
 {table}
+
+Behind in: {"; ".join(behind) or "none"}. The [log of the climb](climb.md) says what limits each and what comes next.
 
 ## Spread
 
