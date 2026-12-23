@@ -106,14 +106,18 @@ pub fn logs(id: str) -> u8 needs { std.sys.Host, bleet.sys.C, mutual.Native } fa
     let cfg = bleet.config.read()?
     let w = owner(cfg, id)?
     std.sys.Process.ignore_sigpipe()
-    w.send_json(bleet.talk.ATTACH, bleet.talk.Attach { id: id.clone(), at: 0 })
+    w.send_json(bleet.talk.ATTACH, bleet.talk.Attach { id: id.clone(), at: 0, look: true })
     let v = bleet.run.View.new(0)
     loop {
         let got: Vec<bleet.wire.Message> = []
         w.pump(now(), cfg, mut got)
         for m in got {
             if m.kind == bleet.talk.LOG && !v.take(m.body) { w.close(); return 0 }
-            if m.kind == bleet.talk.END { w.close(); return 0 }
+            if m.kind == bleet.talk.END {
+                w.close()
+                if (try std.json.decode_bytes<bleet.talk.End>(m.body)) is .Ok(e) && e.lost && !e.why.is_empty() { fail bleet.sys.Trouble { why: "$id: ${e.why}" } }
+                return 0
+            }
         }
         if w.is_dead() || now() - w.heard > 16_000 { fail bleet.sys.Trouble { why: "the connection was lost" } }
         if now() - w.sent > 5_000 { w.send(bleet.talk.PING, "") }

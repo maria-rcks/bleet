@@ -203,7 +203,7 @@ fn token_for(key: str, until: i64) -> str { "page.$until.${std.enc.hex_str(std.c
 
 fn token_ok(key: str, token: str, now: i64) -> bool {
     let p = token.split(".")
-    if key.is_empty() || p.len() != 3 || p[0] != "page" { return false }
+    if key.len() < 16 || p.len() != 3 || p[0] != "page" { return false }
     let until = std.num.parse_i64(p[1]) ?? 0
     until > now && std.crypto.ct_eq(token_for(key, until), token)
 }
@@ -292,5 +292,5 @@ test "nothing personal passes, whatever a machine says" {
 
 test "a page token opens until it expires, and only for its key" {
     let t = token_for("0123456789abcdef", 100)
-    assert token_ok("0123456789abcdef", t, 99) && !token_ok("0123456789abcdef", t, 100) && !token_ok("another", t, 1) && !token_ok("", token_for("", 100), 1)
+    assert token_ok("0123456789abcdef", t, 99) && !token_ok("0123456789abcdef", t, 100) && !token_ok("another", t, 1) && !token_ok("", token_for("", 100), 1) && !token_ok("short", token_for("short", 100), 1)
 }

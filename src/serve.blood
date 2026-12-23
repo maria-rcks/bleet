@@ -504,7 +504,7 @@ priv fn Serve.apply(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Nati
 /// Whether this machine can take jobs at all.
 fn Serve.judge_itself(mut s: Serve) needs { std.sys.Env, std.sys.Fs, bleet.sys.C } {
     let m = s.mine()
-    s.state.why_not = if m.from.is_empty() { "it takes jobs from nobody" } else if !s.groups.ok() { s.groups.why_not.clone() } else if !is_closed(bleet.config.home()) { "its owner's home folder can be read by every user" } else if !s.user_ok { "the user ${s.cfg.jobs_user} is not set up" } else { "" }
+    s.state.why_not = if m.from.is_empty() { "it takes jobs from nobody" } else if !s.groups.ok() { s.groups.why_not.clone() } else if !is_closed(bleet.config.home()) { "its owner's home folder can be read by every user" } else if bleet.sys.uid_of(s.cfg.jobs_user) == 0 || bleet.sys.uid_of(s.cfg.jobs_user) == bleet.sys.C.getuid().to_u64() { "jobs would run as ${s.cfg.jobs_user}, who can read everything here" } else if !s.user_ok { "the user ${s.cfg.jobs_user} is not set up" } else { "" }
     s.state.takes = s.state.why_not.is_empty()
 }
 
@@ -728,7 +728,7 @@ priv fn Serve.publish(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Na
     let ended: Vec<u64> = [s.now - x.since for x in s.jobs if x.stage == .Done]
     ended.sort()
     let oldest = if ended.len() > SHOWN_DONE { ended[SHOWN_DONE] } else { 600_000 }
-    s.state.jobs = [s.job_state(j) for j in 0..s.jobs.len() if s.jobs[j].stage != .Held && (s.jobs[j].stage != .Done || s.now - s.jobs[j].since < std.num.min(oldest, 600_000))]
+    s.state.jobs = [s.job_state(j) for j in 0..s.jobs.len() if s.jobs[j].stage != .Held && (s.jobs[j].stage != .Done || s.now - s.jobs[j].since < std.num.min(oldest, 600_000) || s.jobs[j].spec.back && s.jobs[j].free_at > 0)]
     s.state.jobs.append_move(s.boat_jobs())
     s.state.queue = []
     for c in s.conns { if c.w.fd >= 0 && c.ask is .Some(a) && c.job.is_empty() { s.state.queue.push(bleet.talk.Waiting { from: c.w.who.clone(), what: a.what.clone(), cores: a.cores, memory_mb: a.memory_mb, age_ms: s.now - c.asked }) } }

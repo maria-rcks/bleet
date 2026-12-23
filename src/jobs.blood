@@ -339,6 +339,7 @@ priv fn Serve.hear_attach(mut s: Serve, i: u64, body: [u8]) needs { std.sys.Host
     // The caller lost its connection before the start, and will look elsewhere when it hears that we know no
     // such job. So it must not start here any more either.
     if s.find(a.id) is .Some(j) && s.may_touch(who, j) && (s.jobs[j].stage == .Held || s.jobs[j].stage == .Sending) {
+        if a.look || s.jobs[j].spec.from != who { s.conns[i].w.send_json(bleet.talk.END, bleet.talk.End { code: 125, lost: true, why: "it has not started yet: its files are on their way" }); return }
         if s.caller_of(a.id) is .Some(old) { s.conns[old].job = ""; s.conns[old].pair = NONE }
         s.forget(j)
     }
@@ -588,8 +589,9 @@ fn Serve.adopt(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, s
             if bleet.sys.look("$dir/result.json") is .Some(st) { job.done_wall = st.modified.ns }
             let age = std.num.max((s.wall - job.done_wall) / 1_000_000, 0).to_u64()
             job.since = s.now.saturating_sub(age)
-            // Results that nobody has fetched wait on.
-            if job.spec.back && age < RESULTS_MS && bleet.sys.look("$dir/fetched") is .None { job.free_at = s.now + (RESULTS_MS - age) } else { job.spec.back = false }
+            // Results that nobody has fetched wait on, for six hours at least: the clock can have jumped, and the
+            // machine can have been off.
+            if job.spec.back && bleet.sys.look("$dir/fetched") is .None { job.free_at = s.now + std.num.max(RESULTS_MS.saturating_sub(age), RESULTS_MS / 4) } else { job.spec.back = false }
         } else {
             if !bleet.sys.rings_for(s.bell, dir) { s.deaf = true }
             // It started when its keeper wrote this down, not when we came back.

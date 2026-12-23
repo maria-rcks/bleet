@@ -255,6 +255,136 @@ def changing():
     check("changing", p.returncode == 0 and out.split() in (["0", "0"], ["500000", "0"]) or p.returncode == 125, f"code {p.returncode}, lines and zeros in the job: {out.split()}: {err[-200:]}")
 
 
+def unreadable():
+    """An input that cannot be read is not an empty one."""
+    d = folder()
+    fd = os.open("/", os.O_RDONLY)
+    p = subprocess.run([*RUN, "--stdin", "--", "wc -l"], cwd=d, stdin=fd, capture_output=True, text=True, timeout=60)
+    os.close(fd)
+    check("unreadable-input", p.returncode == 125, f"code {p.returncode}, {p.stdout!r}: {p.stderr[-160:]}")
+
+
+def nonblocking():
+    r, w = os.pipe()
+    os.set_blocking(w, False)
+    p = subprocess.Popen([*RUN, "--", "head -c 20000000 /dev/zero"], cwd=folder(), stdout=w, stderr=subprocess.PIPE)
+    os.close(w)
+    time.sleep(2)
+    n = 0
+    while b := os.read(r, 65536):
+        n += len(b)
+        time.sleep(0.0005)
+    check("nonblocking", p.wait() == 0 and n == 20_000_000, f"code {p.returncode}, {n} of 20000000 bytes")
+
+
+def looking():
+    """Somebody looks at the output of a job whose files are still on their way."""
+    d = folder()
+    with open(d + "/big", "wb") as f:
+        f.write(os.urandom(700_000_000))
+    p = subprocess.Popen([*RUN, "--", "ls big | wc -l"], cwd=d, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    id = None
+    for _ in range(600):
+        found = re.search(r"^(\w{10})\s+\S+\s+sending", subprocess.run(["bleet", "ps"], capture_output=True, text=True).stdout, re.M)
+        if found:
+            id = found[1]
+            break
+        time.sleep(0.01)
+    said = subprocess.run(["bleet", "logs", id or "none"], capture_output=True, text=True, timeout=60)
+    out, err = p.communicate(timeout=120)
+    shutil.rmtree(d)
+    check("looking", id and p.returncode == 0 and out == "1\n", f"job {id}, logs said {said.returncode} {said.stderr[-100:]!r}, the job: code {p.returncode} {out!r} {err[-200:]!r}")
+
+
+def no_way():
+    """The way to the machine is gone for a while, or for good while another machine has room."""
+    to = re.search(r"\S+", subprocess.run("getent hosts worker || ssh -G worker | awk '$1==\"hostname\"{print $2}'", shell=True, capture_output=True, text=True).stdout)[0]
+    gone = ["sudo", "ip", "route", "add", "unreachable", to + "/32"]
+    d = folder()
+    p = subprocess.Popen([*RUN, "--back", "result", "--", "for i in $(seq 40); do echo $i; sleep 0.2; done; echo done > result"], cwd=d, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    time.sleep(2)
+    # The agent here holds a connection. It has to be made anew to notice.
+    subprocess.run(gone), subprocess.run(["sudo", "ss", "-K", "dport", "=", ":7117"], capture_output=True)
+    time.sleep(5)
+    subprocess.run([*gone[:3], "del", *gone[4:]])
+    out, err = p.communicate(timeout=150)
+    check("no-way-a-while", p.returncode == 0 and out.count("\n") == 40 and text(d + "/result") == "done\n", f"code {p.returncode}, {out.count(chr(10))} of 40 lines, result {text(d + '/result')!r}: {err[-250:]}")
+    subprocess.run(gone)
+    # Without the agent, so that the command itself finds no way.
+    subprocess.run(["systemctl", "--user", "stop", "bleet"])
+    time.sleep(1)
+    e = subprocess.run(["bleet", "run", "--cores", "1", "--memory", "256m", "--on", ON, "--", "true"], cwd=d, capture_output=True, text=True, timeout=60)
+    subprocess.run(["systemctl", "--user", "start", "bleet"])
+    time.sleep(3)
+    q = subprocess.run(["bleet", "run", "--cores", "1", "--memory", "256m", "--", "echo here"], cwd=d, capture_output=True, text=True, timeout=60)
+    subprocess.run([*gone[:3], "del", *gone[4:]])
+    check("no-way-others", q.returncode == 0 and q.stdout == "here\n" and "does not answer" in e.stderr, f"code {q.returncode}: {q.stderr[-200:]}, alone: {e.stderr[-200:]}")
+
+
+def clock():
+    """The machine's clock jumps two days ahead, and its agent starts again, while results wait."""
+    d = folder()
+    abandoned(d, "--back", "result", "--", "sleep 2; echo the-only-one > result")
+    time.sleep(3)
+    id = waiting(d)
+    there(f"sudo timedatectl set-ntp false; sudo date -s '+2 days' > /dev/null; {CTL} restart bleet")
+    try:
+        time.sleep(4)
+        p = back(d, id)
+        check("clock", p.returncode == 0 and text(d + "/result") == "the-only-one\n", f"code {p.returncode}, result {text(d + '/result')!r}: {p.stderr[-200:]}")
+    finally:
+        there(f"sudo date -s '-2 days' > /dev/null; sudo timedatectl set-ntp true; {CTL} restart bleet")
+        time.sleep(3)
+
+
+def number():
+    """A caller that was killed: its job can be found, also after many others."""
+    d = folder()
+    said = abandoned(d, "--back", "result", "--", "sleep 2; echo r > result")
+    id = waiting(d) or "none"
+    time.sleep(2)
+    for _ in range(35):
+        run(d, "--quiet", "--", "true")
+    shown = id in subprocess.run(["bleet", "ps", "--all"], capture_output=True, text=True).stdout
+    listed = id in subprocess.run(["bleet", "back"], capture_output=True, text=True).stdout
+    check("number", id in said and shown and listed, f"job {id}, said by its caller: {id in said}, in ps: {shown}, in the list: {listed}")
+    back(d, id)
+
+
+def cut_result():
+    """One cut while a large result comes home."""
+    for _ in range(3):
+        d = folder()
+        p = subprocess.Popen([*RUN, "--back", "out.bin", "--", "head -c 600000000 /dev/urandom > out.bin; sha256sum < out.bin"], cwd=d, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        for _ in range(4000):
+            if sum(os.path.getsize(x) for x in glob.glob(d + "/.bleet-*/*")) > 100_000_000:
+                break
+            time.sleep(0.005)
+        since = time.time()
+        subprocess.run(["sudo", "ss", "-K", "dport", "=", ":7117"], capture_output=True)
+        out, err = p.communicate(timeout=200)
+        took = time.time() - since
+        same = p.returncode == 0 and subprocess.run("sha256sum < out.bin", shell=True, cwd=d, capture_output=True, text=True).stdout == out
+        left = [x for x in os.listdir(d) if x.startswith(".bleet-")]
+        check("cut-result", same and not left and took < 12, f"code {p.returncode}, whole {same}, left behind {left}, {took:.0f} s after the cut: {err[-200:]}")
+        shutil.rmtree(d)
+
+
+def as_whom():
+    """Jobs never run as root or as the machine's owner."""
+    conf = "~/.config/bleet/bleet.json"
+    try:
+        for user in ("root", there("id -un").strip()):
+            there(f"cp {conf} /var/tmp/bleet.json.saved; python3 - <<'E'\nimport json,os\np=os.path.expanduser('{conf}')\nc=json.load(open(p)); c['jobs_user']='{user}'\njson.dump(c,open(p,'w'))\nE\n{CTL} restart bleet")
+            time.sleep(3)
+            p = run(folder(), "--", "id -un")
+            there(f"cp /var/tmp/bleet.json.saved {conf}")
+            check(f"as-{'root' if user == 'root' else 'owner'}", p.returncode == 125 and not p.stdout, f"code {p.returncode}, it ran as {p.stdout!r}: {p.stderr[-160:]}")
+    finally:
+        there(f"{CTL} restart bleet")
+        time.sleep(3)
+
+
 def reboot():
     was = there("cat /proc/sys/kernel/random/boot_id")
     subprocess.run(["ssh", "-T", "worker", "nohup sudo sh -c 'echo b > /proc/sysrq-trigger' > /dev/null 2>&1 &"], capture_output=True, timeout=20)
@@ -294,7 +424,7 @@ def power_once():
     power((1,))
 
 
-CASES = {f.__name__.replace("_", "-"): f for f in (secret, ignored, fake, steal, inject, profile, again, names, lost_output, full, changing, power, power_once)}
+CASES = {f.__name__.replace("_", "-"): f for f in (secret, ignored, fake, steal, inject, profile, again, names, lost_output, full, changing, unreadable, nonblocking, looking, no_way, clock, number, cut_result, as_whom, power, power_once)}
 for name in sys.argv[2:] or [n for n in CASES if not n.startswith("power")]:
     try:
         CASES[name]()

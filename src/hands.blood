@@ -80,7 +80,11 @@ priv fn Hands.hear(mut h: Hands, m: bleet.wire.Message) needs { std.sys.Host, bl
     else if m.kind == bleet.talk.DATA { h.store(m.body) }
     else if m.kind == bleet.talk.ZDATA { h.unpack(m.body) }
     else if m.kind == bleet.talk.SEAL { h.mute = true; let _ = h.results(m.body); h.mute = false }
-    else if m.kind == bleet.talk.BACK { if h.results(m.body) { h.w.send(bleet.talk.FILES, bleet.files.pack(h.back)) } }
+    else if m.kind == bleet.talk.BACK {
+        // What was on its way to an earlier connection stops here.
+        if h.send is .Some(_) { let old = std.mem.replace(mut h.send, .None); if move old is .Some(x) { x.close() } }
+        if h.results(m.body) { h.w.send(bleet.talk.FILES, bleet.files.pack(h.back)) }
+    }
     else if m.kind == bleet.talk.WANT {
         let want: Vec<u32> = []
         let r = std.bytes.Reader.new(m.body)

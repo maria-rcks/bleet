@@ -6,7 +6,7 @@ bleet run [options] -- <command>   run a command on a machine with room
 bleet ps [--all]                   jobs on all machines; --all with the ones that ended lately
 bleet logs <job>                   what a job has printed, and prints
 bleet stop <job>                   end a job
-bleet back <job>                   bring home results that --back could not wait for
+bleet back [<job>]                 bring home results that --back could not wait for, or list them
 bleet serve                        the agent, one per machine
 bleet key [--new]                  this machine's certificate; --new makes the next one
 
@@ -56,6 +56,7 @@ priv fn go(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Host, bleet.sy
     let verb = if args.is_empty() { "--help" } else { args[0].clone() }
     let rest = if args.len() > 1 { args.slice(1, args.len()) } else { [] }
     if verb == "run" { return bleet.run.run(options(rest)?)? }
+    if verb == "back" && rest.is_empty() { return bleet.run.waiting() }
     if verb == "back" && rest.len() == 1 { return bleet.run.back(rest[0])? }
     if verb == "ps" { return bleet.fleet.ps(rest.contains("--all"))? }
     if verb == "logs" || verb == "stop" {

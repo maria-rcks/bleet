@@ -104,7 +104,11 @@ pub struct Offer {
 pub struct Why { pub why: str }
 
 @derive(std.Json)
-pub struct Attach { pub id: str, pub at: u64 }
+pub struct Attach {
+    pub id: str, pub at: u64,
+    /// Somebody looks at the job's output. Without it, it is the job's own caller that comes back.
+    pub look: bool = false,
+}
 
 @derive(std.Json)
 pub struct Signal { pub id: str, pub number: u64 }

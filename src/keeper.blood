@@ -211,7 +211,9 @@ priv fn Watch.hear(mut w: Watch, g: bleet.sys.Given, dir: str, spec: Spec, user:
 /// Puts the process that waits to become the job inside its limits, sees that it is there, and lets it go.
 priv fn let_go(to: i32, spec: Spec, pid: u64) -> bool needs { std.sys.Host, bleet.sys.C } {
     let put = enter(spec.group, pid)
-    if !put {
+    for _ in 0..40 {
+        if put { break }
+        std.sys.Clock.sleep(std.time.millis(100))
         // When the agent starts again, systemd clears away groups that nobody is in yet.
         let g = bleet.groups.Groups { base: spec.group[0..spec.group.len() - std.num.min(spec.group.len(), "/jobs/${spec.id}".len())].clone(), why_not: "" }
         put = g.make(spec.id, spec.cores, spec.memory_mb) && enter(spec.group, pid)
