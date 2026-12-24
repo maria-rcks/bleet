@@ -5,12 +5,16 @@ namespace bleet.hands
 
 /// A folder to work in. `busy` are the ones other jobs use, `at` one that a job already has.
 @derive(std.Json)
-pub struct Work { pub name: str, pub busy: Vec<str>, pub at: str = "" }
+pub struct Work {
+    pub name: str, pub busy: Vec<str>, pub at: str = "",
+    /// The command that will run there. Its first process waits until all files have come.
+    pub start: Option<Start> = .None,
+}
 
 @derive(std.Json)
 pub struct Place { pub at: str }
 
-/// A command to start.
+/// A command to start. `cwd` is a folder inside the job's.
 @derive(std.Json)
 pub struct Start { pub cwd: str, pub stdin: bool, pub argv: Vec<str>, pub env: Vec<str> }
 
@@ -105,17 +109,15 @@ priv fn Hands.hear(mut h: Hands, m: bleet.wire.Message) needs { std.tasks.Tasks,
         h.send = .Some(bleet.files.Sender.new("${h.at}/files", h.back, want))
     } else if m.kind == bleet.talk.SWEEP { h.sweep(m.body) }
     else if m.kind == bleet.talk.REST { h.rest() }
-    else if m.kind == bleet.talk.RUN { h.start(m.body) }
 }
 
 /// Starts the command of the job. It outlives this process, and its keeper looks after it.
-priv fn Hands.start(mut h: Hands, body: [u8]) needs { std.sys.Host, bleet.sys.C, mutual.Native , std.sys.ProcSys } {
-    let .Ok(s) = try std.json.decode_bytes<Start>(body) else { return }
+priv fn Hands.start(mut h: Hands, s: Start) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
     // The way to its keeper came beside this message, and belongs to nobody else.
     let .Some(g) = bleet.sys.take(1, false) else { return }
     if g.fds.is_empty() { return }
     let cmd = std.sys.command(std.sys.Process.self_path() ?? return)
-    for a in ["__run", s.cwd.clone(), if s.stdin { "1" } else { "0" }] { std.sys.arg(mut cmd, a) }
+    for a in ["__run", "${h.at}/files${if s.cwd.is_empty() { "" } else { "/${s.cwd}" }}", if s.stdin { "1" } else { "0" }] { std.sys.arg(mut cmd, a) }
     for a in s.argv { std.sys.arg(mut cmd, a) }
     // Who this user is, and what the job brings along. The rest is the login's, which runs inside the job.
     let env: Vec<str> = []
@@ -154,7 +156,7 @@ priv fn Hands.take(mut h: Hands, at: str) -> bool needs { std.sys.Fs, bleet.sys.
     true
 }
 
-priv fn Hands.settle(mut h: Hands, body: [u8]) needs { std.sys.Host, bleet.sys.C, mutual.Native } {
+priv fn Hands.settle(mut h: Hands, body: [u8]) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
     let .Ok(w) = try std.json.decode_bytes<Work>(body) else { h.refuse("a broken request"); return }
     if !h.at.is_empty() { return }
     defer { h.touch() }
@@ -174,6 +176,7 @@ priv fn Hands.settle(mut h: Hands, body: [u8]) needs { std.sys.Host, bleet.sys.C
         if !w.busy.contains(at) && h.take(at) {
             h.w.send_json(bleet.talk.WORK, Place { at })
             h.w.flush(now())
+            if w.start is .Some(x) { h.start(x) }
             // The caller is still looking at its own side. When its list comes, only names and hashes are left
             // to compare.
             if !h.new { h.survey = .Some(bleet.files.survey("${h.at}/files", h.memory)) }
@@ -318,18 +321,26 @@ priv fn Hands.changed(h: Hands, paths: Vec<str>) -> Vec<bleet.files.Item> needs 
     items
 }
 
-priv fn Hands.push(mut h: Hands) needs { bleet.sys.C, mutual.Native, std.tasks.Tasks } {
+priv fn Hands.push(mut h: Hands) needs { bleet.sys.C, mutual.Native, std.tasks.Tasks, std.sys.Clock } {
     let taken = std.mem.replace(mut h.send, .None)
     let .Some(out) = move taken else { return }
     push_files(mut out, mut h.w)
     if out.is_done() { out.close() } else { h.send = .Some(move out) }
 }
 
-/// Fills a connection with file contents. The first piece goes as it is. When it still waits for the
-/// network afterwards, the processor has time to make all that follow smaller.
-pub fn push_files(mut out: bleet.files.Sender, mut w: bleet.wire.Wire) needs { bleet.sys.C, mutual.Native, std.tasks.Tasks } {
+/// Bytes in a millisecond. A network that takes more is faster than the processor could make them smaller.
+const FAST: u64 = 300_000
+/// So long it is watched first.
+const WATCH_MS: u64 = 10
+
+/// Fills a connection with file contents. They go as they are while the network takes them as fast as they come.
+/// When it does not, the processor has time to make all that follow smaller.
+pub fn push_files(mut out: bleet.files.Sender, mut w: bleet.wire.Wire) needs { bleet.sys.C, mutual.Native, std.tasks.Tasks, std.sys.Clock } {
+    if out.began == 0 { out.began = now() }
     while !out.is_done() && w.waiting() < BACKLOG {
-        if w.waiting() > 0 { out.slow = true }
+        let t = now()
+        w.flush(t)
+        if w.waiting() > 0 && t - out.began >= WATCH_MS && out.sent.saturating_sub(w.waiting()) / (t - out.began) < FAST { out.slow = true }
         // The first piece shows how fast the way is. What follows is worth all cores.
         if out.sent > 0 || out.slow {
             let all = out.pieces(BLOCK, out.slow && out.skip == 0)
@@ -343,7 +354,6 @@ pub fn push_files(mut out: bleet.files.Sender, mut w: bleet.wire.Wire) needs { b
         }
         let b = std.bytes.Bytes.new()
         out.read(if out.sent == 0 { BLOCK / 8 } else { BLOCK }, mut b)
-        if w.waiting() > 0 { out.slow = true }
         if out.skip > 0 { out.skip -= 1 } else if out.slow {
             let small = std.compress.zstd.compress(b)
             if small.len() < b.len() * 9 / 10 { w.send(bleet.talk.ZDATA, small); continue }

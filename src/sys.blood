@@ -350,7 +350,9 @@ pub fn pause_ms(n: i32) needs { C } { let none: [u8; 8] = [0; 8]; let _ = C.poll
 pub fn boot_id() -> str needs { std.sys.Fs } { text("/proc/sys/kernel/random/boot_id").trim().clone() }
 
 /// Writes a file that only its owner can read, beside `path` first. It does not wait for the disk.
-pub fn replace_private(path: str, data: str) -> bool needs { std.sys.Fs, C } {
+pub fn replace_private(path: str, data: str) -> bool needs { std.sys.Fs, C } { replace_bytes(path, data) }
+
+pub fn replace_bytes(path: str, data: [u8]) -> bool needs { std.sys.Fs, C } {
     let beside = "$path.new"
     let _ = try std.sys.Fs.remove(beside)
     let fd = C.open(cpath(beside), std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, 0o600) catch { _ => return false }

@@ -9,6 +9,8 @@ pub struct Spec {
     pub cores: u64, pub memory_mb: u64, pub what: str, pub line: str, pub place: str, pub work: str, pub boot: str,
     /// The user it runs as, and the folder it has.
     pub user: str, pub at: str = "",
+    /// It was made ready before its files were there. Only `started` in its folder says that it began.
+    pub waits: bool = false,
 }
 
 /// The log is a row of records: 1 or 2 for the stream, four bytes of length, the bytes.
@@ -56,23 +58,32 @@ pub fn is_kept(dir: str) -> bool needs { bleet.sys.C } {
     !free
 }
 
-/// `bleet __keep <folder>`. Its standard input is a private way to the first process of the command, which the
-/// agent gave to nobody else. Over it come the pipes for what the command prints and reads, and how it ended.
+/// `bleet __keep <folder>`. Its standard input is a private way to the agent. Over it comes first the way to the
+/// first process of the command, which the agent gave to nobody else, and then the word that all files are there.
+/// Without that word nothing starts. Over the way to the process come the pipes for what the command prints and
+/// reads, and how it ended.
 pub fn keep(dir: str) -> u8 needs { std.sys.Host, bleet.sys.C } {
     // A command may close its input before all of it is there. That must not end us.
     std.sys.Process.ignore_sigpipe()
     let spec = std.json.decode<Spec>(bleet.sys.text("$dir/spec.json")) catch { _ => return 125 }
-    // A command that has started is never forgotten. Meanwhile its first process is on its way.
-    bleet.sys.make_last(dir, "spec.json")
     let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC | std.os.O_CLOEXEC
     let end = bleet.sys.C.open(bleet.sys.cpath("$dir/end"), flags, 0o600) catch { _ => return 125 }
     // Held until this process ends. An agent that was restarted meanwhile sees by it that the note comes.
     let _ = bleet.sys.C.flock(end, 6)
+    // A command that has started is never forgotten. Meanwhile its files and its first process are on their way.
+    bleet.sys.make_last(dir, "spec.json")
     let blank = std.bytes.Bytes.new()
     blank.resize(NOTE, ' ')
     let _ = try bleet.sys.write_all(end, blank)
     let log = bleet.sys.C.open(bleet.sys.cpath("$dir/log"), flags, 0o600) catch { _ => return 125 }
-    let note = watch(dir, spec, log)
+    let g = groups_of(spec)
+    let made = g.make(spec.id, spec.cores, spec.memory_mb)
+    let .Some(note) = watch(dir, spec, log, made) else {
+        // It never began. Its first process only waits, and has done nothing yet.
+        g.kill(spec.id)
+        for _ in 0..200 { if g.remove(spec.id) || bleet.sys.look(spec.group) is .None { break }; std.sys.Clock.sleep(std.time.millis(10)) }
+        return 0
+    }
     note.log = bleet.sys.size_of(log)
     let text = std.json.encode(note)
     let _ = try bleet.sys.C.pwrite(end, text, 0)
@@ -109,8 +120,8 @@ priv fn Log.add(mut l: Log, stream: u8, data: [u8]) needs { bleet.sys.C, std.sys
 }
 
 /// Looks after one command: its limits, what it prints, what is typed for it, and how it ends. `fd` are the
-/// pipes for output, for errors, the way to its first process, and the pipe for input.
-priv struct Watch { poller: std.sys.Poller, fd: [i32; 4], open: [bool; 4], bell: i32, pid: u64, ended: Option<(u64, u64)> }
+/// pipes for output, for errors, the way to its first process, the pipe for input, and the way to the agent.
+priv struct Watch { poller: std.sys.Poller, fd: [i32; 5], open: [bool; 5], bell: i32, pid: u64, go: bool, let_go: bool, refused: bool, ended: Option<(u64, u64)> }
 
 priv fn Watch.close(mut w: Watch, k: u64) needs { std.sys.Poll, bleet.sys.C } {
     if !w.open[k] { return }
@@ -119,10 +130,12 @@ priv fn Watch.close(mut w: Watch, k: u64) needs { std.sys.Poll, bleet.sys.C } {
     let _ = bleet.sys.C.close(w.fd[k])
 }
 
-priv fn watch(dir: str, spec: Spec, log: i32) -> Note needs { std.sys.Host, bleet.sys.C } {
-    let poller = std.sys.Poll.open() catch { _ => return say(log, "cannot open a poller") }
-    let w = Watch { poller, fd: [-1, -1, 0, -1], open: [false; 4], bell: -1, pid: 0, ended: .None }
-    w.watch(2)
+/// `.None` when it never began.
+priv fn watch(dir: str, spec: Spec, log: i32, made: bool) -> Option<Note> needs { std.sys.Host, bleet.sys.C } {
+    let poller = std.sys.Poll.open() catch { _ => return .None }
+    let w = Watch { poller, fd: [-1, -1, -1, -1, 0], open: [false; 5], bell: -1, pid: 0, go: false, let_go: false, refused: false, ended: .None }
+    w.watch(4)
+    if !made { return .None }
     let user = bleet.sys.uid_of(spec.user)
     let out = Log { fd: log, size: 0, cut: false }
     let b = std.bytes.Bytes.zeroed(ROOM)
@@ -135,23 +148,28 @@ priv fn watch(dir: str, spec: Spec, log: i32) -> Note needs { std.sys.Host, blee
     loop {
         ready.clear()
         let now = std.sys.Clock.now() / 1_000_000
-        if w.pid == 0 && now - began > START_MS { return say(log, "the command could not be started") }
+        if w.pid == 0 && now - began > START_MS { return if w.go { .Some(say(log, "the command could not be started")) } else { .None } }
         if w.ended is .Some(_) && (!w.open[0] && !w.open[1] || now >= until) { break }
         let wait: u64 = if w.ended is .Some(_) { until - now } else if w.pid == 0 { 1_000 } else if typing && w.bell < 0 { 5 } else { 60_000 }
         if (try std.sys.Poll.wait(mut w.poller, mut ready, .Some(wait * 1_000_000))) is .Err(_) { std.sys.Clock.sleep(std.time.millis(5)) }
         for ev in ready {
             let k = ev.token.raw
             if k == BELL { bleet.sys.silence(w.bell) }
+            if k == 4 && w.open[4] {
+                loop {
+                    let .Some(g) = bleet.sys.take(w.fd[4], false) else { break }
+                    if g.words == "way" && g.fds.len() == 1 && w.fd[2] < 0 { w.fd[2] = g.fds[0]; w.watch(2); continue }
+                    for f in g.fds { let _ = bleet.sys.C.close(f) }
+                    if g.words == "go" { w.go = true }
+                    // The agent gave it up, or is gone. Whoever sent the job looks elsewhere then.
+                    if g.words.is_empty() { w.close(4); if !w.go { return .None }; break }
+                }
+            }
             if k == 2 && w.open[2] {
                 loop {
                     let .Some(g) = bleet.sys.take(w.fd[2], false) else { break }
                     if g.words.is_empty() { w.close(2); break }
-                    if !w.hear(g, dir, spec, user) { return say(log, "cannot put the job inside its limits") }
-                    if w.pid > 0 && spec.stdin && w.bell < 0 && !typing {
-                        typing = true
-                        w.bell = bleet.sys.bell()
-                        if bleet.sys.rings_for(w.bell, typed_at(dir)) { let _ = try std.sys.Poll.register(mut w.poller, w.bell, std.sys.Token { raw: BELL }, std.sys.Interest.of(.Readable)) } else { w.bell = -1 }
-                    }
+                    w.hear(g, dir, spec, user)
                 }
             }
             if k > 1 || !w.open[k] { continue }
@@ -163,17 +181,35 @@ priv fn watch(dir: str, spec: Spec, log: i32) -> Note needs { std.sys.Host, blee
                 out.add(if k == 0 { 1 } else { 2 }, b.view_of()[0..n.to_u64()])
             }
         }
+        // Both have to be there: the process that waits, and the word that its files are.
+        if w.go && w.pid > 0 && !w.let_go {
+            w.let_go = true
+            // Whoever finds this knows that the command may have begun.
+            if spec.waits {
+                let mark = bleet.sys.C.open(bleet.sys.cpath("$dir/started"), flags_new(), 0o600) catch { _ => return .Some(say(log, "the disk there is full")) }
+                let _ = bleet.sys.C.close(mark)
+            }
+            if !bleet.sys.give(w.fd[2], "go", []) { return .Some(say(log, "the command could not be started")) }
+            if spec.stdin && w.bell < 0 {
+                typing = true
+                w.bell = bleet.sys.bell()
+                if bleet.sys.rings_for(w.bell, typed_at(dir)) { let _ = try std.sys.Poll.register(mut w.poller, w.bell, std.sys.Token { raw: BELL }, std.sys.Interest.of(.Readable)) } else { w.bell = -1 }
+            }
+        }
+        if w.refused { return if w.go { .Some(say(log, "cannot put the job inside its limits")) } else { .None } }
         // Nobody could tell what is missing, so there is no point in going on.
         if out.cut && !stopped { stopped = true; let _ = bleet.groups.put("${spec.group}/cgroup.kill", "1") }
         // Whoever would have told us how it ended was killed with it.
-        if !w.open[2] && w.pid == 0 { return say(log, "the command could not be started") }
-        if !w.open[2] && w.ended is .None { w.ended = .Some((137, 9)) }
+        if !w.open[2] && w.fd[2] >= 0 && !w.let_go { return if w.go { .Some(say(log, "the command could not be started")) } else { .None } }
+        if !w.open[2] && w.let_go && w.ended is .None { w.ended = .Some((137, 9)) }
         if w.ended is .Some(_) && until == 0 { until = std.sys.Clock.now() / 1_000_000 + AFTER_MS }
         if typing && w.pid > 0 && w.ended is .None { typing = w.feed(dir, mut fed) }
     }
     let (code, signal) = w.ended ?? (125, 0)
-    Note { code, signal, cut: out.cut }
+    .Some(Note { code, signal, cut: out.cut })
 }
+
+priv fn flags_new() -> i32 { std.os.O_WRONLY | std.os.O_CREAT | std.os.O_CLOEXEC }
 
 priv fn enter(group: str, pid: u64) -> bool needs { bleet.sys.C } { bleet.groups.put("$group/cgroup.procs", "$pid") }
 
@@ -182,18 +218,18 @@ priv fn Watch.watch(mut w: Watch, k: u64) needs { std.sys.Poll } {
 }
 
 /// Takes one message of the first process. Its number is the kernel's word and never its own: whoever could
-/// name a number could have any process moved into the job, and killed with it. False when it cannot go on.
-priv fn Watch.hear(mut w: Watch, g: bleet.sys.Given, dir: str, spec: Spec, user: u64) -> bool needs { std.sys.Host, bleet.sys.C } {
+/// name a number could have any process moved into the job, and killed with it.
+priv fn Watch.hear(mut w: Watch, g: bleet.sys.Given, dir: str, spec: Spec, user: u64) needs { std.sys.Host, bleet.sys.C } {
     let word = bleet.sample.words(g.words)
     let first = word.len() > 0 && word[0] == "here" && w.pid == 0 && g.pid > 1 && g.uid == user && g.fds.len() == (if spec.stdin { 3 } else { 2 })
     if !first {
         for f in g.fds { let _ = bleet.sys.C.close(f) }
-        if g.pid != w.pid || g.uid != user || word.len() < 2 { return true }
-        let n = std.num.parse_u64(word[1]) ?? return true
+        if g.pid != w.pid || g.uid != user || word.len() < 2 { return }
+        let n = std.num.parse_u64(word[1]) ?? return
         // For signals. They go nowhere but to what is inside this job, whatever the number.
         if word[0] == "runs" { let _ = bleet.sys.replace_private("$dir/pid", "$n") }
         if word[0] == "ended" && word.len() > 2 && w.ended is .None { w.ended = .Some((n, std.num.parse_u64(word[2]) ?? 0)) }
-        return true
+        return
     }
     for i in 0..g.fds.len() {
         let k: u64 = if i == 2 { 3 } else { i }
@@ -203,22 +239,24 @@ priv fn Watch.hear(mut w: Watch, g: bleet.sys.Given, dir: str, spec: Spec, user:
         if k < 2 { w.watch(k) }
     }
     // Outside its limits it does not run at all.
-    if !let_go(w.fd[2], spec, g.pid) { return false }
+    if !contain(spec, g.pid) { w.refused = true; return }
     w.pid = g.pid
-    true
 }
 
-/// Puts the process that waits to become the job inside its limits, sees that it is there, and lets it go.
-priv fn let_go(to: i32, spec: Spec, pid: u64) -> bool needs { std.sys.Host, bleet.sys.C } {
+priv fn groups_of(spec: Spec) -> bleet.groups.Groups { bleet.groups.Groups { base: spec.group[0..spec.group.len() - std.num.min(spec.group.len(), "/jobs/${spec.id}".len())].clone(), why_not: "" } }
+
+/// Puts the process that waits to become the job inside its limits, and sees that it is there. The kernel takes a
+/// few milliseconds for it.
+priv fn contain(spec: Spec, pid: u64) -> bool needs { std.sys.Host, bleet.sys.C } {
     let put = enter(spec.group, pid)
     for _ in 0..40 {
         if put { break }
         std.sys.Clock.sleep(std.time.millis(100))
         // When the agent starts again, systemd clears away groups that nobody is in yet.
-        let g = bleet.groups.Groups { base: spec.group[0..spec.group.len() - std.num.min(spec.group.len(), "/jobs/${spec.id}".len())].clone(), why_not: "" }
+        let g = groups_of(spec)
         put = g.make(spec.id, spec.cores, spec.memory_mb) && enter(spec.group, pid)
     }
-    put && bleet.sys.text("/proc/$pid/cgroup").trim().ends_with("/jobs/${spec.id}") && bleet.sys.give(to, "go", [])
+    put && bleet.sys.text("/proc/$pid/cgroup").trim().ends_with("/jobs/${spec.id}")
 }
 
 /// Passes on what the agent put in `stdin`. The file `stdin.end` says that nothing more comes. False when

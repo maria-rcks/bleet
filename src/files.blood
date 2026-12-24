@@ -294,7 +294,8 @@ pub fn Memory.load(path: str) -> Memory needs { std.sys.Fs } {
     m
 }
 
-pub fn Memory.save(mut m: Memory, path: str) needs { std.sys.Fs } {
+/// It does not wait for the disk: what is lost is only read again, and after a power cut it does not count anyway.
+pub fn Memory.save(mut m: Memory, path: str) needs { std.sys.Fs, bleet.sys.C } {
     let b = std.bytes.Bytes.new()
     b.push_str(heading())
     m.of.for_each({ k, v =>
@@ -306,9 +307,7 @@ pub fn Memory.save(mut m: Memory, path: str) needs { std.sys.Fs } {
         b.push_u32_le(k.len().to_u32())
         b.push_str(k)
     })
-    let beside = "$path.new"
-    let done = try { std.sys.Fs.write(beside, b.into_vec())?; std.sys.Fs.rename(beside, path)? }
-    if done is .Ok(_) { m.changed = false }
+    if bleet.sys.replace_bytes(path, b) { m.changed = false }
 }
 
 /// The list as it travels.
@@ -425,6 +424,8 @@ pub struct Sender {
     pub sent: u64, pub total: u64,
     /// Bytes had to wait for the network once, so the rest is worth compressing.
     pub slow: bool,
+    /// When the first of them went.
+    pub began: u64 = 0,
     /// Pieces to send as they are, after one that did not get smaller.
     pub skip: u64,
     /// Hashes of what is sent, for a list that has none, and what is noted of each file.

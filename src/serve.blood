@@ -109,6 +109,11 @@ pub struct Job {
     broken: str,
     /// A signal that came before the command was there.
     owed: u64,
+    /// Our end of the way between its helper and its keeper, until the keeper has it, and the one to the keeper,
+    /// until all files are there.
+    way: i32 = -1, keeper: i32 = -1,
+    /// It is from before a restart of the agent.
+    adopted: bool = false,
 }
 
 pub struct Serve {
@@ -178,6 +183,7 @@ pub fn run() needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys }
     if s.door >= 0 { let _ = try std.sys.Poll.register(mut s.poller, s.door, std.sys.Token { raw: DOOR }, readable) }
     if s.bell >= 0 { let _ = try std.sys.Poll.register(mut s.poller, s.bell, std.sys.Token { raw: BELL }, readable) }
     let rested: u64 = 0
+    let rings: (u64, u64) = (0, 0)
     // Whatever ends it without a word, such as SIGKILL, shows at the next start.
     let mark = "${cfg.dir}/running"
     if bleet.sys.look(mark) is .Some(st) { log("the one before (process ${bleet.sys.text(mark).trim()}) ended without a word, after ${stamp(st.modified.ns)}") }
@@ -198,6 +204,10 @@ pub fn run() needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys }
             let t = ev.token.raw
             if t == BELL {
                 if !bleet.sys.rang(s.bell) { continue }
+                // The end of a job comes right after the last of its output. Only one that goes on and on has to wait.
+                if s.now - rings.0 > QUIET_MS { rings = (s.now, 0) }
+                rings.1 += 1
+                if rings.1 < 4 { continue }
                 let _ = try std.sys.Poll.deregister(mut s.poller, s.bell)
                 rested = s.now + QUIET_MS
             } else if t == DOOR { s.accept_local() } else if t == LISTENER { s.accept() } else if t == PAGE { s.accept_page() } else if t == SIGNALS {
