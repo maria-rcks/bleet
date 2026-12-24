@@ -24,6 +24,8 @@ bleet: 3 files came back
 
 Build it with `blood pkg fetch` and then `blood build bleet.main --opt s -o ./bleet` (Blood 0.0.22, clang 16 or newer, lld).
 
+The same source gives the same file, byte for byte, with the same tools and in a fresh clone. On Ubuntu 24.04 with Blood 0.0.22, clang 18.1.3, LLD 18.1.3 and GCC 13.3.0 (for the files a program starts with), the source of commit f4567d5 gives 2,278,208 bytes with the sha256 `a7401cbea1ea30175b5112852c7a036a8beba79157d41589c3fb0c553a39b596`. Two things change the file. Without lld, Blood links with GNU ld, and the file is 2.5 MB. And in a folder where another version was built before, the compiler reuses that work and puts the functions in another order: delete `.blood` there before you compare.
+
 A machine that takes jobs needs Linux with systemd, `sudo` and OpenSSL 3. One that sends them needs OpenSSL 3, and `git` for folders that are git checkouts. The page shows more where there are `sqlite3` and `curl`. For a Mac, run `docs/build-mac.sh DIR` on Linux: that program has OpenSSL inside and needs nothing installed.
 
 1. Put it at `/usr/local/bin/bleet` on every machine.
