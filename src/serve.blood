@@ -104,8 +104,39 @@ pub struct Conn {
 }
 
 pub struct Peer { pub state: Option<bleet.talk.State>, pub heard: u64, pub since: i64, pub clock_off_s: i64, conn: u64, dial_at: u64, pub runs: bleet.runs.Held,
-    /// When it was last told how we are, and how long its answer took.
-    told: u64 = 0, took: u64 = 0,
+    /// When it was last told something that it answers, by the clock and not by the turn.
+    told: u64 = 0, way: Way = Way { took: [] },
+}
+
+/// How long the last answers of a machine took. Our own work, its work and a busy host can only make them longer, so
+/// the shortest says how far away it is.
+struct Way { took: Vec<u64> }
+
+const ANSWERS: u64 = 8
+
+fn Way.note(mut w: Way, ms: u64) {
+    if w.took.len() >= ANSWERS { let _ = try w.took.remove(0) }
+    w.took.push(ms)
+}
+
+/// 0 while nothing is known.
+fn Way.length(w: Way) -> u64 {
+    let least = std.u64.MAX
+    for t in w.took { least = std.num.min(least, t) }
+    if w.took.is_empty() { 0 } else { least }
+}
+
+test "one late answer does not make a machine far, and one that is far stays so" {
+    let near = Way { took: [] }
+    assert near.length() == 0
+    near.note(40)
+    near.note(2)
+    for late in [80u64, 300, 16, 1000, 25] { near.note(late); assert near.length() == 2 }
+    let far = Way { took: [] }
+    for t in [152u64, 150, 900, 151, 160, 155, 150, 170, 153, 158] { far.note(t); assert far.length() >= 150 }
+    // It moved: after a while only the new way counts.
+    for _ in 0..8 { near.note(90) }
+    assert near.length() == 90 && near.took.len() == ANSWERS
 }
 
 @derive(Copy, Eq)
@@ -381,7 +412,7 @@ priv fn Serve.accept_local(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutu
         if fd == -1 { return }
         if fd < 0 { continue }
         let i = s.add(bleet.wire.plain(fd, "command", s.now), .Local)
-        s.conns[i].w.send_json(bleet.talk.HELLO, bleet.door.Hello { name: s.state.name.clone(), early: [s.cfg.machines[p].name.clone() for p in 0..s.peers.len() if s.hears(p, 1)], tight: [s.cfg.machines[p].name.clone() for p in 0..s.peers.len() if s.hears(p, 3)], far: [s.cfg.machines[p].name.clone() for p in 0..s.peers.len() if s.peers[p].took >= bleet.run.FAR_MS] })
+        s.conns[i].w.send_json(bleet.talk.HELLO, bleet.door.Hello { name: s.state.name.clone(), early: [s.cfg.machines[p].name.clone() for p in 0..s.peers.len() if s.hears(p, 1)], tight: [s.cfg.machines[p].name.clone() for p in 0..s.peers.len() if s.hears(p, 3)], far: [s.cfg.machines[p].name.clone() for p in 0..s.peers.len() if s.peers[p].way.length() >= bleet.run.FAR_MS] })
         s.conns[i].w.flush(s.now)
     }
 }
@@ -857,10 +888,10 @@ priv fn Serve.tell_peers(mut s: Serve, all: bool) needs { std.sys.Host, bleet.sy
             let w = bleet.wire.dial(s.circle, to.address, to.name, s.now) catch { _ => continue }
             s.peers[p].conn = s.add(move w, .Peer(p))
         } else if s.conns[c].w.is_open() && s.conns[c].w.waiting() < BACKLOG {
-            if !all && s.peers[p].state is .Some(had) && had.speaks >= 2 { s.conns[c].w.send(bleet.talk.ALIVE, ""); continue }
+            if !all && s.peers[p].state is .Some(had) && had.speaks >= 2 { s.conns[c].w.send(bleet.talk.ALIVE, ""); s.ask_way(p, c); continue }
             let st = s.state_for(s.cfg.machines[p].name)
             s.conns[c].w.send_json(bleet.talk.STATE, st)
-            if s.peers[p].told == 0 { s.peers[p].told = s.now }
+            s.ask_way(p, c)
             s.tell_runs(c, p)
         }
     }
@@ -896,16 +927,30 @@ priv fn Serve.hear_state(mut s: Serve, i: u64, body: [u8]) needs { std.sys.Host,
     s.peers[p].state = .Some(st)
     s.peers[p].heard = s.now
     s.peers[p].clock_off_s = off
-    // It answers at once, so this is how far away it is.
-    if s.peers[p].conn == i && s.peers[p].told > 0 { s.peers[p].took = s.now - s.peers[p].told; s.peers[p].told = 0 }
+    s.hear_way(p, i)
     if s.conns[i].role == .Called && s.conns[i].w.waiting() < BACKLOG { let mine = s.state_for(who); s.conns[i].w.send_json(bleet.talk.STATE, mine); s.tell_runs(i, p) }
 }
 
+/// It answers at once what it is told now, so the time until then says how far away it is. Nothing of our own work
+/// may come between.
+priv fn Serve.ask_way(mut s: Serve, p: u64, c: u64) needs { std.sys.Host, bleet.sys.C } {
+    if s.peers[p].told > 0 { return }
+    s.peers[p].told = std.sys.Clock.now() / 1_000_000
+    s.conns[c].w.flush(s.now)
+}
+
+priv fn Serve.hear_way(mut s: Serve, p: u64, i: u64) needs { std.sys.Host } {
+    if s.peers[p].conn != i || s.peers[p].told == 0 { return }
+    s.peers[p].way.note((std.sys.Clock.now() / 1_000_000).saturating_sub(s.peers[p].told))
+    s.peers[p].told = 0
+}
+
 /// A machine that rests is there. What it said last about itself still holds.
-priv fn Serve.hear_alive(mut s: Serve, i: u64) needs { mutual.Native } {
+priv fn Serve.hear_alive(mut s: Serve, i: u64) needs { mutual.Native, std.sys.Host } {
     let .Some(p) = s.cfg.at(s.conns[i].w.who) else { return }
     if p == s.me { return }
     if s.peers[p].state is .Some(_) { s.peers[p].heard = s.now }
+    s.hear_way(p, i)
     if s.conns[i].role == .Called { s.conns[i].w.send(bleet.talk.ALIVE, "") }
 }
 
