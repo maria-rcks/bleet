@@ -356,6 +356,9 @@ pub fn wall_ns() -> i64 needs { C } {
 
 pub fn pause_ms(n: i32) needs { C } { let none: [u8; 8] = [0; 8]; let _ = C.poll(mut none, 0, n) }
 
+/// Waits until the bytes of a file are on the disk, and for nothing else.
+pub fn datasync(fd: i32) -> bool needs { C } { if std.os.linux() { C.linux_datasync(fd) == 0 } else { C.fsync(fd) == 0 } }
+
 /// Gives memory that is not in use back to the system.
 pub fn trim() needs { C } { if std.os.linux() { let _ = C.linux_trim(0) } }
 

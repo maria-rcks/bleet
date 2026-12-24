@@ -47,7 +47,7 @@ priv fn enter_ledger(spec: Spec) -> bool needs { bleet.sys.C } {
     let words = "job ${spec.id} ${spec.from} ${spec.boot} "
     if spec.slot < 0 || spec.slot.to_u64() >= PLACES || words.len() > ENTRY { return false }
     let fd = bleet.sys.C.open(bleet.sys.cpath(spec.ledger), std.os.O_WRONLY | std.os.O_CLOEXEC, 0) catch { _ => return false }
-    let ok = (bleet.sys.C.pwrite(fd, entry(words), spec.slot * PLACE.to_i64()) ?? 0) == ENTRY.to_i64() && bleet.sys.C.linux_datasync(fd) == 0
+    let ok = (bleet.sys.C.pwrite(fd, entry(words), spec.slot * PLACE.to_i64()) ?? 0) == ENTRY.to_i64() && bleet.sys.datasync(fd)
     let _ = bleet.sys.C.close(fd)
     ok
 }
