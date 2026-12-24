@@ -359,6 +359,8 @@ priv fn Run.choose(mut r: Run, signals: std.sys.SignalWatcher, move begun: Optio
                 t.hear(m, t0)
                 if t.stage == .Offered && first == 0 { first = t0 }
             }
+            // One that had heard us a moment ago is worth another call: its agent may only be starting again.
+            if t.w.is_dead() && (t.stage == .Asked || t.stage == .Waiting || t.stage == .Offered) && r.lost == 0 { r.lost = t0 }
             if t.stage != .Out && (t.w.is_dead() || t.stage == .Dialing && t0 - t.since > DIAL_MS || t0 - t.w.heard > DEAD_MS) {
                 t.w.close()
                 t.stage = .Out

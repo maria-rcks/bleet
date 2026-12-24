@@ -260,6 +260,9 @@ priv fn Serve.pass_on(mut s: Serve, i: u64, m: bleet.wire.Message) needs { std.s
 }
 
 priv fn Serve.hear_ask(mut s: Serve, i: u64, body: [u8]) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    // Room is judged by what is known of this machine, and that may be old.
+    s.stirred = s.now
+    if s.now - s.sampled > 2 * EVERY_MS { s.measure() }
     let .Ok(ask) = try std.json.decode_bytes<bleet.talk.Ask>(body) else { return }
     if !s.conns[i].job.is_empty() || s.conns[i].ask is .Some(_) { return }
     let early = ask.early
@@ -402,7 +405,8 @@ priv fn Serve.hear_attach(mut s: Serve, i: u64, body: [u8]) needs { std.sys.Host
         s.conns[i].log_at = a.at
         if a.look { return }
         if s.jobs[j].hands != NONE { s.join(i, s.jobs[j].hands) }
-        if s.jobs[j].spec.stdin { s.tell_input(i, j, true) }
+        // Whether it ever began has to be known first.
+        if s.jobs[j].spec.stdin && !s.is_open_question(j) { s.tell_input(i, j, true) }
     } else {
         if !a.look && bleet.talk.is_job(a.id) {
             s.vain = [v.clone() for v in s.vain if s.now - v.1 < VAIN_MS]
@@ -561,6 +565,9 @@ fn Serve.follow_jobs(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Nat
     }
 }
 
+/// Whether nobody knows yet if the command of a job from before our start was let go.
+priv fn Serve.is_open_question(s: Serve, j: u64) -> bool { s.jobs[j].spec.waits && s.jobs[j].adopted && s.jobs[j].stage == .Running && s.jobs[j].spec.boot == s.boot }
+
 priv fn Serve.look_after(mut s: Serve, j: u64) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
     let dir = s.job_dir(j)
     let id = s.jobs[j].spec.id.clone()
@@ -583,8 +590,11 @@ priv fn Serve.look_after(mut s: Serve, j: u64) needs { std.sys.Host, bleet.sys.C
     }
     // One that was only made ready when the agent ended. Its keeper goes without starting it. After a power cut
     // nobody can tell any more, and then it counts as lost.
-    if s.jobs[j].spec.waits && s.jobs[j].adopted && s.jobs[j].spec.boot == s.boot {
-        if bleet.sys.look("$dir/started") is .Some(_) { s.jobs[j].adopted = false } else if s.now - s.jobs[j].since > 500 && !bleet.keeper.is_kept(dir) && bleet.sys.look("$dir/started") is .None { s.never_began(j); return } else { return }
+    if s.is_open_question(j) {
+        if bleet.sys.look("$dir/started") is .Some(_) {
+            s.jobs[j].adopted = false
+            if s.jobs[j].spec.stdin && s.caller_of(id) is .Some(i) { s.tell_input(i, j, true) }
+        } else if s.now - s.jobs[j].since > 500 && !bleet.keeper.is_kept(dir) && bleet.sys.look("$dir/started") is .None { s.never_began(j); return } else { return }
     }
     let note = bleet.keeper.read_note(dir)
     if note is .None {

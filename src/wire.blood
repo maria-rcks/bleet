@@ -31,6 +31,8 @@ priv const HEAD: u64 = 5
 /// No message grows larger than this. A list of 300,000 files fits.
 const LONGEST: u64 = 64 << 20
 priv const ROOM: u64 = 131_072
+/// Room for what a connection says that has little to say.
+priv const LITTLE: u64 = 4_096
 
 priv fn blank(fd: i32, phase: Phase, now: u64) -> Wire { Wire { fd, phase, heard: now, sent: now, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), room: std.bytes.Bytes.new() } }
 
@@ -135,13 +137,17 @@ pub fn Wire.pump(mut w: Wire, now: u64, fleet: bleet.config.Config, mut got: Vec
 /// Takes what has arrived. False when there is nothing more for now.
 priv fn Wire.fill(mut w: Wire, now: u64, fleet: bleet.config.Config) -> bool needs { bleet.sys.C, mutual.Native } {
     if w.rx_at > 0 { w.rx.consume(w.rx_at); w.rx_at = 0 }
-    if w.room.len() != ROOM { w.room.resize(ROOM, 0) }
-    let n: i64 = try { bleet.sys.C.recv(w.fd, mut w.room.slice_mut(0, ROOM), bleet.sys.NONBLOCK)? } catch { e => if bleet.sys.is_later(e) { -1 } else { 0 } }
+    if w.room.is_empty() { w.room.resize(LITTLE, 0) }
+    let room = w.room.len()
+    let n: i64 = try { bleet.sys.C.recv(w.fd, mut w.room.slice_mut(0, room), bleet.sys.NONBLOCK)? } catch { e => if bleet.sys.is_later(e) { -1 } else { 0 } }
     if n < 0 { return false }
     if n == 0 { w.phase = .Dead; return false }
     w.heard = now
-    let .Some(t) = w.tls else { w.rx.push_bytes(w.room.view_of()[0..n.to_u64()]); return n >= 65536 }
+    // More may be there when it filled the room, and then the next piece gets more room.
+    let full = n.to_u64() >= std.num.min(room, 65536)
+    let .Some(t) = w.tls else { w.rx.push_bytes(w.room.view_of()[0..n.to_u64()]); if room < ROOM && full { w.room.resize(ROOM, 0) }; return full }
     if !t.give(w.room.view_of()[0..n.to_u64()]) { w.phase = .Dead; return false }
+    if room < ROOM && full { w.room.resize(ROOM, 0) }
     if w.phase != .Open {
         w.shake()
         if w.phase == .Open {
@@ -162,7 +168,14 @@ priv fn Wire.fill(mut w: Wire, now: u64, fleet: bleet.config.Config) -> bool nee
         }
         open.take(mut w.tx)
     }
-    n >= 65536
+    full
+}
+
+/// Gives back the memory that a busy moment needed.
+pub fn Wire.slim(mut w: Wire) {
+    if w.room.len() > LITTLE { w.room = std.bytes.Bytes.new() }
+    if w.rx.len() == w.rx_at { w.rx = std.bytes.Bytes.new(); w.rx_at = 0 }
+    if w.tx.len() == w.tx_at { w.tx = std.bytes.Bytes.new(); w.tx_at = 0 }
 }
 
 pub fn Wire.flush(mut w: Wire, now: u64) needs { bleet.sys.C } {

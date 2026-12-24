@@ -8,18 +8,22 @@ pub struct Sampler {
     priv own: Map<str, u64>, priv own_at: u64,
     priv eaters: Vec<bleet.talk.Eater>, priv agents: Vec<bleet.talk.Eater>,
     priv services: Vec<bleet.talk.Service>, priv others: Vec<bleet.talk.Service>, priv running: u64, priv known: bool, priv services_at: u64,
+    /// The system manager tells when a service changes, and whether it has.
+    pub told: bool, pub news: bool,
     priv disks: Vec<str>, priv heat_at: str,
 }
 
 const PROCS_MS: u64 = 10_000
 const OWN_MS: u64 = 60_000
 const SERVICES_MS: u64 = 30_000
+/// The same while nothing is said to have changed.
+const UNCHANGED_MS: u64 = 600_000
 /// Clock ticks per second in `/proc`. Linux fixes it at 100 for every program.
 const TICK: u64 = 100
 const AGENTS: [str; 11] = ["claude", "codex", "opencode", "gemini", "cursor-agent", "agy", "pi", "grok", "amp", "aider", "goose"]
 
 pub fn Sampler.new() -> Sampler needs { std.sys.Fs } {
-    Sampler { each: [], busy: 0, total: 0, steal: 0, procs_at: 0, procs: Map.new(), own: Map.new(), own_at: 0, eaters: [], agents: [], services: [], others: [], running: 0, known: false, services_at: 0, // A Mac shows one disk several times. This is the part that fills up.
+    Sampler { each: [], busy: 0, total: 0, steal: 0, procs_at: 0, procs: Map.new(), own: Map.new(), own_at: 0, eaters: [], agents: [], services: [], others: [], running: 0, known: false, services_at: 0, told: false, news: false, // A Mac shows one disk several times. This is the part that fills up.
         disks: if std.os.target() is .MacOs { ["/System/Volumes/Data"] } else { mounts(bleet.sys.text("/proc/self/mounts")) }, heat_at: heat_file() }
 }
 
@@ -234,6 +238,7 @@ fn read_units(text: str, meant: Vec<str>) -> Option<Units> {
 
 priv fn Sampler.units(mut s: Sampler, now: u64, meant: Vec<str>) needs { std.sys.Process } {
     s.services_at = now
+    s.news = false
     let all = Units { meant: [], failed: [], seen: [], running: 0 }
     s.known = false
     for user in [false, true] {
@@ -257,14 +262,15 @@ priv fn Sampler.units(mut s: Sampler, now: u64, meant: Vec<str>) needs { std.sys
 }
 
 /// Fills in everything that is about the machine and not about jobs.
-pub fn Sampler.read(mut s: Sampler, now: u64, meant: Vec<str>, mut to: bleet.talk.State) needs { std.sys.Fs, std.sys.Process, bleet.sys.C } {
+/// With `rests` nobody sees which programs run, and that is what takes the most time.
+pub fn Sampler.read(mut s: Sampler, now: u64, meant: Vec<str>, rests: bool, mut to: bleet.talk.State) needs { std.sys.Fs, std.sys.Process, bleet.sys.C } {
     to.os = if std.os.linux() { "linux" } else { "macos" }
     to.up_s = bleet.sys.boot_s()
     if std.os.target() is .MacOs { s.read_mac(mut to) } else { s.read_linux(mut to) }
     to.disks = []
     for d in s.disks { if bleet.sys.disk(d) is .Some(x) && x.0 >= 1 << 30 { to.disks.push(bleet.talk.Disk { at: place(d), total_mb: x.0 >> 20, free_mb: x.1 >> 20 }) } }
-    if s.procs_at == 0 || now - s.procs_at >= PROCS_MS { s.programs(now) }
-    if std.os.linux() && (s.services_at == 0 || now - s.services_at >= SERVICES_MS) { s.units(now, meant) }
+    if s.procs_at == 0 || !rests && now - s.procs_at >= PROCS_MS { s.programs(now) }
+    if std.os.linux() && (s.services_at == 0 || now - s.services_at >= (if s.told && !s.news { UNCHANGED_MS } else { SERVICES_MS })) { s.units(now, meant) }
     to.eaters = s.eaters.clone()
     to.agents = s.agents.clone()
     to.services = s.services.clone()
@@ -347,9 +353,9 @@ test "this machine can be read" {
     provide { std.sys.Host, bleet.sys.C } {
         let s = Sampler.new()
         let st = bleet.talk.State { name: "x" }
-        s.read(1000, [], mut st)
+        s.read(1000, [], false, mut st)
         std.sys.Clock.sleep(std.time.millis(120))
-        s.read(12000, [], mut st)
+        s.read(12000, [], false, mut st)
         assert st.cores > 0 && st.memory_mb > 100 && st.cpu <= 1000 && !st.disks.is_empty() && !st.eaters.is_empty()
     }
 }

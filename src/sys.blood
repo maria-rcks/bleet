@@ -50,6 +50,7 @@ pub shareable extern service C {
     fn poll(@ptr mut fds: [u8], n: u64, ms: i32) -> i32 = "poll";
     fn fsync(fd: i32) -> i32 = "fsync";
     fn malloc(n: u64) -> u64 = "malloc";
+    @target(os: "linux") fn linux_trim(keep: u64) -> i32 = "malloc_trim";
     fn free(at: u64) = "free";
     fn copy_out(to: u64, @ptr from: [u8], n: u64) -> u64 = "memcpy";
     fn copy_in(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memmove";
@@ -346,6 +347,9 @@ pub fn wall_ns() -> i64 needs { C } {
 }
 
 pub fn pause_ms(n: i32) needs { C } { let none: [u8; 8] = [0; 8]; let _ = C.poll(mut none, 0, n) }
+
+/// Gives memory that is not in use back to the system.
+pub fn trim() needs { C } { if std.os.linux() { let _ = C.linux_trim(0) } }
 
 /// Names this run of the machine. Empty where the system has no such name.
 pub fn boot_id() -> str needs { std.sys.Fs } { text("/proc/sys/kernel/random/boot_id").trim().clone() }

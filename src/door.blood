@@ -77,7 +77,7 @@ priv fn caller(fd: i32) -> Option<u32> needs { bleet.sys.C } {
     }
 }
 
-priv fn knock(at: str) -> i32 needs { bleet.sys.C } {
+pub fn knock(at: str) -> i32 needs { bleet.sys.C } {
     if at.is_empty() || at.len() > LONGEST { return -1 }
     let fd = socket()
     if fd < 0 { return -1 }

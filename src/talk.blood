@@ -27,6 +27,8 @@ pub const SEAL: u8 = 44
 /// says whether one of them changed while it was read. Nothing starts before.
 pub const STREAM: u8 = 45
 pub const LAST: u8 = 46
+/// From an agent that rests, instead of its whole state. The answer is the same word.
+pub const ALIVE: u8 = 47
 /// Asks for every machine's state, and carries the answer.
 pub const ALL: u8 = 7
 // To the machine that runs the job.
@@ -179,8 +181,10 @@ pub struct State {
     /// What the owner has been told already, so that only one machine tells it.
     pub told: Vec<str> = [], pub tells: bool = false,
     pub boats: Vec<Boat> = [], pub boat_cents: u64 = 0, pub boat_since: i64 = 0, pub boat_known: bool = false,
-    /// What this agent understands: 1 is `Ask.early`.
+    /// What this agent understands: 1 is `Ask.early`, 2 also `ALIVE`.
     pub speaks: u64 = 0,
+    /// Somebody looks at the fleet from this machine right now, so the others measure often.
+    pub eyes: bool = false,
     /// What jobs may use at most, and right now.
     pub takes: bool = false, pub limit_cores: u64 = 0, pub limit_mb: u64 = 0, pub cap_cores: u64 = 0, pub why_not: str = "",
 }
@@ -273,7 +277,7 @@ test "a state from a newer machine is still read" {
 }
 
 test "no two messages have the same number" {
-    let all: Vec<u8> = [STATE, RUNS, PING, DATA, ZDATA, FILES, WANT, ALL, ASK, TAKE, INPUT, INPUT_END, FETCHED, SIGNAL, ATTACH, BACK, STOP, WORK, READY, SWEEP, OFFER, WAIT, NO, STARTED, LOG, END, OK, NOTE, REST, HELLO, VIA, AFRESH, ALL_FILES, SEAL, STREAM, LAST, INPUT_AT]
+    let all: Vec<u8> = [STATE, RUNS, PING, DATA, ZDATA, FILES, WANT, ALL, ASK, TAKE, INPUT, INPUT_END, FETCHED, SIGNAL, ATTACH, BACK, STOP, WORK, READY, SWEEP, OFFER, WAIT, NO, STARTED, LOG, END, OK, NOTE, REST, HELLO, VIA, AFRESH, ALL_FILES, SEAL, STREAM, LAST, ALIVE, INPUT_AT]
     let seen: Set<u8> = Set.new()
     for k in all { assert seen.insert(k) }
 }

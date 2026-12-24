@@ -131,6 +131,9 @@ pub fn Web.reply(mut w: Web, t: u64, a: Answer) {
 
 pub fn Web.wants_news(w: Web, now: u64) -> bool { now - w.told >= NEWS_MS && w.all.any({ h => h.fd >= 0 && h.stream }) }
 
+/// Whether a page is open.
+pub fn Web.is_open(w: Web) -> bool { w.all.any({ h => h.fd >= 0 && h.stream }) }
+
 pub fn Web.news(mut w: Web, text: str, now: u64) {
     w.told = now
     for h in mut w.all {

@@ -60,6 +60,9 @@ fn read(text: str) -> System {
     out
 }
 
+/// Whether this machine has `bloodos` at all.
+pub fn is_here() -> bool needs { std.sys.Host } { (std.sys.Fs.exists("/usr/local/sbin/bloodos") ?? false) || std.sys.which("bloodos", .AllowScripts) is .Some(_) }
+
 /// `bleet __health <file>`: asks once and writes the answer down. It can take seconds, and the agent
 /// does not wait for it.
 pub fn ask(path: str) -> u8 needs { std.sys.Host } {

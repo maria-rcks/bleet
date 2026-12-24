@@ -1,0 +1,133 @@
+/// Word from the system manager that a service has changed, over its message bus. So nobody has to ask it again
+/// and again. What the word says does not matter here: it is only a reason to look.
+namespace bleet.news
+
+/// One bus: the system's, or this user's. `fd` is -1 when there is none, and then somebody has to ask.
+pub struct Bus { pub fd: i32, priv rx: std.bytes.Bytes }
+
+priv const DBUS: str = "org.freedesktop.DBus"
+priv const SYSTEMD: str = "org.freedesktop.systemd1"
+
+pub fn paths() -> Vec<str> needs { std.sys.Env } {
+    ["/run/dbus/system_bus_socket", "${std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/run/user/0"}/bus"]
+}
+
+priv fn even(mut b: std.bytes.Bytes) { while b.len() % 8 != 0 { b.push_byte(0) } }
+
+priv fn field(mut f: std.bytes.Bytes, code: u8, kind: str, value: str) {
+    even(mut f)
+    f.push_byte(code)
+    f.push_byte(1)
+    f.push_str(kind)
+    f.push_byte(0)
+    if kind == "g" { f.push_byte(value.len().to_u8()) } else { f.push_u32_le(value.len().to_u32()) }
+    f.push_str(value)
+    f.push_byte(0)
+}
+
+/// A call as the bus wants it, with one word or none.
+priv fn call(serial: u32, to: str, path: str, face: str, name: str, word: str) -> std.bytes.Bytes {
+    let f = std.bytes.Bytes.new()
+    field(mut f, 1, "o", path)
+    field(mut f, 2, "s", face)
+    field(mut f, 3, "s", name)
+    field(mut f, 6, "s", to)
+    let body = std.bytes.Bytes.new()
+    if !word.is_empty() {
+        field(mut f, 8, "g", "s")
+        body.push_u32_le(word.len().to_u32())
+        body.push_str(word)
+        body.push_byte(0)
+    }
+    let b = std.bytes.Bytes.new()
+    // Little end first, a call, no flags, version 1.
+    b.push_bytes([108, 1, 0, 1])
+    b.push_u32_le(body.len().to_u32())
+    b.push_u32_le(serial)
+    b.push_u32_le(f.len().to_u32())
+    b.push_bytes(f)
+    even(mut b)
+    b.push_bytes(body)
+    b
+}
+
+/// Asks to be told. It does not wait for the answers.
+pub fn open(path: str) -> Bus needs { bleet.sys.C } {
+    let none = Bus { fd: -1, rx: std.bytes.Bytes.new() }
+    if !std.os.linux() { return none }
+    let fd = bleet.door.knock(path)
+    if fd < 0 { return none }
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0)
+    b.push_str("AUTH EXTERNAL ${std.enc.hex_str(std.bytes.of_str("${bleet.sys.C.getuid()}"))}\r\nBEGIN\r\n")
+    b.push_bytes(call(1, DBUS, "/org/freedesktop/DBus", DBUS, "Hello", ""))
+    b.push_bytes(call(2, DBUS, "/org/freedesktop/DBus", DBUS, "AddMatch", "type='signal',sender='$SYSTEMD',interface='$DBUS.Properties',member='PropertiesChanged',arg0='$SYSTEMD.Service'"))
+    b.push_bytes(call(3, SYSTEMD, "/org/freedesktop/systemd1", "$SYSTEMD.Manager", "Subscribe", ""))
+    let sent = bleet.sys.C.send(fd, b, bleet.sys.NONBLOCK | bleet.sys.NOSIGNAL) catch { _ => 0 }
+    if sent != b.len().to_i64() { let _ = bleet.sys.C.close(fd); return none }
+    Bus { fd, rx: std.bytes.Bytes.new() }
+}
+
+/// Takes what has come. True when a service may have changed. A bus that refuses us or hangs up is closed.
+pub fn Bus.heard(mut b: Bus) -> bool needs { bleet.sys.C } {
+    let room: [u8; 8192] = [0; 8192]
+    for _ in 0..256 {
+        let n: i64 = bleet.sys.C.recv(b.fd, mut room, bleet.sys.NONBLOCK) catch { e => if bleet.sys.is_later(e) { -1 } else { 0 } }
+        if n < 0 { break }
+        if n == 0 { b.close(); return true }
+        b.rx.push_bytes(room[0..n.to_u64()])
+        let sound = b.read()
+        if !sound { b.close(); return true }
+    }
+    true
+}
+
+/// Drops whole messages. False for a refusal, or for what is no message.
+priv fn Bus.read(mut b: Bus) -> bool {
+    loop {
+        let d = b.rx.view_of()
+        if d.len == 0 { return true }
+        // The first word is a line of text, that it knows us.
+        if d[0] == 'O' || d[0] == 'R' {
+            let end = std.bytes.find_byte(d, 0, d.len, '\n')
+            if d[0] == 'R' || d.len > 512 && end >= d.len { return false }
+            if end >= d.len { return true }
+            b.rx.consume(end + 1)
+            continue
+        }
+        if d.len < 16 { return true }
+        let fields = std.bytes.load_u32_le(d, 12).to_u64()
+        let whole = 16 + (fields + 7) / 8 * 8 + std.bytes.load_u32_le(d, 4).to_u64()
+        // 3 is an error.
+        if d[0] != 'l' || d[1] == 3 || whole > 1 << 20 { return false }
+        if d.len < whole { return true }
+        b.rx.consume(whole)
+    }
+}
+
+pub fn Bus.close(mut b: Bus) needs { bleet.sys.C } {
+    if b.fd >= 0 { let _ = bleet.sys.C.close(b.fd) }
+    b.fd = -1
+    b.rx = std.bytes.Bytes.new()
+}
+
+test "news are taken whole, in any pieces, and a refusal ends it" {
+    let m = call(7, DBUS, "/a", DBUS, "Hello", "word")
+    assert m.len() > 16 && m.view_of()[0] == 'l'
+    let all = std.bytes.Bytes.new()
+    all.push_str("OK 0123\r\n")
+    all.push_bytes(m)
+    all.push_bytes(m)
+    for cut: u64 in 0..all.len() {
+        let b = Bus { fd: -1, rx: std.bytes.Bytes.new() }
+        b.rx.push_bytes(all.view_of()[0..cut])
+        assert b.read()
+        b.rx.push_bytes(all.view_of()[cut..all.len()])
+        assert b.read() && b.rx.is_empty()
+    }
+    for bad in ["REJECTED EXTERNAL\r\n", "xxxxxxxxxxxxxxxxxxxxxxxx"] {
+        let b = Bus { fd: -1, rx: std.bytes.Bytes.new() }
+        b.rx.push_str(bad)
+        assert !b.read()
+    }
+}
