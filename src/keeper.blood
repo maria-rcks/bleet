@@ -11,6 +11,74 @@ pub struct Spec {
     pub user: str, pub at: str = "",
     /// It was made ready before its files were there. Only `started` in its folder says that it began.
     pub waits: bool = false,
+    /// Its place in the ledger, or -1.
+    pub ledger: str = "", pub slot: i64 = -1,
+}
+
+/// The ledger is one file with a place for each job that runs. The places are on the disk from the start, so to
+/// write into one waits for nothing else. A file of its own waits for all that was written shortly before, by
+/// anybody. After a power cut the ledger tells which jobs may have begun, also when their own files are gone.
+pub const PLACES: u64 = 256
+priv const PLACE: u64 = 4096
+priv const ENTRY: u64 = 256
+
+/// Makes the ledger where there is none. False when that is not possible.
+pub fn make_ledger(path: str) -> bool needs { std.sys.Fs, bleet.sys.C } {
+    if !std.os.linux() { return false }
+    if bleet.sys.look(path) is .Some(st) && st.kind == .File && st.len == PLACES * PLACE { return true }
+    let b = std.bytes.Bytes.new()
+    b.resize(PLACES * PLACE, ' ')
+    if !bleet.sys.replace_bytes(path, b) { return false }
+    let fd = bleet.sys.C.open(bleet.sys.cpath(path), std.os.O_RDONLY | std.os.O_CLOEXEC, 0) catch { _ => return false }
+    let ok = bleet.sys.C.fsync(fd) == 0
+    let _ = bleet.sys.C.close(fd)
+    ok
+}
+
+priv fn entry(words: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(words)
+    b.resize(ENTRY, ' ')
+    b
+}
+
+/// Writes a job into its place, and waits until it is there for good. False when it is not.
+priv fn enter_ledger(spec: Spec) -> bool needs { bleet.sys.C } {
+    let words = "job ${spec.id} ${spec.from} ${spec.boot} "
+    if spec.slot < 0 || spec.slot.to_u64() >= PLACES || words.len() > ENTRY { return false }
+    let fd = bleet.sys.C.open(bleet.sys.cpath(spec.ledger), std.os.O_WRONLY | std.os.O_CLOEXEC, 0) catch { _ => return false }
+    let ok = (bleet.sys.C.pwrite(fd, entry(words), spec.slot * PLACE.to_i64()) ?? 0) == ENTRY.to_i64() && bleet.sys.C.linux_datasync(fd) == 0
+    let _ = bleet.sys.C.close(fd)
+    ok
+}
+
+/// The job's own files are there for good, so its place is free. This need not reach the disk at once.
+pub fn leave_ledger(spec: Spec) needs { bleet.sys.C } {
+    if spec.slot < 0 { return }
+    let fd = bleet.sys.C.open(bleet.sys.cpath(spec.ledger), std.os.O_WRONLY | std.os.O_CLOEXEC, 0) catch { _ => return }
+    let _ = try bleet.sys.C.pwrite(fd, entry(""), spec.slot * PLACE.to_i64())
+    let _ = bleet.sys.C.close(fd)
+}
+
+/// A job as the ledger knows it: its place, number, sender, and the run of the machine that it belongs to.
+pub struct Entry { pub slot: u64, pub id: str, pub from: str, pub boot: str }
+
+pub fn read_ledger(raw: [u8]) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for k in 0..PLACES {
+        if (k + 1) * PLACE > raw.len { break }
+        let w = bleet.sample.words(std.text.from_utf8_lossy(raw[k * PLACE..k * PLACE + ENTRY]))
+        if w.len() == 4 && w[0] == "job" && bleet.talk.is_job(w[1]) && bleet.config.is_name(w[2]) { out.push(Entry { slot: k, id: w[1].clone(), from: w[2].clone(), boot: w[3].clone() }) }
+    }
+    out
+}
+
+test "the ledger is read back, and what is damaged in it is no job" {
+    let raw = std.bytes.Bytes.new()
+    for t in ["job 0123456789 a boot-1 ", "", "job 0123456789 a", "job ../../etc/x a b", "job 0123456789 a/b c", "jo\0 0123456789 a b", "job abcdef0123 far-one 9 "] { raw.push_bytes(entry(t)); raw.resize(raw.len() + PLACE - ENTRY, ' ') }
+    let got = read_ledger(raw)
+    assert got.len() == 2 && got[0].slot == 0 && got[0].id == "0123456789" && got[0].boot == "boot-1" && got[1].slot == 6 && got[1].from == "far-one"
+    assert read_ledger("").is_empty() && read_ledger(raw.view_of()[0..100]).is_empty()
 }
 
 /// The log is a row of records: 1 or 2 for the stream, four bytes of length, the bytes.
@@ -71,7 +139,8 @@ pub fn keep(dir: str) -> u8 needs { std.sys.Host, bleet.sys.C } {
     // Held until this process ends. An agent that was restarted meanwhile sees by it that the note comes.
     let _ = bleet.sys.C.flock(end, 6)
     // A command that has started is never forgotten. Meanwhile its files and its first process are on their way.
-    bleet.sys.make_last(dir, "spec.json")
+    let entered = enter_ledger(spec)
+    if !entered { bleet.sys.make_last(dir, "spec.json") }
     let blank = std.bytes.Bytes.new()
     blank.resize(NOTE, ' ')
     let _ = try bleet.sys.write_all(end, blank)
@@ -81,6 +150,7 @@ pub fn keep(dir: str) -> u8 needs { std.sys.Host, bleet.sys.C } {
     let .Some(note) = watch(dir, spec, log, made) else {
         // It never began. Its first process only waits, and has done nothing yet.
         g.kill(spec.id)
+        leave_ledger(spec)
         for _ in 0..200 { if g.remove(spec.id) || bleet.sys.look(spec.group) is .None { break }; std.sys.Clock.sleep(std.time.millis(10)) }
         return 0
     }
@@ -90,6 +160,7 @@ pub fn keep(dir: str) -> u8 needs { std.sys.Host, bleet.sys.C } {
     // The agent has seen it already. From here on a power cut takes nothing away.
     let _ = bleet.sys.C.fsync(log)
     let _ = bleet.sys.C.fsync(end)
+    if entered { bleet.sys.make_last(dir, "spec.json"); leave_ledger(spec) }
     0
 }
 

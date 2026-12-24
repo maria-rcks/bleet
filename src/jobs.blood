@@ -471,6 +471,8 @@ priv fn Serve.prepare(mut s: Serve, j: u64) needs { std.sys.Host, bleet.sys.C, m
     let root = "${s.jobs[j].spec.at}/files"
     s.jobs[j].spec.cwd = if s.jobs[j].spec.cwd.is_empty() { root } else { "$root/${s.jobs[j].spec.cwd}" }
     s.jobs[j].spec.waits = true
+    let slot = s.find_place()
+    if slot is .Some(k) { s.jobs[j].spec.slot = k.to_i64(); s.jobs[j].spec.ledger = s.ledger() }
     let spec = s.jobs[j].spec.clone()
     let dir = s.job_dir(j)
     let why = ""
@@ -482,6 +484,7 @@ priv fn Serve.prepare(mut s: Serve, j: u64) needs { std.sys.Host, bleet.sys.C, m
         std.sys.arg(mut cmd, dir)
         if bleet.sys.way(true) is .Some(to) {
             s.jobs[j].pid = start_with(cmd, to.0)
+            if slot is .Some(k) && s.jobs[j].pid > 0 { s.places[k] = s.jobs[j].pid }
             s.jobs[j].keeper = to.1
             let _ = bleet.sys.C.close(to.0)
             if s.jobs[j].pid <= 0 || !bleet.sys.give(to.1, "way", [s.jobs[j].way]) { why = "it cannot start another process" }
@@ -492,6 +495,43 @@ priv fn Serve.prepare(mut s: Serve, j: u64) needs { std.sys.Host, bleet.sys.C, m
     if why.is_empty() { return }
     if caller is .Some(i) { s.refuse(i, why) } else { s.forget(j) }
 }
+
+priv fn Serve.ledger(s: Serve) -> str { "${s.cfg.dir}/ledger" }
+
+/// Reads the ledger after a start. A job that a power cut took, together with its own files, is lost, and whoever
+/// asks for it hears that. It must not look like one that never began.
+fn Serve.open_ledger(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    let path = s.ledger()
+    let all = bleet.keeper.read_ledger(std.sys.Fs.read(path) ?? [])
+    if !bleet.keeper.make_ledger(path) { return }
+    s.places = std.Vec.filled(bleet.keeper.PLACES, 0i32)
+    s.held_by = std.Vec.filled(bleet.keeper.PLACES, "")
+    for e in all {
+        if e.boot == s.boot { s.places[e.slot] = -1; s.held_by[e.slot] = e.id.clone(); continue }
+        // What the disk still has of it says enough.
+        if s.find(e.id) is .Some(j) { bleet.keeper.leave_ledger(bleet.keeper.Spec { ledger: path.clone(), slot: e.slot.to_i64(), ..s.jobs[j].spec.clone() }); continue }
+        let spec = bleet.keeper.Spec { ledger: path.clone(), slot: e.slot.to_i64(), id: e.id.clone(), from: e.from.clone(), argv: [], cwd: "", env: [], group: s.groups.of(e.id), cores: 0, memory_mb: 0, what: "program", line: "", place: "", work: "", boot: e.boot.clone(), user: s.cfg.jobs_user.clone() }
+        let end = bleet.talk.End { code: 125, lost: true, why: "it went down while the job ran" }
+        // From here on its folder tells the same, also when its place in the ledger has another job.
+        let dir = "${s.cfg.dir}/jobs/${e.id}"
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        if bleet.sys.replace_private("$dir/spec.json", std.json.encode(spec)) && bleet.sys.replace_private("$dir/result.json", std.json.encode(end)) { bleet.sys.make_last(dir, "spec.json"); bleet.sys.make_last(dir, "result.json"); bleet.keeper.leave_ledger(spec) }
+        s.jobs.push(Job { spec, stage: .Done, since: s.now, moved: s.now, end: .Some(end), cpu: 0, mb: 0, cpu_us: 0, pid: 0, hands: NONE, free_at: 0, done_wall: s.wall, broken: "", owed: 0 })
+    }
+}
+
+/// A free place in the ledger. That of a job is free once its keeper has gone, which waits until the job's own
+/// files are on the disk.
+priv fn Serve.find_place(mut s: Serve) -> Option<u64> needs { bleet.sys.C } {
+    for k in 0..s.places.len() {
+        if s.places[k] == -1 && !bleet.keeper.is_kept("${s.cfg.dir}/jobs/${s.held_by[k]}") { s.places[k] = 0 }
+        if s.places[k] == 0 { return .Some(k) }
+    }
+    .None
+}
+
+/// These processes have ended.
+priv fn Serve.leave_places(mut s: Serve, pid: i32) { for k in 0..s.places.len() { if s.places[k] == pid { s.places[k] = 0 } } }
 
 /// The files are there: lets the command begin.
 priv fn Serve.start(mut s: Serve, i: u64, j: u64) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
@@ -545,7 +585,9 @@ fn Serve.follow_jobs(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Nat
         s.reaped = s.now
         for j in 0..s.jobs.len() { if s.jobs[j].stage == .Done && s.jobs[j].pid > 0 { s.strays.push(s.jobs[j].pid); s.jobs[j].pid = 0 } }
         let status: i32 = 0
-        s.strays = [p for p in s.strays if bleet.sys.C.waitpid(p, mut status, 1) == 0]
+        let still: Vec<i32> = []
+        for p in s.strays { if bleet.sys.C.waitpid(p, mut status, 1) == 0 { still.push(p) } else { s.leave_places(p) } }
+        s.strays = still
     }
     let j: u64 = 0
     while j < s.jobs.len() {
@@ -573,7 +615,7 @@ priv fn Serve.look_after(mut s: Serve, j: u64) needs { std.sys.Host, bleet.sys.C
     let id = s.jobs[j].spec.id.clone()
     if s.jobs[j].pid > 0 {
         let status: i32 = 0
-        if bleet.sys.C.waitpid(s.jobs[j].pid, mut status, 1) != 0 { s.jobs[j].pid = 0 }
+        if bleet.sys.C.waitpid(s.jobs[j].pid, mut status, 1) != 0 { s.leave_places(s.jobs[j].pid); s.jobs[j].pid = 0 }
     }
     // A caller that was killed does not come back, and nobody else can type for it. The job must not take
     // half an input for a whole one.
