@@ -257,6 +257,12 @@ pub fn Memory.note(mut m: Memory, path: str, st: std.sys.Stat, hash: [u8; 32]) {
     m.changed = true
 }
 
+/// Takes over what another one knows.
+priv fn Memory.absorb(mut m: Memory, from: Memory) {
+    from.of.for_each({ k, v => m.of.insert(k.clone(), v) })
+    if from.changed { m.changed = true }
+}
+
 pub fn Memory.drop(mut m: Memory, path: str) { if m.of.remove(path) is .Some(_) { m.changed = true } }
 /// What was noted for `path`, whatever it looks like by now.
 pub fn Memory.was(m: Memory, path: str) -> Option<[u8; 32]> { if m.of.get_view(path) is .Some(k) { .Some(k.hash) } else { .None } }
@@ -480,6 +486,55 @@ pub fn Sender.all_sums(mut s: Sender) -> Vec<[u8; 32]> {
         s.next += 1
     }
     s.sums.clone()
+}
+
+/// A part of what goes out, made on a core of its own.
+pub struct Piece { pub data: std.bytes.Bytes, pub small: std.bytes.Bytes, priv sums: Vec<[u8; 32]>, priv seen: Memory, priv changed: str }
+
+/// The next pieces, in order, of up to `max` bytes each: whole files that are read, hashed and, with `squeeze`, made
+/// smaller on several cores at once. Empty when the next file is too large for that, or half sent.
+pub fn Sender.pieces(mut s: Sender, max: u64, squeeze: bool) -> Vec<Piece> needs { bleet.sys.C, std.tasks.Tasks } {
+    if s.left > 0 { return [] }
+    let parts: Vec<Vec<Item>> = []
+    let most = std.num.clamp(std.tasks.Tasks.width(), 1, 8)
+    let k = s.next
+    while parts.len() < most {
+        let part: Vec<Item> = []
+        let n: u64 = 0
+        while k < s.want.len() {
+            let it = s.items[s.want[k].to_u64()]
+            if n + it.size > max { break }
+            n += it.size
+            part.push(it.clone())
+            k += 1
+        }
+        if part.is_empty() { break }
+        parts.push(part)
+    }
+    if parts.len() < 2 { return [] }
+    let root = s.root.clone()
+    let hashing = s.hashing
+    let out = std.tasks.run_workers<Piece>(parts.len(), |i: u64| -> Piece { whole(root, parts[i], hashing, squeeze) })
+    s.close()
+    for p in out {
+        s.sent += p.data.len()
+        s.sums.append_cloned(p.sums)
+        s.seen.absorb(p.seen)
+        if s.changed.is_empty() { s.changed = p.changed.clone() }
+    }
+    s.next = k
+    out
+}
+
+priv fn whole(root: str, items: Vec<Item>, hashing: bool, squeeze: bool) -> Piece needs { bleet.sys.C } {
+    let s = Sender.new(root, items, [k.to_u32() for k in 0..items.len()])
+    s.hashing = hashing
+    let data = std.bytes.Bytes.with_capacity(s.total)
+    s.read(s.total, mut data)
+    s.close()
+    let small = std.bytes.Bytes.new()
+    if squeeze { small.push_bytes(std.compress.zstd.compress(data)) }
+    Piece { data, small, sums: s.all_sums(), seen: s.seen, changed: s.changed.clone() }
 }
 
 priv fn Sender.accuse(mut s: Sender) { if s.changed.is_empty() { s.changed = s.items[s.want[s.at].to_u64()].path.clone() } }

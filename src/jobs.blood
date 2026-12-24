@@ -48,7 +48,7 @@ fn Serve.room(s: Serve) -> bleet.room.Room needs { bleet.sys.C, std.sys.Fs } {
     let given: u64 = 0
     let mb: u64 = 0
     for j in s.jobs { if j.stage != .Done { given += j.spec.cores; mb += j.spec.memory_mb } }
-    let home = bleet.sys.home_of(s.cfg.jobs_user)
+    let home = s.jobs_home
     // A cloud machine has no owner whose work comes first, so its own small load does not count.
     let is_boat = m.name.starts_with("boat-")
     bleet.room.Room {
@@ -232,7 +232,7 @@ priv fn Serve.pass_on(mut s: Serve, i: u64, m: bleet.wire.Message) needs { std.s
     s.jobs[j].moved = s.now
     if s.jobs[j].free_at > 0 { s.jobs[j].free_at = std.num.max(s.jobs[j].free_at, s.now + FETCH_MS) }
     s.conns[h].w.send(m.kind, m.body)
-    s.conns[h].w.flush(s.now)
+    if s.conns[h].w.waiting() > BLOCK { s.conns[h].w.flush(s.now) }
 }
 
 priv fn Serve.hear_ask(mut s: Serve, i: u64, body: [u8]) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {

@@ -56,7 +56,19 @@ pub fn run() -> u8 needs { std.tasks.Tasks, std.sys.Host, bleet.sys.C, mutual.Na
     loop {
         let got: Vec<bleet.wire.Message> = []
         h.w.pump(now(), nobody, mut got)
-        for m in got { h.hear(m) }
+        let at: u64 = 0
+        while at < got.len() {
+            let n: u64 = 0
+            while at + n < got.len() && n < 16 && (got[at + n].kind == bleet.talk.DATA || got[at + n].kind == bleet.talk.ZDATA) { n += 1 }
+            if n < 2 { h.hear(got[at]); at += 1; continue }
+            // Several pieces in a row are unpacked at once, and written as one.
+            let parts = std.tasks.run_workers<Option<std.bytes.Bytes>>(n, |k: u64| -> Option<std.bytes.Bytes> { opened(got[at + k]) })
+            let whole = std.bytes.Bytes.new()
+            let fine = true
+            for p in parts { if p is .Some(b) { whole.push_bytes(b) } else { fine = false } }
+            if fine { h.store(whole) } else { h.refuse("broken data") }
+            at += n
+        }
         h.push()
         h.w.flush(now())
         if h.w.is_dead() { return 0 }
@@ -193,6 +205,15 @@ priv fn Hands.expect(mut h: Hands, body: [u8], all: bool, blind: bool) needs { s
     h.store("")
 }
 
+/// What a piece holds. `.None` when it is broken.
+priv fn opened(m: bleet.wire.Message) -> Option<std.bytes.Bytes> {
+    if m.kind == bleet.talk.DATA { return .Some(m.body.clone()) }
+    let plain = std.compress.zstd.decompress(m.body, BLOCK) catch { _ => return .None }
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(plain)
+    .Some(b)
+}
+
 priv fn Hands.unpack(mut h: Hands, body: [u8]) needs { std.tasks.Tasks, std.sys.Host, bleet.sys.C, mutual.Native } {
     let plain = std.compress.zstd.decompress(body, BLOCK) catch { _ => { h.refuse("broken data"); return } }
     h.store(plain)
@@ -297,7 +318,7 @@ priv fn Hands.changed(h: Hands, paths: Vec<str>) -> Vec<bleet.files.Item> needs 
     items
 }
 
-priv fn Hands.push(mut h: Hands) needs { bleet.sys.C, mutual.Native } {
+priv fn Hands.push(mut h: Hands) needs { bleet.sys.C, mutual.Native, std.tasks.Tasks } {
     let taken = std.mem.replace(mut h.send, .None)
     let .Some(out) = move taken else { return }
     push_files(mut out, mut h.w)
@@ -306,8 +327,20 @@ priv fn Hands.push(mut h: Hands) needs { bleet.sys.C, mutual.Native } {
 
 /// Fills a connection with file contents. The first piece goes as it is. When it still waits for the
 /// network afterwards, the processor has time to make all that follow smaller.
-pub fn push_files(mut out: bleet.files.Sender, mut w: bleet.wire.Wire) needs { bleet.sys.C, mutual.Native } {
+pub fn push_files(mut out: bleet.files.Sender, mut w: bleet.wire.Wire) needs { bleet.sys.C, mutual.Native, std.tasks.Tasks } {
     while !out.is_done() && w.waiting() < BACKLOG {
+        if w.waiting() > 0 { out.slow = true }
+        // The first piece shows how fast the way is. What follows is worth all cores.
+        if out.sent > 0 || out.slow {
+            let all = out.pieces(BLOCK, out.slow && out.skip == 0)
+            for p in all {
+                if p.data.is_empty() { continue }
+                if !p.small.is_empty() && p.small.len() < p.data.len() * 9 / 10 { w.send(bleet.talk.ZDATA, p.small); continue }
+                if out.skip > 0 { out.skip -= 1 } else if out.slow { out.skip = 8 }
+                w.send(bleet.talk.DATA, p.data)
+            }
+            if !all.is_empty() { continue }
+        }
         let b = std.bytes.Bytes.new()
         out.read(if out.sent == 0 { BLOCK / 8 } else { BLOCK }, mut b)
         if w.waiting() > 0 { out.slow = true }
