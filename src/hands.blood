@@ -347,6 +347,10 @@ priv fn Hands.push(mut h: Hands) needs { bleet.sys.C, mutual.Native, std.tasks.T
 const FAST: u64 = 300_000
 /// After so much, only a line that is really busy is worth the time that `TIGHT` takes.
 const TIGHT_FIRST: u64 = 16 << 20
+/// A connection that was quiet takes little at first, however fast the network is. So that much goes smaller when
+/// there are enough cores for it.
+const FIRST: u64 = 4 << 20
+const ENOUGH: u64 = 4
 /// So long it is watched first.
 const WATCH_MS: u64 = 10
 
@@ -359,13 +363,14 @@ pub fn push_files(mut out: bleet.files.Sender, mut w: bleet.wire.Wire) needs { b
         w.flush(t)
         if w.waiting() > 0 && t - out.began >= WATCH_MS && out.sent.saturating_sub(w.waiting()) / (t - out.began) < FAST { out.slow = true }
         if out.sent > TIGHT_FIRST && w.waiting() == 0 { out.tight = false }
-        // The first piece shows how fast the way is. What follows is worth all cores.
-        if out.sent > 0 || out.slow {
-            let all = out.pieces(BLOCK, out.slow && out.skip == 0)
+        // Whole files are worth all cores.
+        let early = out.sent < FIRST && std.tasks.Tasks.width() >= ENOUGH
+        if out.total > BLOCK / 4 {
+            let all = out.pieces(BLOCK, (out.slow || early) && out.skip == 0)
             for p in all {
                 if p.data.is_empty() { continue }
                 if p.small is .Some(x) { w.send(if x.tight { bleet.talk.TIGHT } else { bleet.talk.ZDATA }, x.bytes); continue }
-                if out.skip > 0 { out.skip -= 1 } else if out.slow { out.skip = 8 }
+                if out.skip > 0 { out.skip -= 1 } else if out.slow || early { out.skip = 8 }
                 w.send(bleet.talk.DATA, p.data)
             }
             if !all.is_empty() { continue }
