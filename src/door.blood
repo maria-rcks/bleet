@@ -12,6 +12,8 @@ pub struct Hello {
     pub name: str,
     /// Machines that understand `Ask.early`, and those that take a while to answer.
     pub early: Vec<str> = [], pub far: Vec<str> = [],
+    /// Those that understand `TIGHT`.
+    pub tight: Vec<str> = [],
 }
 
 const AF_UNIX: i32 = 1
@@ -88,7 +90,7 @@ pub fn knock(at: str) -> i32 needs { bleet.sys.C } {
 }
 
 /// How a command reaches the machines in its list.
-pub struct Ways { pub cfg: bleet.config.Config, pub at: u64, priv door: str, priv circle: Option<mutual.Circle>, priv first: i32, pub early: Vec<str> = [], pub far: Vec<str> = [] }
+pub struct Ways { pub cfg: bleet.config.Config, pub at: u64, priv door: str, priv circle: Option<mutual.Circle>, priv first: i32, pub early: Vec<str> = [], pub far: Vec<str> = [], pub tight: Vec<str> = [] }
 
 /// Reads the list, and finds out which machine this is.
 pub fn ways() -> Ways needs { std.sys.Host, bleet.sys.C, mutual.Native } fails { bleet.sys.Trouble } {
@@ -103,7 +105,7 @@ pub fn ways() -> Ways needs { std.sys.Host, bleet.sys.C, mutual.Native } fails {
             let got: Vec<bleet.wire.Message> = []
             w.pump(now(), cfg, mut got)
             for m in got {
-                if m.kind == bleet.talk.HELLO && (try std.json.decode_bytes<Hello>(m.body)) is .Ok(h) && cfg.at(h.name) is .Some(at) { return Ways { cfg: bleet.config.from_here(cfg, at), at, door, circle: .None, first: fd, early: h.early.clone(), far: h.far.clone() } }
+                if m.kind == bleet.talk.HELLO && (try std.json.decode_bytes<Hello>(m.body)) is .Ok(h) && cfg.at(h.name) is .Some(at) { return Ways { cfg: bleet.config.from_here(cfg, at), at, door, circle: .None, first: fd, early: h.early.clone(), far: h.far.clone(), tight: h.tight.clone() } }
             }
             std.sys.Clock.sleep(std.time.nanos(100_000))
         }
@@ -138,6 +140,7 @@ pub fn Ways.again(mut w: Ways) needs { std.sys.Host, bleet.sys.C, mutual.Native 
     w.first = fresh.first
     w.early = fresh.early.clone()
     w.far = fresh.far.clone()
+    w.tight = fresh.tight.clone()
 }
 
 pub fn Ways.close(mut w: Ways) needs { bleet.sys.C, mutual.Native } {

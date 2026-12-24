@@ -131,7 +131,7 @@ priv fn Serve.hold(mut s: Serve, i: u64, ask: bleet.talk.Ask, r: bleet.room.Room
     s.jobs.push(Job { spec, stage: .Held, since: s.now, moved: s.now, end: .None, cpu: 0, mb: 0, cpu_us: 0, pid: 0, hands: NONE, free_at: 0, done_wall: 0, broken: "", owed: 0 })
     s.conns[i].job = id.clone()
     if taken { s.conns[i].skip = false }
-    s.conns[i].w.send_json(bleet.talk.OFFER, bleet.talk.Offer { all: true, taken, id, known, busy: s.others / std.num.max(s.state.cores, 1), cores_free: r.cores_left() / 1000, memory_free_mb: r.memory_left() })
+    s.conns[i].w.send_json(bleet.talk.OFFER, bleet.talk.Offer { all: true, tight: true, taken, id, known, busy: s.others / std.num.max(s.state.cores, 1), cores_free: r.cores_left() / 1000, memory_free_mb: r.memory_left() })
 }
 
 fn Serve.refuse(mut s: Serve, i: u64, why: str) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
@@ -226,7 +226,7 @@ fn Serve.hands_gone(mut s: Serve, id: str) needs { std.sys.Host, bleet.sys.C, mu
 }
 
 /// Parts of the folder that a caller sends.
-priv fn is_folder(kind: u8) -> bool { kind == bleet.talk.FILES || kind == bleet.talk.ALL_FILES || kind == bleet.talk.STREAM || kind == bleet.talk.LAST || kind == bleet.talk.DATA || kind == bleet.talk.ZDATA }
+priv fn is_folder(kind: u8) -> bool { kind == bleet.talk.FILES || kind == bleet.talk.ALL_FILES || kind == bleet.talk.STREAM || kind == bleet.talk.LAST || kind == bleet.talk.DATA || kind == bleet.talk.ZDATA || kind == bleet.talk.TIGHT }
 
 fn Serve.hear_caller(mut s: Serve, i: u64, m: bleet.wire.Message) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
     let body = m.body.view_of()

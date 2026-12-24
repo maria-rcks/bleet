@@ -71,11 +71,13 @@ priv struct Try {
     asked: u64 = 0, took: u64 = 0,
     /// The job went right behind the question, with this number.
     early: str = "",
+    /// It can unpack what is made as small as possible.
+    tight: bool = false,
 }
 
 /// What a machine says to the question.
 priv fn Try.hear(mut t: Try, m: bleet.wire.Message, t0: u64) needs { bleet.sys.C, mutual.Native } {
-    if m.kind == bleet.talk.OFFER { if (try std.json.decode_bytes<bleet.talk.Offer>(m.body)) is .Ok(o) { t.offer = .Some(o); t.stage = .Offered; t.took = t0 - t.asked } }
+    if m.kind == bleet.talk.OFFER { if (try std.json.decode_bytes<bleet.talk.Offer>(m.body)) is .Ok(o) { t.tight = o.tight; t.offer = .Some(o); t.stage = .Offered; t.took = t0 - t.asked } }
     if m.kind == bleet.talk.WAIT || m.kind == bleet.talk.NO {
         t.why = if (try std.json.decode_bytes<bleet.talk.Why>(m.body)) is .Ok(y) { y.why } else { "" }
         t.stage = if m.kind == bleet.talk.WAIT { .Waiting } else { .Out }
@@ -318,7 +320,8 @@ priv fn Run.ask_early(mut r: Run) -> Option<Try> needs { std.sys.Host, bleet.sys
     w.send_json(bleet.talk.ASK, ask)
     r.take(mut w, true)
     let far = r.ways.far.contains(r.cfg.machines[all[0]].name)
-    .Some(Try { at: all[0], w, stage: .Asked, offer: .None, why: "", since: t0, asked: t0, took: if far { FAR_MS } else { 0 }, early: id })
+    let tight = r.ways.tight.contains(r.cfg.machines[all[0]].name)
+    .Some(Try { at: all[0], w, stage: .Asked, offer: .None, why: "", since: t0, asked: t0, took: if far { FAR_MS } else { 0 }, early: id, tight })
 }
 
 /// Asks everyone, and returns the best machine with room. `.None` when a signal came first.
@@ -436,6 +439,7 @@ priv fn Run.hand_over(mut r: Run, mut t: Try, known: bool, far: bool, signals: s
     if !known {
         let s = bleet.files.Sender.new(r.root, r.list.items, [k.to_u32() for k in 0..r.list.items.len()])
         s.slow = far
+        s.tight = far && t.tight
         s.hashing = bare
         out = .Some(s)
     }
@@ -465,6 +469,7 @@ priv fn Run.hand_over(mut r: Run, mut t: Try, known: bool, far: bool, signals: s
                 while b.u32_le() is .Some(n) { want.push(n) }
                 let s = bleet.files.Sender.new(r.root, r.list.items, want)
                 s.slow = far
+                s.tight = far && t.tight
                 out = .Some(s)
             }
             if m.kind == bleet.talk.NOTE && !r.o.quiet { if (try std.json.decode_bytes<bleet.talk.Why>(m.body)) is .Ok(y) { say(y.why) } }
