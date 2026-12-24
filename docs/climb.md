@@ -47,7 +47,7 @@ What the measuring itself taught:
 
 - **The benchmark was unfair to bleet.** Before each first sending it deleted what ssh, tar and Mutagen had sent the last time, but looked for bleet's folder under a name that it does not have. So only bleet wrote into space that was never used. tar alone takes 0.65 to 0.96 s for 40,000 files where a folder was just deleted, and 1.9 to 3.2 s in a new one. Now all of them are deleted.
 - **A disk that is left in peace between runs hides what real use costs.** With a `sync` before each run the ledger seemed to gain nothing. In the order of the benchmark, where other tools have just written 40,000 files, it decides the row.
-- **Rented machines are not always quiet.** On some, waking a process took 0.2 ms and a third of the processor time went to others. bleet wakes several processes for each job and loses more by that than tar does. Before measuring: one process wakes another, and half of the time that has to take less than 0.05 ms.
+- **Rented machines are not always quiet.** On some, waking a process took 0.2 ms and a third of the processor time went to others. bleet loses more time there than tar does. Before measuring: one process wakes another, and half of the time that has to take less than 0.05 ms.
 
 The whole table was measured twice in the evening, one right after the other, on the same build. The [second one](numbers.md) is the one that counts, and that was decided before. The machines were quiet when the first began. At the start of the second it took twice as long to wake a process.
 
@@ -68,7 +68,7 @@ A run before these two was stopped after four rows, on machines as busy as in th
 
 What limits the rows that are not won:
 
-- **100 small jobs, 1,000 files and the output on a busy machine**: a job goes through two agents, a helper, a keeper and the first process of the command, and each of them has to be woken. On a quiet machine that takes 0.02 to 0.04 ms each time, on a busy one 0.1 to 0.2, and now and then 1 or more. ssh and tar wake far fewer.
+- **100 small jobs, 1,000 files and the output, when other customers use the same host**: bleet loses more time than ssh and tar, and why is not known yet. This page first said that it wakes more processes. Counting them showed that this is wrong: 303 times for 1,000 files, where tar through ssh takes 552, and 33 for a small job, where ssh with rsync takes 42. It is not load on the machine itself either. With 20 processes at work on its 16 cores bleet is ahead: 100 small jobs in 0.32 to 0.36 s, ssh 0.50 to 0.59 and HyperQueue 0.42 to 0.60. 1,000 files in 81 to 87 ms, tar 103 to 174.
 - **A line typed into a job**: it goes through two agents, a file and the job's keeper, so that nothing is lost when the network breaks. Each of them has to wake up. ssh only passes it on.
 - **200 MB of output**: the network's time. The kernel encrypts the tunnel on one core, for every tool. No process of bleet's is busy then.
 - **Memory at rest**: 1.4 MB is the agent's own, where `sshd` has 1.1, and 3.1 MB are its program and OpenSSL's, mapped from the disk. A thousand ended jobs, which it knows for a day, take 0.7 MB more. That was 1.3 MB while each kept its command, environment and paths.

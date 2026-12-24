@@ -6,7 +6,7 @@ Measured 2026-12-24 at commit c29ab82, between two rented virtual machines with 
 
 Until December 23 the machines had 8 cores, so older numbers don't compare. bleet runs with its default, which leaves two of a machine's cores to its owner: 14 jobs of one core at once here. HyperQueue's worker takes all 16. ssh and GNU parallel are told to run eight at once.
 
-Rented machines share their processors with others. The measuring began once one process could wake another within 0.06 ms three times in a row, and then all of it ran twice. This is the second time, as was decided before. By then the machines were busier, which slows bleet more than ssh and tar, because it wakes several processes for each job. The [log of the climb](climb.md) has both.
+Rented machines share their processors with others. The measuring began once one process could wake another within 0.06 ms three times in a row, and then all of it ran twice. This is the second time, as was decided before. By then other customers used more of the same hosts, and bleet lost more time by that than ssh and tar. Why is not known yet. The [log of the climb](climb.md) has both.
 
 The tools take turns, so a slow minute hits all of them. Before each first sending, what the same tool sent the last time is deleted. Until December 24 the script missed bleet's folder, so only bleet wrote to unused disk space, which is two to three times slower for any tool. The repair helped bleet. Each answer is checked, and a wrong one counts as a failure and not as a time. No tool gave a wrong answer. "Level" means less than 10% apart, which is about what the same tool differs by from one run to the next.
 
