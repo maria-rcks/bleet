@@ -81,6 +81,25 @@ pub fn root_of(cwd: str) -> str needs { bleet.sys.C } {
     }
 }
 
+/// What can be said of a path without knowing the others.
+priv struct Look { inside: bool, secret: bool, st: Option<std.sys.Stat> }
+
+priv fn look_at(root: str, p: str) -> Look needs { bleet.sys.C } {
+    let inside = is_inside(p) && !p.contains("\u{fffd}")
+    Look { inside, secret: inside && is_secret(p), st: if inside { bleet.sys.look("$root/$p") } else { .None } }
+}
+
+/// Looks at many paths on all cores.
+priv fn looks(root: str, all: Vec<str>) -> Vec<Look> needs { bleet.sys.C, std.tasks.Tasks } {
+    if all.len() < 256 { return [look_at(root, p) for p in all] }
+    let n = std.num.clamp(std.tasks.Tasks.width(), 1, 16)
+    let size = all.len() / n + 1
+    let parts = std.tasks.run_workers<Vec<Look>>(n, |k: u64| -> Vec<Look> { [look_at(root, all[i]) for i in std.num.min(k * size, all.len())..std.num.min((k + 1) * size, all.len())] })
+    let out: Vec<Look> = []
+    for p in parts { out.append_cloned(p) }
+    out
+}
+
 /// Every path git would show, or every path no ignore file names.
 priv fn paths(root: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process, bleet.sys.C } fails { bleet.sys.Trouble } {
     if bleet.sys.look("$root/.git") is .Some(_) {
@@ -142,14 +161,17 @@ pub fn list_as(root: str, with: Vec<str>, mut memory: Memory, read: bool) -> Lis
         let .Some(st) = bleet.sys.look("$root/$rel") else { fail bleet.sys.Trouble { why: "--with $rel: there is no such file" } }
         if st.kind == .Dir { for p in walked("$root/$rel", true) { all.push("$rel/$p") } } else { all.push(rel.clone()) }
     }
+    // Behind a link lies something else, so what was seen there does not count. That is asked below.
+    let ahead = looks(root, all)
     for i in 0..all.len() {
         let path = all[i].clone()
-        if !is_inside(path) || path.contains("\u{fffd}") { out.odd += 1; continue }
+        let known = i < ahead.len()
+        if !(if known { ahead[i].inside } else { is_inside(path) && !path.contains("\u{fffd}") }) { out.odd += 1; continue }
         let named = i >= asked
         if !named && skip.ignored(path, .File) { continue }
         // Results of another job that are just coming home.
         if path.starts_with(".bleet-") { continue }
-        if !named && is_secret(path) {
+        if !named && (if known { ahead[i].secret } else { is_secret(path) }) {
             if bleet.sys.look("$root/$path") is .Some(_) && !with.contains(path) { out.secrets.push(path.clone()) }
             continue
         }
@@ -157,7 +179,7 @@ pub fn list_as(root: str, with: Vec<str>, mut memory: Memory, read: bool) -> Lis
         // Git still lists what was in a folder that is a link now. Behind it lies something else, and
         // perhaps nothing of this project.
         if !plain.reaches(root, path) { continue }
-        let .Some(st) = bleet.sys.look("$root/$path") else { continue }
+        let .Some(st) = (if known { ahead[i].st } else { bleet.sys.look("$root/$path") }) else { continue }
         // A checkout inside this one: git names only its folder.
         if st.kind == .Dir {
             for p in walked("$root/$path", false) { if is_inside(p) && !is_secret(p) { all.push("$path/$p") } }
@@ -382,14 +404,16 @@ pub fn is_reached_plainly(root: str, path: str) -> bool needs { bleet.sys.C } {
 }
 
 /// The same for many paths: a folder that was looked at once is remembered.
-priv struct Plain { seen: Map<str, bool> }
+priv struct Plain { seen: Map<str, bool>, last: str = "", fine: bool = false }
 
 priv fn Plain.reaches(mut p: Plain, root: str, path: str) -> bool needs { bleet.sys.C } {
     let end = path.len()
     while end > 0 && std.bytes.of_str(path)[end - 1] != '/' { end -= 1 }
     if end == 0 { return true }
+    // Files of one folder come one after the other.
+    if p.last.len() == end && path.starts_with(p.last) { return p.fine }
     let dir = path[0..end - 1].clone()
-    if p.seen.get_cloned(dir) is .Some(known) { return known }
+    if p.seen.get_cloned(dir) is .Some(known) { p.last = path[0..end].clone(); p.fine = known; return known }
     let fine = p.reaches(root, dir) && (match bleet.sys.look("$root/$dir") { .Some(st) => st.kind == .Dir, .None => true })
     p.seen.insert(dir, fine)
     fine
@@ -591,12 +615,15 @@ pub struct Receiver {
     many: u64 = MANY,
     /// The list has no hashes. They are taken from what comes.
     pub blind: bool = false,
+    /// What stands before a path to make a file: nothing when this process is in `root`, which saves the kernel the
+    /// way there for every file.
+    pub before: str = "",
 }
 
 pub fn Receiver.new(root: str, items: Vec<Item>, want: Vec<u32>) -> Receiver {
     let total: u64 = 0
     for w in want { total += items[w.to_u64()].size }
-    Receiver { root: root.clone(), items: items.clone(), want: want.clone(), next: 0, fd: -1, left: 0, hash: std.hash.Blake3.new(), got: 0, total, ready: Set.new(), wrong: [] }
+    Receiver { root: root.clone(), items: items.clone(), want: want.clone(), next: 0, fd: -1, left: 0, hash: std.hash.Blake3.new(), got: 0, total, ready: Set.new(), wrong: [], before: "$root/" }
 }
 
 pub fn Receiver.close(mut r: Receiver) needs { bleet.sys.C } { if r.fd >= 0 { let _ = bleet.sys.C.close(r.fd); r.fd = -1 } }
@@ -632,13 +659,13 @@ priv fn Receiver.write_many(mut r: Receiver, data: [u8], mut memory: Memory) -> 
     let some = [r.items[r.want[r.next + i].to_u64()].clone() for i in 0..from.len()]
     // The way to each is looked at before anything is made.
     for it in some { r.clear(it.path)? }
-    let root = r.root.clone()
+    let before = r.before.clone()
     // To make them takes the most time, and several cores at once only get into each other's way in the kernel. To
     // hash them needs no kernel and goes on beside it.
     let made: Vec<Option<std.sys.Stat>> = []
     let sums = scope {
         let h = fork { [std.hash.blake3(data[from[i]..from[i] + some[i].size]) for i in 0..some.len()] }
-        for i in 0..some.len() { made.push(make_one(root, some[i], data[from[i]..from[i] + some[i].size])) }
+        for i in 0..some.len() { made.push(make_one(before, some[i], data[from[i]..from[i] + some[i].size])) }
         std.tasks.Task.join_ok(move h)
     }
     for i in 0..some.len() {
@@ -666,9 +693,9 @@ priv fn Receiver.write_many(mut r: Receiver, data: [u8], mut memory: Memory) -> 
 priv const MANY: u64 = 16
 
 /// Makes one new file. `.None` when it could not, or when something was there.
-priv fn make_one(root: str, it: Item, data: [u8]) -> Option<std.sys.Stat> needs { bleet.sys.C } {
+priv fn make_one(before: str, it: Item, data: [u8]) -> Option<std.sys.Stat> needs { bleet.sys.C } {
     let mode: u32 = if it.kind == .Program { 0o755 } else { 0o644 }
-    let path = bleet.sys.cpath("$root/${it.path}")
+    let path = bleet.sys.cpath("$before${it.path}")
     // Never into something that is there: it could be a link that leads outside.
     let fd = bleet.sys.C.open(path, std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC, mode) catch { _ => return .None }
     let ok = (try bleet.sys.write_all(fd, data)) is .Ok(_)
@@ -772,10 +799,15 @@ pub struct Survey { files: Map<str, Seen>, dirs: Vec<str> }
 /// `hash` is empty for a file that changed since it was sent.
 priv struct Seen { kind: Kind, size: u64, hash: Option<[u8; 32]>, link: str }
 
-pub fn survey(root: str, memory: Memory) -> Survey needs { std.sys.Fs, bleet.sys.C } {
+pub fn survey(root: str, memory: Memory) -> Survey needs { std.sys.Fs, bleet.sys.C, std.tasks.Tasks } {
     let s = Survey { files: Map.new(), dirs: opened(root, false) }
-    for p in walked(root, false) {
-        let .Some(st) = bleet.sys.look("$root/$p") else { continue }
+    let all = walked(root, false)
+    let n = if all.len() < 256 { 1 } else { std.num.clamp(std.tasks.Tasks.width(), 1, 16) }
+    let size = all.len() / n + 1
+    let parts = std.tasks.run_workers<Vec<Option<std.sys.Stat>>>(n, |k: u64| -> Vec<Option<std.sys.Stat>> { [bleet.sys.look("$root/${all[i]}") for i in std.num.min(k * size, all.len())..std.num.min((k + 1) * size, all.len())] })
+    for i in 0..all.len() {
+        let p = all[i]
+        let .Some(st) = parts[i / size][i % size] else { continue }
         s.files.insert(p.clone(), match st.kind {
             .Symlink => Seen { kind: .Link, size: 0, hash: .None, link: std.sys.Fs.read_link("$root/$p") ?? "" },
             .File => Seen { kind: if (st.mode & 0o111) != 0 { .Program } else { .File }, size: st.len, hash: memory.recall(p, st), link: "" },

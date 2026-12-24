@@ -36,7 +36,9 @@ const SWEEP_FOR_MS: u64 = 3000
 priv struct Hands {
     /// `new`: nothing was in its folder when it took it.
     w: bleet.wire.Wire, base: str, at: str, new: bool, survey: Option<bleet.files.Survey>, settled: bool, lock: i32, memory: bleet.files.Memory,
-    recv: Option<bleet.files.Receiver>, send: Option<bleet.files.Sender>, back: Vec<bleet.files.Item>,
+    recv: Option<bleet.files.Receiver>,
+    /// Contents that are unpacked and not written yet.
+    ahead: Option<std.bytes.Bytes> = .None, send: Option<bleet.files.Sender>, back: Vec<bleet.files.Item>,
     /// The job whose results are in `back`.
     sealed: str,
     /// Nobody waits for an answer.
@@ -64,15 +66,22 @@ pub fn run() -> u8 needs { std.tasks.Tasks, std.sys.Host, bleet.sys.C, mutual.Na
         while at < got.len() {
             let n: u64 = 0
             while at + n < got.len() && n < 16 && (got[at + n].kind == bleet.talk.DATA || got[at + n].kind == bleet.talk.ZDATA) { n += 1 }
-            if n < 2 { h.hear(got[at]); at += 1; continue }
-            // Several pieces in a row are unpacked at once, and written as one.
-            let parts = std.tasks.run_workers<Option<std.bytes.Bytes>>(n, |k: u64| -> Option<std.bytes.Bytes> { opened(got[at + k]) })
+            if n == 0 { h.write_ahead(); h.hear(got[at]); at += 1; continue }
+            // These are unpacked while the ones before them are written.
+            let before = std.mem.replace(mut h.ahead, .None)
+            let parts = scope {
+                let some = fork { std.tasks.run_workers<Option<std.bytes.Bytes>>(n, |k: u64| -> Option<std.bytes.Bytes> { opened(got[at + k]) }) }
+                if move before is .Some(b) { h.store(b) }
+                std.tasks.Task.join_ok(move some)
+            }
             let whole = std.bytes.Bytes.new()
             let fine = true
             for p in parts { if p is .Some(b) { whole.push_bytes(b) } else { fine = false } }
-            if fine { h.store(whole) } else { h.refuse("broken data") }
+            if fine { h.ahead = .Some(move whole) } else { h.refuse("broken data") }
             at += n
         }
+        // Nothing more is here yet, so there is nothing to unpack beside it.
+        if got.is_empty() && h.ahead is .Some(_) { h.write_ahead() }
         h.push()
         h.w.flush(now())
         if h.w.is_dead() { return 0 }
@@ -80,9 +89,16 @@ pub fn run() -> u8 needs { std.tasks.Tasks, std.sys.Host, bleet.sys.C, mutual.Na
         while bleet.sys.C.waitpid(-1, mut status, 1) > 0 {}
         let want = h.w.interest(false)
         if want != watching && (try std.sys.Poll.modify(mut poller, 0, std.sys.Token { raw: 0 }, want)).is_ok() { watching = want }
+        // Whether more has come is seen first, and what is unpacked is written only then.
+        if h.ahead is .Some(_) { continue }
         ready.clear()
         if (try std.sys.Poll.wait(mut poller, mut ready, .None)) is .Err(_) { return 1 }
     }
+}
+
+priv fn Hands.write_ahead(mut h: Hands) needs { std.tasks.Tasks, std.sys.Host, bleet.sys.C, mutual.Native } {
+    let b = std.mem.replace(mut h.ahead, .None)
+    if move b is .Some(x) { h.store(x) }
 }
 
 priv fn Hands.refuse(mut h: Hands, why: str) needs { bleet.sys.C, mutual.Native } {
@@ -133,6 +149,7 @@ priv fn Hands.rest(mut h: Hands) needs { bleet.sys.C, mutual.Native } {
     if h.recv is .Some(_) || h.send is .Some(_) { h.w.close(); return }
     if h.lock >= 0 { let _ = bleet.sys.C.close(h.lock); h.lock = -1 }
     h.at = ""
+    h.ahead = .None
     h.survey = .None
     h.settled = false
     h.back = []
@@ -156,7 +173,7 @@ priv fn Hands.take(mut h: Hands, at: str) -> bool needs { std.sys.Fs, bleet.sys.
     true
 }
 
-priv fn Hands.settle(mut h: Hands, body: [u8]) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+priv fn Hands.settle(mut h: Hands, body: [u8]) needs { std.tasks.Tasks, std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
     let .Ok(w) = try std.json.decode_bytes<Work>(body) else { h.refuse("a broken request"); return }
     if !h.at.is_empty() { return }
     defer { h.touch() }
@@ -204,6 +221,7 @@ priv fn Hands.expect(mut h: Hands, body: [u8], all: bool, blind: bool) needs { s
     }
     let r = bleet.files.Receiver.new(root, items, want)
     r.blind = blind
+    if bleet.sys.C.chdir(bleet.sys.cpath(root)) == 0 { r.before = "" }
     h.recv = .Some(move r)
     h.store("")
 }
