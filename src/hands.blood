@@ -220,6 +220,7 @@ priv fn Hands.expect(mut h: Hands, body: [u8], all: bool, blind: bool) needs { s
     let r = bleet.files.Receiver.new(root, items, want)
     r.blind = blind
     if bleet.sys.C.chdir(bleet.sys.cpath(root)) == 0 { r.before = "" }
+    r.pace = bleet.files.Pace.start(bleet.sys.text("/proc/sys/kernel/osrelease"))
     h.recv = .Some(move r)
     h.store("")
 }

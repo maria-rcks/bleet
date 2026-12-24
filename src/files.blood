@@ -632,12 +632,13 @@ pub struct Receiver {
     /// What stands before a path to make a file: nothing when this process is in `root`, which saves the kernel the
     /// way there for every file.
     pub before: str = "",
+    pace: Pace,
 }
 
 pub fn Receiver.new(root: str, items: Vec<Item>, want: Vec<u32>) -> Receiver {
     let total: u64 = 0
     for w in want { total += items[w.to_u64()].size }
-    Receiver { root: root.clone(), items: items.clone(), want: want.clone(), next: 0, fd: -1, left: 0, hash: std.hash.Blake3.new(), got: 0, total, ready: Set.new(), wrong: [], before: "$root/" }
+    Receiver { root: root.clone(), items: items.clone(), want: want.clone(), next: 0, fd: -1, left: 0, hash: std.hash.Blake3.new(), got: 0, total, ready: Set.new(), wrong: [], before: "$root/", pace: Pace.start("") }
 }
 
 pub fn Receiver.close(mut r: Receiver) needs { bleet.sys.C } { if r.fd >= 0 { let _ = bleet.sys.C.close(r.fd); r.fd = -1 } }
@@ -674,14 +675,23 @@ priv fn Receiver.write_many(mut r: Receiver, data: [u8], mut memory: Memory) -> 
     // The way to each is looked at before anything is made.
     for it in some { r.clear(it.path)? }
     let before = r.before.clone()
-    // To make them takes the most time, and several cores at once only get into each other's way in the kernel. To
-    // hash them needs no kernel and goes on beside it.
     let made: Vec<Option<std.sys.Stat>> = []
-    let sums = scope {
-        let h = fork { [std.hash.blake3(data[from[i]..from[i] + some[i].size]) for i in 0..some.len()] }
-        for i in 0..some.len() { made.push(make_one(before, some[i], data[from[i]..from[i] + some[i].size])) }
-        std.tasks.Task.join_ok(move h)
+    let sums: Vec<[u8; 32]> = []
+    let began = bleet.sys.steady_ns()
+    let several = r.pace.several(some.len())
+    if several {
+        let cuts = cut_by_folder(some, std.num.clamp(std.tasks.Tasks.width(), 1, 4))
+        let parts = std.tasks.run_workers<Vec<Made>>(cuts.len() - 1, |k: u64| -> Vec<Made> { [Made { st: make_one(before, some[i], data[from[i]..from[i] + some[i].size]), hash: std.hash.blake3(data[from[i]..from[i] + some[i].size]) } for i in cuts[k]..cuts[k + 1]] })
+        for p in parts { for m in p { made.push(m.st); sums.push(m.hash) } }
+    } else {
+        // To hash them needs no kernel and goes on beside it.
+        sums = scope {
+            let h = fork { [std.hash.blake3(data[from[i]..from[i] + some[i].size]) for i in 0..some.len()] }
+            for i in 0..some.len() { made.push(make_one(before, some[i], data[from[i]..from[i] + some[i].size])) }
+            std.tasks.Task.join_ok(move h)
+        }
     }
+    r.pace.note(several, some.len(), bleet.sys.steady_ns() - began)
     for i in 0..some.len() {
         let it = some[i]
         if made[i] is .Some(st) {
@@ -705,6 +715,67 @@ priv fn Receiver.write_many(mut r: Receiver, data: [u8], mut memory: Memory) -> 
 }
 
 priv const MANY: u64 = 16
+
+priv struct Made { st: Option<std.sys.Stat>, hash: [u8; 32] }
+
+/// Whether files are made on one core or on several. Several are up to four times as fast on newer kernels, and get
+/// into each other's way on older ones. So in a large folder both are tried, and the faster one goes on.
+struct Pace { one: u64, more: u64, blocks: u64, new: bool }
+
+/// Blocks with fewer files say little about it.
+priv const TELLING: u64 = 200
+
+fn Pace.start(release: str) -> Pace {
+    let p = release.split(".")
+    let major = std.num.parse_u64(p[0]) ?? 0
+    let minor = if p.len() > 1 { std.num.parse_u64(p[1]) ?? 0 } else { 0 }
+    Pace { one: 0, more: 0, blocks: 0, new: major > 6 || major == 6 && minor >= 17 }
+}
+
+priv fn Pace.several(p: Pace, files: u64) -> bool {
+    if files < 64 { return false }
+    // The third block goes the other way.
+    if p.one == 0 || p.more == 0 { return if p.blocks == 2 && files >= TELLING { !p.new } else { p.new } }
+    p.more < p.one
+}
+
+priv fn Pace.note(mut p: Pace, several: bool, files: u64, ns: u64) {
+    if files < TELLING { return }
+    p.blocks += 1
+    let each = std.num.max(ns / files, 1)
+    if several { p.more = if p.more == 0 { each } else { std.num.min(p.more, each) } } else { p.one = if p.one == 0 { each } else { std.num.min(p.one, each) } }
+}
+
+/// Cuts a row of files into at most `n` parts of about the same length, none of them within a folder.
+priv fn cut_by_folder(items: Vec<Item>, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = [0u64]
+    for k in 1..n {
+        let at = std.num.max(items.len() * k / n, 1)
+        while at < items.len() && (std.path.parent(items[at].path) ?? "") == (std.path.parent(items[at - 1].path) ?? "") { at += 1 }
+        if at < items.len() && at > out[out.len() - 1] { out.push(at) }
+    }
+    out.push(items.len())
+    out
+}
+
+test "files are cut between folders, and the faster way goes on" {
+    let items = [Item { path: "${i / 7}/$i", kind: .File, size: 1, hash: [0; 32] } for i in 0..100]
+    for n: u64 in 1u64..9 {
+        let c = cut_by_folder(items, n)
+        assert c[0] == 0 && c[c.len() - 1] == 100 && c.len() <= n + 1
+        for i in 1..c.len() { assert c[i] > c[i - 1] && (c[i] == 100 || c[i] % 7 == 0) }
+    }
+    assert cut_by_folder(items.slice(0, 5), 4) == [0, 5]
+    for old in [("6.8.0-117-generic", false), ("7.0.0", true), ("", false)] { assert Pace.start(old.0).several(500) == old.1 }
+    let p = Pace.start("6.8")
+    p.note(false, 500, 5_000)
+    p.note(false, 500, 5_000)
+    assert p.several(500)
+    p.note(true, 500, 50_000)
+    assert !p.several(500)
+    p.note(true, 500, 500)
+    assert p.several(500) && !p.several(10)
+}
 
 /// Makes one new file. `.None` when it could not, or when something was there.
 priv fn make_one(before: str, it: Item, data: [u8]) -> Option<std.sys.Stat> needs { bleet.sys.C } {

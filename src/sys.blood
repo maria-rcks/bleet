@@ -340,6 +340,13 @@ pub fn store(root: str, paths: Vec<str>) -> bool needs { C } {
     ok
 }
 
+/// Nanoseconds by a clock that is never set.
+pub fn steady_ns() -> u64 needs { C } {
+    let t = std.os.Timespec { sec: 0, nsec: 0 }
+    let _ = C.clock_gettime(if std.os.linux() { 1 } else { 6 }, mut t)
+    t.sec.to_u64() * 1_000_000_000 + t.nsec.to_u64()
+}
+
 pub fn wall_ns() -> i64 needs { C } {
     let t = std.os.Timespec { sec: 0, nsec: 0 }
     let _ = C.clock_gettime(0, mut t)
