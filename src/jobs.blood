@@ -1,6 +1,9 @@
 /// The agent's jobs: who gets room, how one starts, and how it ends.
 namespace bleet.serve
 
+/// How long the number of a job that was asked for in vain is refused.
+const VAIN_MS: u64 = 1_800_000
+
 fn Serve.measure_jobs(mut s: Serve, ms: u64) needs { std.sys.Fs } {
     for j in 0..s.jobs.len() {
         if s.jobs[j].stage != .Running { continue }
@@ -106,7 +109,9 @@ priv fn Serve.hold(mut s: Serve, i: u64, ask: bleet.talk.Ask, r: bleet.room.Room
     let .Ok(raw) = try bleet.sys.random32() else { return }
     // A cloud machine serves one agent alone, and takes the job's number and sender from it.
     let is_boat = s.state.name.starts_with("boat-")
-    let id = if is_boat && ask.id.len() == 10 && bleet.talk.plain_name(ask.id) == ask.id && s.find(ask.id) is .None { ask.id.clone() } else { std.enc.hex_str(raw[0..5]) }
+    // Whoever sends all of it at once has chosen the number, and it counts only while nothing else ever had it.
+    let taken = s.conns[i].at_once && ask.early && bleet.talk.is_job(ask.id) && s.find(ask.id) is .None && !s.vain.any({ v => v.0 == ask.id }) && bleet.sys.look("${s.cfg.dir}/jobs/${ask.id}") is .None
+    let id = if taken || is_boat && ask.id.len() == 10 && bleet.talk.plain_name(ask.id) == ask.id && s.find(ask.id) is .None { ask.id.clone() } else { std.enc.hex_str(raw[0..5]) }
     let from = if is_boat && bleet.config.is_name(ask.behalf) { ask.behalf.clone() } else { s.conns[i].w.who.clone() }
     let work = "$from-${bleet.talk.plain_name(ask.folder)}"
     let known = s.kept.any({ k => k.starts_with("$work.") })
@@ -116,7 +121,8 @@ priv fn Serve.hold(mut s: Serve, i: u64, ask: bleet.talk.Ask, r: bleet.room.Room
     }
     s.jobs.push(Job { spec, stage: .Held, since: s.now, moved: s.now, end: .None, cpu: 0, mb: 0, cpu_us: 0, pid: 0, hands: NONE, free_at: 0, done_wall: 0, broken: "", owed: 0 })
     s.conns[i].job = id.clone()
-    s.conns[i].w.send_json(bleet.talk.OFFER, bleet.talk.Offer { all: true, id, known, busy: s.others / std.num.max(s.state.cores, 1), cores_free: r.cores_left() / 1000, memory_free_mb: r.memory_left() })
+    if taken { s.conns[i].skip = false }
+    s.conns[i].w.send_json(bleet.talk.OFFER, bleet.talk.Offer { all: true, taken, id, known, busy: s.others / std.num.max(s.state.cores, 1), cores_free: r.cores_left() / 1000, memory_free_mb: r.memory_left() })
 }
 
 fn Serve.refuse(mut s: Serve, i: u64, why: str) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
@@ -195,12 +201,19 @@ fn Serve.hands_gone(mut s: Serve, id: str) needs { std.sys.Host, bleet.sys.C, mu
     if s.jobs[j].stage == .Sending { if s.caller_of(id) is .Some(i) { s.refuse(i, "the user ${s.cfg.jobs_user} cannot work there") } else { s.forget(j) } }
 }
 
+/// Parts of the folder that a caller sends.
+priv fn is_folder(kind: u8) -> bool { kind == bleet.talk.FILES || kind == bleet.talk.ALL_FILES || kind == bleet.talk.STREAM || kind == bleet.talk.LAST || kind == bleet.talk.DATA || kind == bleet.talk.ZDATA }
+
 fn Serve.hear_caller(mut s: Serve, i: u64, m: bleet.wire.Message) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
-    if s.hear_for_boat(i, m) { return }
     let body = m.body.view_of()
+    if s.conns[i].skip {
+        if m.kind == bleet.talk.TAKE { if (try std.json.decode_bytes<bleet.talk.Take>(body)) is .Ok(t) && !t.early { s.conns[i].skip = false } else { return } }
+        else if is_folder(m.kind) { return }
+    }
+    if s.hear_for_boat(i, m) { return }
     if m.kind == bleet.talk.ASK { s.hear_ask(i, body) }
     else if m.kind == bleet.talk.TAKE { s.hear_take(i, body) }
-    else if m.kind == bleet.talk.FILES || m.kind == bleet.talk.ALL_FILES || m.kind == bleet.talk.STREAM || m.kind == bleet.talk.LAST || m.kind == bleet.talk.DATA || m.kind == bleet.talk.ZDATA || m.kind == bleet.talk.WANT { s.pass_on(i, m) }
+    else if is_folder(m.kind) || m.kind == bleet.talk.WANT { s.pass_on(i, m) }
     else if m.kind == bleet.talk.BACK { s.hear_back(i, m) }
     else if m.kind == bleet.talk.INPUT || m.kind == bleet.talk.INPUT_END { s.hear_input(i, body, m.kind == bleet.talk.INPUT_END) }
     else if m.kind == bleet.talk.FETCHED { s.hear_fetched(i, body) }
@@ -225,9 +238,16 @@ priv fn Serve.pass_on(mut s: Serve, i: u64, m: bleet.wire.Message) needs { std.s
 priv fn Serve.hear_ask(mut s: Serve, i: u64, body: [u8]) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
     let .Ok(ask) = try std.json.decode_bytes<bleet.talk.Ask>(body) else { return }
     if !s.conns[i].job.is_empty() || s.conns[i].ask is .Some(_) { return }
+    let early = ask.early
     s.conns[i].ask = .Some(ask)
     s.conns[i].asked = s.now
     s.conns[i].told = false
+    s.conns[i].skip = early
+    if !early { return }
+    // The job comes right behind this, so it has to be known now whether there is a place for it.
+    s.conns[i].at_once = true
+    s.offer()
+    s.conns[i].at_once = false
 }
 
 priv fn Serve.hear_take(mut s: Serve, i: u64, body: [u8]) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
@@ -360,7 +380,13 @@ priv fn Serve.hear_attach(mut s: Serve, i: u64, body: [u8]) needs { std.sys.Host
         if a.look { return }
         if s.jobs[j].hands != NONE { s.join(i, s.jobs[j].hands) }
         if s.jobs[j].spec.stdin { s.tell_input(i, j, true) }
-    } else { s.conns[i].w.send_json(bleet.talk.END, bleet.talk.End { code: 125, lost: true, why: bleet.talk.NO_SUCH_JOB }) }
+    } else {
+        if !a.look && bleet.talk.is_job(a.id) {
+            s.vain = [v.clone() for v in s.vain if s.now - v.1 < VAIN_MS]
+            if s.vain.len() < 10_000 { s.vain.push((a.id.clone(), s.now)) }
+        }
+        s.conns[i].w.send_json(bleet.talk.END, bleet.talk.End { code: 125, lost: true, why: bleet.talk.NO_SUCH_JOB })
+    }
 }
 
 /// The files a job changed, or the ones it was asked for by name.

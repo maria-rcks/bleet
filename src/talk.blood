@@ -78,6 +78,9 @@ pub struct Ask {
     pub files: u64 = 0,
     /// Set by a machine that passes a job on to a cloud machine: the job's number, and who sent it.
     pub id: str = "", pub behalf: str = "",
+    /// `TAKE` and the files come right behind this, without waiting for the offer. The number is the caller's own
+    /// then, so that it can ask for the job when the connection breaks before the offer is there.
+    pub early: bool = false,
 }
 
 @derive(std.Json)
@@ -93,6 +96,9 @@ pub struct Take {
     pub paths: Vec<str> = [],
     /// The folder's path on the machine that asks. Shown only on a click.
     pub place: str = "",
+    /// It came right behind the question. When there was no place at once, it and the files behind it are not heard,
+    /// and the caller says all of it again after the offer.
+    pub early: bool = false,
 }
 
 @derive(std.Json)
@@ -102,6 +108,8 @@ pub struct Offer {
     pub boat: str = "", pub starts_s: u64 = 0, pub cost: u64 = 0,
     /// It understands `ALL_FILES`.
     pub all: bool = false,
+    /// What came right behind the question counts, and need not be said again.
+    pub taken: bool = false,
 }
 
 @derive(std.Json)
@@ -173,6 +181,8 @@ pub struct State {
     /// What the owner has been told already, so that only one machine tells it.
     pub told: Vec<str> = [], pub tells: bool = false,
     pub boats: Vec<Boat> = [], pub boat_cents: u64 = 0, pub boat_since: i64 = 0, pub boat_known: bool = false,
+    /// What this agent understands: 1 is `Ask.early`.
+    pub speaks: u64 = 0,
     /// What jobs may use at most, and right now.
     pub takes: bool = false, pub limit_cores: u64 = 0, pub limit_mb: u64 = 0, pub cap_cores: u64 = 0, pub why_not: str = "",
 }
