@@ -49,18 +49,26 @@ What the measuring itself taught:
 - **A disk that is left in peace between runs hides what real use costs.** With a `sync` before each run the ledger seemed to gain nothing. In the order of the benchmark, where other tools have just written 40,000 files, it decides the row.
 - **Rented machines are not always quiet.** On some, waking a process took 0.2 ms and a third of the processor time went to others. bleet wakes several processes for each job and loses more by that than tar does. Before measuring: one process wakes another, and half of the time that has to take less than 0.05 ms.
 
-The whole table was measured twice, one right after the other, on the same build. The [second one](numbers.md) is the one that counts, and that was decided before. In the first, three more rows were won:
+The whole table was measured twice in the evening, one right after the other, on the same build. The [second one](numbers.md) is the one that counts, and that was decided before. The machines were quiet when the first began. At the start of the second it took twice as long to wake a process.
 
 | Row | First table | Second table |
 |---|---|---|
-| 100 small jobs | 105 ms, ssh 172 ms | 169 ms, ssh 185 ms |
-| 40,000 files, first time | 0.44 s, tar 0.62 s | 0.69 s, tar 0.64 s |
-| A dead machine | 14.1 s, Nomad 25.7 s | 14.0 s, Nomad 14.8 s |
+| A small job | 42 ms, ssh 72 ms | 25 ms, ssh 83 ms |
+| 100 small jobs | 222 ms, ssh 238 ms | 492 ms, HyperQueue 351 ms |
+| 1,000 files, first time | 40 ms, tar 48 ms | 150 ms, tar 61 ms |
+| 1,000 files, unchanged | 31 ms, Mutagen 31 ms | 66 ms, Mutagen 47 ms |
+| 40,000 files, first time | 0.65 s, tar 0.84 s | 1.09 s, ssh with rsync 3.26 s, tar 3.38 s |
+| 40,000 files, unchanged | 205 ms, Mutagen 335 ms | 259 ms, Mutagen 328 ms |
+| 1,000 files on a slow, far line | 1.63 s, tar 1.92 s | 1.64 s, tar 1.93 s |
+| A line typed into a job | 1.6 ms, ssh 1.2 ms | 3.0 ms, ssh 1.9 ms |
+| 200 MB of output | 0.99 s, ssh 1.06 s | 2.08 s, ssh 1.48 s |
+| A dead machine | 14.1 s, Beszel 12.4 s | 14.7 s, Beszel 14.3 s |
+
+A run before these two was stopped after four rows, on machines as busy as in the second table, and looked like it.
 
 What limits the rows that are not won:
 
-- **40,000 files, first time**, and **100 small jobs**: they are ahead on a quiet machine, and not by enough on a busy one.
-
+- **100 small jobs, 1,000 files and the output on a busy machine**: a job goes through two agents, a helper, a keeper and the first process of the command, and each of them has to be woken. On a quiet machine that takes 0.02 to 0.04 ms each time, on a busy one 0.1 to 0.2, and now and then 1 or more. ssh and tar wake far fewer.
 - **A line typed into a job**: it goes through two agents, a file and the job's keeper, so that nothing is lost when the network breaks. Each of them has to wake up. ssh only passes it on.
 - **200 MB of output**: the network's time. The kernel encrypts the tunnel on one core, for every tool. No process of bleet's is busy then.
 - **Memory at rest**: 1.4 MB is the agent's own, where `sshd` has 1.1, and 3.1 MB are its program and OpenSSL's, mapped from the disk. A thousand ended jobs, which it knows for a day, take 0.7 MB more. That was 1.3 MB while each kept its command, environment and paths.

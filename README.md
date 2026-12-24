@@ -11,10 +11,10 @@ Early work: do not rely on it. All jobs on a machine share one user, so send onl
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/races-dark.svg">
-  <img src="docs/races-light.svg" alt="Run a small job elsewhere: bleet 16 ms, ssh + rsync 64 ms, HyperQueue 72 ms, GNU parallel 778 ms, Nomad 1.1 s. Run 100 small jobs: bleet 169 ms, ssh + rsync 185 ms, HyperQueue 231 ms, GNU parallel 432 ms, Nomad 4.5 s. Send 40,000 files: ssh + tar 637 ms, bleet 685 ms, ssh + rsync 1.1 s, Mutagen 2.9 s. Send 1,000 files over a slow line: bleet 1.6 s, ssh + tar 1.9 s, ssh + rsync 3.3 s, Mutagen 3.8 s. Open the page: bleet 48 ms, Beszel 163 ms, Netdata 2.6 s. Memory of a machine that waits: ssh + rsync 1.9 MB, bleet 7.1 MB, HyperQueue 11 MB, Beszel 17 MB, Netdata 514 MB, Nomad 733 MB." width="760">
+  <img src="docs/races-light.svg" alt="Run a small job elsewhere: bleet 25 ms, ssh + rsync 83 ms, HyperQueue 95 ms, Nomad 1.1 s, GNU parallel 1.1 s. Run 100 small jobs: HyperQueue 351 ms, ssh + rsync 452 ms, bleet 492 ms, GNU parallel 1.1 s, Nomad 5.6 s. Send 40,000 files: bleet 1.1 s, ssh + rsync 3.3 s, ssh + tar 3.4 s, Mutagen 5.8 s. Send 1,000 files over a slow line: bleet 1.6 s, ssh + tar 1.9 s, ssh + rsync 3.3 s, Mutagen 3.8 s. Open the page: bleet 78 ms, Beszel 304 ms, Netdata 4.0 s. Memory of a machine that waits: ssh + rsync 2.0 MB, bleet 5.4 MB, HyperQueue 11 MB, Beszel 19 MB, Nomad 427 MB, Netdata 523 MB." width="760">
 </picture>
 
-Best in 7 of 15 tests, level in 4, behind in 4. ssh, tar and rsync set no limits, choose no machine, and lose the output when the network breaks. [All numbers](docs/numbers.md)
+Best in 6 of 15 tests, level in 2, behind in 7. ssh, tar and rsync set no limits, choose no machine, and lose the output when the network breaks. [All numbers](docs/numbers.md)
 
 ## Build
 
