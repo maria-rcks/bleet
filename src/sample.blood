@@ -262,6 +262,9 @@ priv fn Sampler.units(mut s: Sampler, now: u64, meant: Vec<str>) needs { std.sys
 }
 
 /// Fills in everything that is about the machine and not about jobs.
+/// Whether some service was not as it should be. Then it counts when any changes.
+pub fn Sampler.has_trouble(s: Sampler) -> bool { !s.services.is_empty() || !s.others.is_empty() }
+
 /// With `rests` nobody sees which programs run, and that is what takes the most time.
 pub fn Sampler.read(mut s: Sampler, now: u64, meant: Vec<str>, rests: bool, mut to: bleet.talk.State) needs { std.sys.Fs, std.sys.Process, bleet.sys.C } {
     to.os = if std.os.linux() { "linux" } else { "macos" }

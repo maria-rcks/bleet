@@ -231,7 +231,7 @@ pub fn run() needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys }
                 rested = s.now + QUIET_MS
             } else if t == NEWS || t == NEWS + 1 {
                 // The kernel forgets a closed one by itself.
-                if s.buses[t - NEWS].fd >= 0 && s.buses[t - NEWS].heard() { s.sampler.news = true }
+                if s.buses[t - NEWS].fd >= 0 && s.buses[t - NEWS].heard(s.mine().services, !s.rests() || s.sampler.has_trouble()) { s.sampler.news = true }
                 s.sampler.told = s.buses.all({ b => b.fd >= 0 })
             } else if t == DOOR { s.accept_local() } else if t == LISTENER { s.accept() } else if t == PAGE { s.accept_page() } else if t == SIGNALS {
                 if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(x) {
@@ -488,6 +488,8 @@ priv fn Serve.turn(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Nativ
     if s.web.is_open() { s.look_here() }
     let rests = s.rests()
     if rests && !s.slim { for c in mut s.conns { c.w.slim() }; bleet.sys.trim() }
+    // What changed while nobody looked is shown to whoever looks now.
+    if s.slim && !rests { s.sampler.news = true }
     s.slim = rests
     if s.now - s.read_list >= WAKE_MS { s.read_list = s.now; s.reread() }
     if s.now - s.sampled >= (if rests { REST_MS } else { EVERY_MS }) || s.sampled == 0 || s.hurry { s.hurry = false; s.measure() }
