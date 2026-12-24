@@ -541,7 +541,8 @@ const LEAST: u64 = 128 << 10
 pub fn Sender.pieces(mut s: Sender, max: u64, squeeze: bool) -> Vec<Piece> needs { bleet.sys.C, std.tasks.Tasks } {
     if s.left > 0 { return [] }
     let parts: Vec<Vec<Item>> = []
-    let most = std.num.clamp(std.tasks.Tasks.width(), 1, 16)
+    // The slowest of them decides, so it is better not to need every core.
+    let most = std.num.clamp(std.tasks.Tasks.width(), 1, 8)
     // A small folder is work for all of them, too. Pieces that are too small would only grow what is sent.
     let max = std.num.clamp((s.total - s.sent) / most + 1, std.num.min(LEAST, max), max)
     let k = s.next
