@@ -10,6 +10,8 @@ After a power cut `~/after-boot.sh` on the worker has to bring its network back,
 """
 import base64, glob, json, os, re, shutil, signal, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
 
+if len(sys.argv) < 2 or sys.argv[1].startswith("-"):
+    sys.exit(__doc__)
 ON = sys.argv[1]
 RUN = ["bleet", "run", "--on", ON, "--cores", "1", "--memory", "256m"]
 CACHE = os.path.expanduser("~/.cache/bleet")

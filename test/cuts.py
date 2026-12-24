@@ -8,6 +8,8 @@ A job may fail when it has to, but only loudly: code 0 means that everything arr
 """
 import hashlib, os, random, re, shutil, signal, subprocess, sys, tempfile, threading, time
 
+if len(sys.argv) < 2 or sys.argv[1].startswith("-"):
+    sys.exit(__doc__)
 ON = sys.argv[1]
 WHAT = [a for a in sys.argv[2:] if a in ("sweep", "storm", "gone", "early")] or ["sweep", "storm", "gone", "early"]
 SEED = int(sys.argv[sys.argv.index("--seed") + 1]) if "--seed" in sys.argv else int(time.time())

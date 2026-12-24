@@ -9,6 +9,8 @@ machines you care about.
 """
 import json, os, shutil, socket, subprocess, sys, tempfile, threading, time, signal
 
+if len(sys.argv) < 2 or sys.argv[1].startswith("-"):
+    sys.exit(__doc__)
 ON = sys.argv[1]
 CONF = os.path.expanduser(os.environ.get("BLEET_CONFIG", "~/.config/bleet"))
 LIST = json.load(open(CONF + "/bleet.json"))
