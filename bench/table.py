@@ -88,14 +88,14 @@ def main():
                 long_.append(f"| {title} | {label} | {show(mid[t])} | {show(min(got[t]))} | {show(max(got[t]))} | {len(got[t])} |")
     tests = [(title, unit, {SHORT.get(t, dict(TOOLS)[t]): v * by for t, v in medians[key].items()}) for key, title, unit, by in PICTURE if key in medians]
     table = "| | " + " | ".join(n for _, n in TOOLS) + " | against the best other |\n|---|" + "---|" * (len(TOOLS) + 1) + "\n" + "\n".join(short)
-    part = f"""## How fast it is
+    part = f"""## How much faster
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/races-dark.svg">
-  <img src="docs/races-light.svg" alt="{words(tests)}">
+  <img src="docs/races-light.svg" alt="{words(tests)}" width="760">
 </picture>
 
-Best in {won} of {won + level + lost} tests, level in {level}, behind in {lost}. ssh, tar and rsync set no limits, choose no machine, and lose the output when the network breaks. [All tests, and where bleet is behind](docs/numbers.md).
+Best in {won} of {won + level + lost} tests, level in {level}, behind in {lost}. ssh, tar and rsync set no limits, choose no machine, and lose the output when the network breaks. [All numbers](docs/numbers.md)
 
 """
     print(part, "behind in:", "; ".join(behind))
@@ -103,7 +103,7 @@ Best in {won} of {won + level + lost} tests, level in {level}, behind in {lost}.
     if "--write" in sys.argv:
         p = ROOT / "README.md"
         text = p.read_text()
-        p.write_text(re.sub(r"(## How fast it is\n.*?)?(?=## Use it\n)", lambda m: part, text, count=1, flags=re.S))
+        p.write_text(re.sub(r"## How much faster\n.*?(?=## Build\n)", lambda m: part, text, count=1, flags=re.S))
         for mode, svg in races("bleet", tests).items():
             (ROOT / f"docs/races-{mode}.svg").write_text(svg)
         (ROOT / "docs/numbers.md").write_text(f"""# Numbers
