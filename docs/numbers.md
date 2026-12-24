@@ -1,6 +1,6 @@
 # Numbers
 
-Measured 2026-12-24 at commit 03d458a, between two rented virtual machines with 16 cores (AMD EPYC), 32 GB of memory and Ubuntu 24.04, 1 ms apart on a WireGuard network of their own. Every tool uses the same network.
+Measured 2026-12-24 at commit 387afae, between two rented virtual machines with 16 cores (AMD EPYC), 32 GB of memory and Ubuntu 24.04, 1 ms apart on a WireGuard network of their own. Every tool uses the same network.
 
 `bench/setup.sh` makes two throwaway machines ready, and `python3 bench/compare.py` repeats all of it. `bench/table.py` writes this page and the README's picture.
 

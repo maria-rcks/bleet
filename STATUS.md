@@ -4,7 +4,7 @@ December 23, 2026. The agent, `run`, `ps`, `logs`, `stop`, the page with outages
 
 ## Known faults
 
-Somebody else went through 793257e and made twenty faults happen on machines of their own. What each was, and what is done about it:
+Somebody else went through dfa4894 and made twenty faults happen on machines of their own. What each was, and what is done about it:
 
 | | Fault | Now |
 |---|---|---|
@@ -33,7 +33,7 @@ Somebody else went through 793257e and made twenty faults happen on machines of 
 
 The names are cases of `test/faults.py`. Each was seen to fail on a build that has the fault. Nine more old mistakes were put back one at a time, and the tests found every one.
 
-On December 23 they looked again. For 3fea75f they say that the eight they had called urgent are gone, and so is the one with `.env`, most of them after new attacks of their own. For the rest they ran the tests named above, at 8abcfb7. They had found one more on the way there: the agent never collected the process that brings a signal to a job, so each interrupted job left a dead one behind (`test/safety.py`).
+On December 23 they looked again. For c224bd3 they say that the eight they had called urgent are gone, and so is the one with `.env`, most of them after new attacks of their own. For the rest they ran the tests named above, at 3837e8e. They had found one more on the way there: the agent never collected the process that brings a signal to a job, so each interrupted job left a dead one behind (`test/safety.py`).
 
 Found and repaired on the way: a caller could wait for ever for results that went into its old, broken connection (`no-way`).
 

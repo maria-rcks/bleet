@@ -2,7 +2,7 @@
 
 Each row of the [comparison](numbers.md) gets better by small changes, each measured alone: old and new in turn on the same two machines, `bench/compare.py`. This is what was tried. All numbers are from two rented virtual machines with 8 cores each, 3 ms apart.
 
-Start, December 23, 2026, at 5dfd362: small job 90 ms, 100 small jobs 0.77 s, 40,000 files for the first time 4.3 s and unchanged 1.64 s, a line 5.0 ms, 200 MB of output 5.6 s.
+Start, December 23, 2026, at 694d2c7: small job 90 ms, 100 small jobs 0.77 s, 40,000 files for the first time 4.3 s and unchanged 1.64 s, a line 5.0 ms, 200 MB of output 5.6 s.
 
 | Row | What was changed | Before | After | |
 |---|---|---|---|---|
