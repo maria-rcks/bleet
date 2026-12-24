@@ -530,14 +530,12 @@ def power_start():
     there("rm -rf /var/tmp/many; mkdir /var/tmp/many; cd /var/tmp/many; for i in $(seq 40); do mkdir $i; head -c 2000000 /dev/urandom | split -b 1000 -a 4 - $i/; done; sudo touch " + mark + f"; sudo chmod 666 {mark}; sync {mark}", timeout=100)
     p = subprocess.Popen([*RUN, "--", f"echo ran >> {mark}; sync {mark}; echo begun; sleep 40"], cwd=d, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     begun = p.stdout.readline()
-    id = re.search(r"^(\w{10})\s+\S+\s+running", subprocess.run(["bleet", "ps"], capture_output=True, text=True).stdout, re.M)
     if not reboot():
         check("power-start", False, "the machine did not come back")
         return
-    said = subprocess.run(["bleet", "logs", id[1] if id else "none"], capture_output=True, text=True, timeout=60).stderr
     err = p.communicate(timeout=200)[1]
     ran = there(f"cat {mark}; sudo rm -f {mark}; rm -rf /var/tmp/many").split()
-    check("power-start", begun == "begun\n" and ran == ["ran"] and p.returncode == 125 and "went down" in said, f"code {p.returncode}, it ran {len(ran)} times, asked for it: {said[-150:]!r}, its caller: {err[-250:]!r}")
+    check("power-start", begun == "begun\n" and ran == ["ran"] and p.returncode == 125 and "it went down while the job ran" in err, f"code {p.returncode}, it ran {len(ran)} times: {err[-250:]!r}")
 
 
 def power_once():

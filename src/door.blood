@@ -149,6 +149,9 @@ pub fn Ways.close(mut w: Ways) needs { bleet.sys.C, mutual.Native } {
     if w.first >= 0 { let _ = bleet.sys.C.close(w.first); w.first = -1 }
 }
 
+/// Whether the agent of this machine leads there. It only passes on what an authenticated connection carries.
+pub fn Ways.has_agent(w: Ways) -> bool { !w.door.is_empty() }
+
 /// Starts to call a machine.
 pub fn Ways.dial(mut w: Ways, i: u64, t: u64) -> bleet.wire.Wire needs { std.sys.Host, bleet.sys.C, mutual.Native } fails { bleet.sys.Trouble } {
     let m = w.cfg.machines[i].clone()
