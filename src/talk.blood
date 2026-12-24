@@ -112,8 +112,8 @@ pub struct Offer {
     pub all: bool = false,
     /// What came right behind the question counts, and need not be said again.
     pub taken: bool = false,
-    /// It understands `TIGHT`.
-    pub tight: bool = false,
+    /// It understands `TIGHT`, and `STREAM`.
+    pub tight: bool = false, pub stream: bool = false,
 }
 
 @derive(std.Json)

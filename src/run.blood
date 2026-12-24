@@ -73,11 +73,13 @@ priv struct Try {
     early: str = "",
     /// It can unpack what is made as small as possible.
     tight: bool = false,
+    /// It takes files whose hashes are not known yet.
+    stream: bool = false,
 }
 
 /// What a machine says to the question.
 priv fn Try.hear(mut t: Try, m: bleet.wire.Message, t0: u64) needs { bleet.sys.C, mutual.Native } {
-    if m.kind == bleet.talk.OFFER { if (try std.json.decode_bytes<bleet.talk.Offer>(m.body)) is .Ok(o) { t.tight = o.tight; t.offer = .Some(o); t.stage = .Offered; t.took = t0 - t.asked } }
+    if m.kind == bleet.talk.OFFER { if (try std.json.decode_bytes<bleet.talk.Offer>(m.body)) is .Ok(o) { t.tight = o.tight; t.stream = o.stream; t.offer = .Some(o); t.stage = .Offered; t.took = t0 - t.asked } }
     if m.kind == bleet.talk.WAIT || m.kind == bleet.talk.NO {
         t.why = if (try std.json.decode_bytes<bleet.talk.Why>(m.body)) is .Ok(y) { y.why } else { "" }
         t.stage = if m.kind == bleet.talk.WAIT { .Waiting } else { .Out }
@@ -321,7 +323,7 @@ priv fn Run.ask_early(mut r: Run) -> Option<Try> needs { std.sys.Host, bleet.sys
     r.take(mut w, true)
     let far = r.ways.far.contains(r.cfg.machines[all[0]].name)
     let tight = r.ways.tight.contains(r.cfg.machines[all[0]].name)
-    .Some(Try { at: all[0], w, stage: .Asked, offer: .None, why: "", since: t0, asked: t0, took: if far { FAR_MS } else { 0 }, early: id, tight })
+    .Some(Try { at: all[0], w, stage: .Asked, offer: .None, why: "", since: t0, asked: t0, took: if far { FAR_MS } else { 0 }, early: id, tight, stream: true })
 }
 
 /// Asks everyone, and returns the best machine with room. `.None` when a signal came first.
@@ -431,7 +433,7 @@ priv enum Handed { Started, Unsure, Struck, Lost, Failed { why: str },
 priv fn Run.hand_over(mut r: Run, mut t: Try, known: bool, far: bool, signals: std.sys.SignalWatcher) -> Handed needs { std.tasks.Tasks, std.sys.Host, bleet.sys.C, mutual.Native } {
     // What it lacks can only be told by hashes. When it has never seen the folder, one reading is enough: they are
     // taken while the files go out.
-    if known { r.list.fill(r.root) }
+    if known || !t.stream { r.list.fill(r.root) }
     let bare = r.list.bare
     let names = bleet.files.pack(r.list.items)
     t.w.send(if known { bleet.talk.FILES } else if bare { bleet.talk.STREAM } else { bleet.talk.ALL_FILES }, if far { bleet.files.squeeze(names) } else { names })
