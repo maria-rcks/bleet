@@ -175,7 +175,7 @@ def syncs(files, first):
         n = files * 3 // 5 if o.second else files
         base = tree(f"tree{n}", n, seed=7 if o.second else 1)
         state = {"at": base}
-        there("sudo find /home/bleet-jobs -mindepth 1 -maxdepth 3 -name '*tree*' -prune -exec rm -rf {} + 2>/dev/null; rm -rf bench-tree*")
+        there("rm -rf bench-tree*")
 
         def fresh():
             # A folder with a name that was never used before is new to every tool, also when another row had
@@ -188,6 +188,9 @@ def syncs(files, first):
         def bleet():
             if first:
                 fresh()
+                # Every tool starts after what it sent the last time was deleted. Files in space that was never
+                # written to take two to three times as long, whichever tool makes them.
+                there("sudo find /home/bleet-jobs/bleet-work -mindepth 1 -maxdepth 1 -exec rm -rf {} +")
             return sh([*BLEET_RUN, "--", "find . -type f | wc -l"], state["at"], b"%d\n" % n)
 
         def ssh():
