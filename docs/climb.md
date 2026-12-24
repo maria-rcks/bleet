@@ -40,7 +40,7 @@ Medians of runs in turns, with the best other in the same turns. Each pair of nu
 
 Tried and taken back:
 
-- **A line typed into a job**: keeping the files open, sending before anything else and one system call less here and there: 1.46 and 1.44 ms.
+- **A line typed into a job**: keeping the files open, sending before anything else and one system call less here and there: 1.46 and 1.44 ms. The worker's agent did work that nobody needed: for each line it went through all of the thousand ended jobs it knows, and cleared 256 KB to read 11 bytes. Without that a line is faster in 10 of 12 turns against the build before, on a busy pair: 4.89 to 4.73 ms and 4.57 to 4.14 ms, where the network alone takes about 3.
 - **100 small jobs**: keepers that serve one job after the other, so that the agent starts no process for each: 162 and 153 ms, within the spread. A job that waits for a place and keeps what it has sent: not faster either.
 
 What the measuring itself taught:

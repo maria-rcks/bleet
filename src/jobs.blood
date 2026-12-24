@@ -26,7 +26,9 @@ fn Serve.job_state(s: Serve, j: u64) -> bleet.talk.Job {
 
 fn Serve.find(s: Serve, id: str) -> Option<u64> {
     if id.is_empty() { return .None }
-    for i in 0..s.jobs.len() { if s.jobs[i].spec.id == id { return .Some(i) } }
+    // Whoever asks mostly means one of the newest, and a thousand old ones can be before it.
+    let i = s.jobs.len()
+    while i > 0 { i -= 1; if s.jobs[i].spec.id == id { return .Some(i) } }
     .None
 }
 
@@ -374,6 +376,14 @@ priv fn Serve.hear_input(mut s: Serve, i: u64, body: [u8], last: bool) needs { s
         if end < 0 { stored = false } else { let _ = bleet.sys.C.close(end) }
     }
     if !stored { s.break_job(j, "was stopped: its input could not be stored, the disk may be full"); return }
+    // All that is new was written, so its end is where the input here ends.
+    if !last && at + (body.len - 8) > have {
+        let b = std.bytes.Bytes.new()
+        b.push_u64_le(at + (body.len - 8))
+        b.push_byte(0)
+        s.conns[i].w.send(bleet.talk.INPUT_AT, b)
+        return
+    }
     s.tell_input(i, j, false)
 }
 
@@ -589,7 +599,9 @@ fn Serve.follow_jobs(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Nat
         for p in s.strays { if bleet.sys.C.waitpid(p, mut status, 1) == 0 { still.push(p) } else { s.leave_places(p) } }
         s.strays = still
     }
-    let j: u64 = 0
+    // Nothing happens to the oldest any more.
+    while s.settled < s.jobs.len() && s.jobs[s.settled].stage == .Done && s.jobs[s.settled].free_at == 0 { s.settled += 1 }
+    let j = s.settled
     while j < s.jobs.len() {
         match s.jobs[j].stage {
             .Held | .Sending => if s.now - s.jobs[j].moved > (if s.jobs[j].stage == .Held { HOLD_MS } else { FETCH_MS }) {
@@ -699,10 +711,13 @@ fn Serve.follow_log(mut s: Serve, i: u64) -> bool needs { std.sys.Host, bleet.sy
     if fd >= 0 {
         let b = std.bytes.Bytes.new()
         let n = 0i64
-        if bleet.sys.size_of(fd) > from {
+        let size = bleet.sys.size_of(fd)
+        if size > from {
+            // What comes in meanwhile is for the next look.
+            let most = 8 + std.num.min(size - from, 262144)
             b.push_u64_le(from)
-            b.resize(8 + 262144, 0)
-            n = bleet.sys.C.pread(fd, mut b.slice_mut(8, 8 + 262144), from.to_i64()) ?? 0
+            b.resize(most, 0)
+            n = bleet.sys.C.pread(fd, mut b.slice_mut(8, most), from.to_i64()) ?? 0
         }
         let _ = bleet.sys.C.close(fd)
         if n > 0 {
@@ -751,6 +766,7 @@ fn Serve.sweep(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, s
     let over = [x.done_wall for x in s.jobs if x.stage == .Done && x.free_at == 0]
     over.sort()
     let first = if over.len() > MOST_JOBS { over[over.len() - MOST_JOBS] } else { 0 }
+    s.settled = 0
     let j: u64 = 0
     while j < s.jobs.len() {
         let old = s.jobs[j].stage == .Done && s.jobs[j].free_at == 0 && ((s.wall - s.jobs[j].done_wall) / 1_000_000_000 > KEEP_JOBS_S.to_i64() || s.jobs[j].done_wall < first)
