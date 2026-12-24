@@ -1,8 +1,8 @@
 /// The fleet as one JSON file, the same on every machine, and this machine's own key beside it.
 namespace bleet.config
 
-@derive(std.Json)
-@std.Json(deny_unknown_fields)
+@derive(bleet.json.Json)
+@bleet.json.Json(deny_unknown_fields)
 pub struct Machine {
     pub name: str,
     /// Its certificate, as `bleet key` prints it.
@@ -41,8 +41,8 @@ pub struct Machine {
     pub boat: Option<Boat> = .None,
 }
 
-@derive(std.Json)
-@std.Json(deny_unknown_fields)
+@derive(bleet.json.Json)
+@bleet.json.Json(deny_unknown_fields)
 pub struct Boat {
     /// The smallest one worth starting: small, default, large or xlarge. A job that needs more gets it.
     pub size: str = "large",
@@ -54,8 +54,8 @@ pub struct Boat {
     pub cost: u64 = 0,
 }
 
-@derive(std.Json)
-@std.Json(deny_unknown_fields)
+@derive(bleet.json.Json)
+@bleet.json.Json(deny_unknown_fields)
 pub struct Config {
     pub machines: Vec<Machine>,
     /// Port of the page, on the address the agent listens on. 0 turns it off.
@@ -85,7 +85,7 @@ pub fn read() -> Config needs { std.sys.Env, std.sys.Fs } fails { bleet.sys.Trou
 }
 
 pub fn parse(raw: str) -> Config fails { bleet.sys.Trouble } {
-    let c = std.json.decode<Config>(raw) catch { e => fail bleet.sys.Trouble { why: "$e" } }
+    let c = bleet.json.decode<Config>(raw) catch { e => fail bleet.sys.Trouble { why: "$e" } }
     if c.machines.is_empty() { fail bleet.sys.Trouble { why: "it lists no machines" } }
     if !is_name(c.jobs_user) { fail bleet.sys.Trouble { why: "`jobs_user` is not a user's name" } }
     let keys: Set<str> = Set.new()

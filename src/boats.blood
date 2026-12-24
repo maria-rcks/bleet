@@ -22,7 +22,7 @@ priv fn Serve.boats_dir(s: Serve) -> str { "${s.cfg.dir}/boats" }
 fn Serve.adopt_boats(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
     for e in std.sys.Fs.list(s.boats_dir()) ?? [] {
         let dir = "${s.boats_dir()}/${e.name}"
-        let .Ok(plan) = try std.json.decode<bleet.boat.Plan>(bleet.sys.text("$dir/plan.json")) else { continue }
+        let .Ok(plan) = try bleet.json.decode<bleet.boat.Plan>(bleet.sys.text("$dir/plan.json")) else { continue }
         if bleet.boat.read_status(dir).state == "gone" { let _ = try std.sys.Fs.remove_tree(dir); continue }
         s.launch(dir, plan)
     }
@@ -47,7 +47,7 @@ priv fn Serve.start_boat(mut s: Serve, size: str) -> Option<u64> needs { std.sys
     let token = std.enc.hex_str(raw[0..10])
     let plan = bleet.boat.Plan { token: token.clone(), size: size.clone(), name: "boat-${token[0..4]}", keeper: s.state.name.clone(), keeper_key: s.mine().key }
     let dir = "${s.boats_dir()}/$token"
-    let made = try { std.sys.Fs.make_dir_all(dir)?; bleet.sys.replace("$dir/plan.json", std.json.encode(plan))? }
+    let made = try { std.sys.Fs.make_dir_all(dir)?; bleet.sys.replace("$dir/plan.json", bleet.json.encode(plan))? }
     if made is .Err(_) { return .None }
     .Some(s.launch(dir, plan))
 }
@@ -105,7 +105,7 @@ fn Serve.passage_of(s: Serve, i: u64) -> Option<u64> {
     .None
 }
 
-@derive(std.Json)
+@derive(bleet.json.Json)
 priv struct WithId { id: str = "" }
 
 /// Messages about a job on a cloud machine. False when it is not one, and ours to answer.
@@ -118,7 +118,7 @@ fn Serve.hear_for_boat(mut s: Serve, i: u64, m: bleet.wire.Message) -> bool need
         return true
     }
     if m.kind != bleet.talk.ATTACH && m.kind != bleet.talk.BACK && m.kind != bleet.talk.SIGNAL && m.kind != bleet.talk.STOP { return false }
-    let id = if (try std.json.decode_bytes<WithId>(m.body)) is .Ok(w) { w.id } else { "" }
+    let id = if (try bleet.json.decode_bytes<WithId>(m.body)) is .Ok(w) { w.id } else { "" }
     if s.find(id) is .Some(_) { return false }
     let who = s.conns[i].w.who.clone()
     let b = NONE
@@ -143,7 +143,7 @@ fn Serve.hear_through(mut s: Serve, up: u64, m: bleet.wire.Message) needs { std.
         return
     }
     if m.kind == bleet.talk.OFFER { s.let_pass(p) }
-    if m.kind == bleet.talk.NO { s.turn_away(p, if (try std.json.decode_bytes<bleet.talk.Why>(m.body)) is .Ok(y) { y.why } else { "" }) }
+    if m.kind == bleet.talk.NO { s.turn_away(p, if (try bleet.json.decode_bytes<bleet.talk.Why>(m.body)) is .Ok(y) { y.why } else { "" }) }
 }
 
 priv fn Serve.let_pass(mut s: Serve, p: u64) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
@@ -259,7 +259,7 @@ fn Serve.measure_boats(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.N
         s.bill_pid = start_alone(cmd)
     }
     if s.bill_pid > 0 { let status: i32 = 0; if bleet.sys.C.waitpid(s.bill_pid, mut status, 1) != 0 { s.bill_pid = 0 } }
-    let bill = std.json.decode<bleet.boat.Bill>(bleet.sys.text(file)) catch { _ => bleet.boat.Bill {} }
+    let bill = bleet.json.decode<bleet.boat.Bill>(bleet.sys.text(file)) catch { _ => bleet.boat.Bill {} }
     let wall = s.wall / 1_000_000_000
     s.state.boat_known = bill.at_s > 0 && wall - bill.at_s < 600
     s.state.boat_cents = bill.cents
@@ -304,7 +304,7 @@ priv fn Serve.measure_boat(mut s: Serve, b: u64, idle_ms: u64) needs { std.sys.H
 
 fn Serve.hear_boat(mut s: Serve, b: u64, m: bleet.wire.Message) {
     if m.kind != bleet.talk.STATE { return }
-    if (try std.json.decode_bytes<bleet.talk.State>(m.body)) is .Ok(st) { s.vessels[b].state = .Some(st); s.vessels[b].heard = s.now }
+    if (try bleet.json.decode_bytes<bleet.talk.State>(m.body)) is .Ok(st) { s.vessels[b].state = .Some(st); s.vessels[b].heard = s.now }
 }
 
 /// Jobs on cloud machines, as part of what this machine tells.

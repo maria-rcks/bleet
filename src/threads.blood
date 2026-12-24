@@ -3,7 +3,7 @@
 /// does not fit any more reads as unknown.
 namespace bleet.threads
 
-@derive(std.Json)
+@derive(bleet.json.Json)
 pub struct Thread {
     /// Ten digits made from T3's id, to ask for the title by.
     pub id: str, pub project: str = "", pub model: str = "", pub age_ms: u64 = 0,
@@ -16,10 +16,10 @@ pub struct Thread {
 }
 
 /// `state` is absent without T3, unknown when it could not be read, or known.
-@derive(std.Json)
+@derive(bleet.json.Json)
 pub struct Threads { pub state: str = "absent", pub at_s: i64 = 0, pub all: Vec<Thread> = [] }
 
-@derive(std.Json)
+@derive(bleet.json.Json)
 priv struct Row { id: str, title: Option<str> = .None, project: Option<str> = .None, model: Option<str> = .None, age: Option<i64> = .None, asks: i64 = 0, queued: i64 = 0 }
 
 const MOST: u64 = 60
@@ -41,7 +41,7 @@ group by r.thread_id order by age desc limit 60;
 fn read(text: str) -> Option<Vec<Thread>> {
     // Without a row `sqlite3 -json` prints nothing at all.
     if text.trim().is_empty() { return .Some([]) }
-    let rows = std.json.decode<Vec<Row>>(text) catch { _ => return .None }
+    let rows = bleet.json.decode<Vec<Row>>(text) catch { _ => return .None }
     let out: Vec<Thread> = []
     for r in rows {
         if out.len() == MOST { break }
@@ -65,11 +65,11 @@ pub fn ask(db: str, path: str) -> u8 needs { std.sys.Host, bleet.sys.C } {
     }
     said.at_s = std.sys.Clock.wall().ns / 1_000_000_000
     // Titles are in it.
-    if bleet.sys.replace_private(path, std.json.encode(said)) { 0 } else { 1 }
+    if bleet.sys.replace_private(path, bleet.json.encode(said)) { 0 } else { 1 }
 }
 
 pub fn last(path: str, wall_s: i64) -> Threads needs { std.sys.Fs } {
-    let t = std.json.decode<Threads>(bleet.sys.text(path)) catch { _ => return Threads {} }
+    let t = bleet.json.decode<Threads>(bleet.sys.text(path)) catch { _ => return Threads {} }
     if t.state == "known" && (wall_s - t.at_s > OLD_S || t.at_s - wall_s > OLD_S) { return Threads { state: "unknown" } }
     t
 }
@@ -85,7 +85,7 @@ test "rows from T3 are read, and a table that changed is unknown and not empty" 
     let .Some(all) = read("[{\"id\":\"t1\",\"title\":\"mail a@example.test\",\"project\":\"t3code\",\"model\":\"claude-opus-5-6\",\"age\":61,\"asks\":1,\"queued\":2},{\"id\":\"t2\",\"title\":null,\"project\":null,\"model\":null,\"age\":null,\"asks\":0,\"queued\":0}]") else { assert false; return }
     assert all.len() == 2 && all[0].id.len() == 10 && all[0].project == "t3code" && all[0].model == "claude-opus-5-6" && all[0].age_ms == 61000 && all[0].asks && all[0].queued == 2
     let t = untitled(Threads { state: "known", all })
-    assert !std.json.encode(t).contains("example")
+    assert !bleet.json.encode(t).contains("example")
     assert read("") is .Some(none) && none.is_empty()
     assert read("Error: no such column") is .None && read("[{\"x\":1}]") is .None
 }

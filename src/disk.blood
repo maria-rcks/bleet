@@ -4,16 +4,16 @@
 namespace bleet.disk
 
 /// Folders of one well-known name together. Such a name says nothing about its owner.
-@derive(std.Json)
+@derive(bleet.json.Json)
 pub struct Kind { pub name: str, pub places: u64, pub mb: u64, pub grew_mb: i64 = 0 }
 
 /// A folder or a big file. `path` goes only to machines that may send jobs here, and to the page on a
 /// click.
-@derive(std.Json)
+@derive(bleet.json.Json)
 pub struct Spot { pub id: str, pub mb: u64, pub grew_mb: i64 = 0, pub file: bool = false, pub path: str = "" }
 
 /// One scan. `whole` is false when it ran out of time.
-@derive(std.Json)
+@derive(bleet.json.Json)
 pub struct Fill {
     pub at: str, pub at_s: i64 = 0, pub took_s: u64 = 0, pub whole: bool = true, pub files: u64 = 0, pub mb: u64 = 0,
     /// What was taken in all when it ended, also by what this user may not read.
@@ -175,10 +175,10 @@ pub fn run(root: str, path: str, group: str) -> u8 needs { std.sys.Host, bleet.s
     fill.at_s = std.sys.Clock.wall().ns / 1_000_000_000
     fill.taken_mb = bleet.sys.taken(root) >> 20
     grown(mut fill, was)
-    if bleet.sys.replace_private(path, std.json.encode(fill)) { 0 } else { 1 }
+    if bleet.sys.replace_private(path, bleet.json.encode(fill)) { 0 } else { 1 }
 }
 
-pub fn last(path: str) -> Fill needs { std.sys.Fs } { std.json.decode<Fill>(bleet.sys.text(path)) catch { _ => Fill { at: "" } } }
+pub fn last(path: str) -> Fill needs { std.sys.Fs } { bleet.json.decode<Fill>(bleet.sys.text(path)) catch { _ => Fill { at: "" } } }
 
 /// When to look again: a full disk every day, one with room every week.
 pub fn is_due(f: Fill, d: bleet.talk.Disk, wall_s: i64) -> bool {

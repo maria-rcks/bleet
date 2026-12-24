@@ -81,9 +81,9 @@ priv struct Try {
 
 /// What a machine says to the question.
 priv fn Try.hear(mut t: Try, m: bleet.wire.Message, t0: u64) needs { bleet.sys.C, mutual.Native } {
-    if m.kind == bleet.talk.OFFER { if (try std.json.decode_bytes<bleet.talk.Offer>(m.body)) is .Ok(o) { t.tight = o.tight; t.stream = o.stream; t.offer = .Some(o); t.stage = .Offered; t.took = t0 - t.asked } }
+    if m.kind == bleet.talk.OFFER { if (try bleet.json.decode_bytes<bleet.talk.Offer>(m.body)) is .Ok(o) { t.tight = o.tight; t.stream = o.stream; t.offer = .Some(o); t.stage = .Offered; t.took = t0 - t.asked } }
     if m.kind == bleet.talk.WAIT || m.kind == bleet.talk.NO {
-        t.why = if (try std.json.decode_bytes<bleet.talk.Why>(m.body)) is .Ok(y) { y.why } else { "" }
+        t.why = if (try bleet.json.decode_bytes<bleet.talk.Why>(m.body)) is .Ok(y) { y.why } else { "" }
         t.stage = if m.kind == bleet.talk.WAIT { .Waiting } else { .Out }
         if m.kind == bleet.talk.NO { t.w.close(); t.since = std.u64.MAX / 2 }
     }
@@ -479,9 +479,9 @@ priv fn Run.hand_over(mut r: Run, mut t: Try, known: bool, far: bool, signals: s
                 s.tight = far && t.tight
                 out = .Some(s)
             }
-            if m.kind == bleet.talk.NOTE && !r.o.quiet { if (try std.json.decode_bytes<bleet.talk.Why>(m.body)) is .Ok(y) { say(y.why) } }
+            if m.kind == bleet.talk.NOTE && !r.o.quiet { if (try bleet.json.decode_bytes<bleet.talk.Why>(m.body)) is .Ok(y) { say(y.why) } }
             if m.kind == bleet.talk.STARTED { done = .Some(.Started) }
-            if m.kind == bleet.talk.NO { done = .Some(.Failed { why: if (try std.json.decode_bytes<bleet.talk.Why>(m.body)) is .Ok(y) { y.why } else { "no reason given" } }) }
+            if m.kind == bleet.talk.NO { done = .Some(.Failed { why: if (try bleet.json.decode_bytes<bleet.talk.Why>(m.body)) is .Ok(y) { y.why } else { "no reason given" } }) }
         }
         if move done is .Some(d) { break d }
         if t.w.is_dead() || t0 - t.w.heard > SENDING_MS && t0 - t.w.sent < SENDING_MS / 2 || t0 - t.w.heard > SENDING_MS * 2 {
@@ -569,7 +569,7 @@ priv fn Run.follow(mut r: Run, move w: bleet.wire.Wire, i: u64, id: str, signals
                 last_word(mut w, r.cfg, bleet.talk.STOP, id, 9)
                 fail bleet.sys.Trouble { why: "$name has lost some of the input, so the job was stopped" }
             }
-            if m.kind == bleet.talk.END { if (try std.json.decode_bytes<bleet.talk.End>(m.body)) is .Ok(e) { end = .Some(e) } }
+            if m.kind == bleet.talk.END { if (try bleet.json.decode_bytes<bleet.talk.End>(m.body)) is .Ok(e) { end = .Some(e) } }
         }
         if end is .Some(e) {
             if e.lost {
@@ -846,7 +846,7 @@ priv fn print_records(mut held: std.bytes.Bytes, spool: i32) -> bool needs { ble
 
 /// Brings results home. Never over a file that changed here meanwhile, and never through a link.
 /// What is needed to fetch the results of a job later, beside the list of what was sent.
-@derive(std.Json)
+@derive(bleet.json.Json)
 priv struct Receipt {
     on: str, root: str, at: str, back: Vec<str>,
     /// When it began, by this machine's clock, and what stayed here for its name.
@@ -862,7 +862,7 @@ priv fn Run.note_down(r: Run, cache: str, on: str, id: str) needs { std.sys.Fs, 
     if r.o.back.is_empty() { return }
     let _ = try std.sys.Fs.make_dir_all(cache)
     let _ = try std.sys.Fs.write("$cache/back-$id.list", bleet.files.pack(r.list.items).into_vec())
-    let _ = bleet.sys.replace_private("$cache/back-$id.json", std.json.encode(Receipt { on: on.clone(), root: r.root.clone(), at: r.at.clone(), back: r.o.back.clone(), began: r.began, secrets: r.list.secrets.clone() }))
+    let _ = bleet.sys.replace_private("$cache/back-$id.json", bleet.json.encode(Receipt { on: on.clone(), root: r.root.clone(), at: r.at.clone(), back: r.o.back.clone(), began: r.began, secrets: r.list.secrets.clone() }))
 }
 
 /// `bleet back`: the jobs whose results wait for this machine. A caller that was killed told nobody the number.
@@ -873,7 +873,7 @@ pub fn waiting() -> u8 needs { std.sys.Host, bleet.sys.C } {
     for e in std.sys.Fs.list(cache) ?? [] {
         if !e.name.starts_with("back-") || !e.name.ends_with(".json") { continue }
         let id = e.name[5..e.name.len() - 5].clone()
-        let .Ok(c) = try std.json.decode<Receipt>(bleet.sys.text("$cache/${e.name}")) else { continue }
+        let .Ok(c) = try bleet.json.decode<Receipt>(bleet.sys.text("$cache/${e.name}")) else { continue }
         // After two days nobody has them any more.
         if wall - c.began > 172_800_000_000_000 && c.began > 0 { for end in ["json", "list"] { let _ = try std.sys.Fs.remove("$cache/back-$id.$end") }; continue }
         out.push("$id  ${c.on}  ${c.root}  ${std.text.join(c.back, " ")}\n")
@@ -886,7 +886,7 @@ pub fn waiting() -> u8 needs { std.sys.Host, bleet.sys.C } {
 pub fn back(id: str) -> u8 needs { std.tasks.Tasks, std.sys.Host, bleet.sys.C, mutual.Native } fails { bleet.sys.Trouble } {
     let cache = cache_folder()
     if !bleet.talk.is_job(id) { fail bleet.sys.Trouble { why: "$id is not a job" } }
-    let c = std.json.decode<Receipt>(bleet.sys.text("$cache/back-$id.json")) catch { _ => fail bleet.sys.Trouble { why: "no results of $id are waiting for this machine" } }
+    let c = bleet.json.decode<Receipt>(bleet.sys.text("$cache/back-$id.json")) catch { _ => fail bleet.sys.Trouble { why: "no results of $id are waiting for this machine" } }
     let items = bleet.files.unpack(std.sys.Fs.read("$cache/back-$id.list") ?? []) ?? fail bleet.sys.Trouble { why: "the note about $id is damaged" }
     let ways = bleet.door.ways()?
     let cfg = ways.cfg.clone()
@@ -935,7 +935,7 @@ priv fn Run.fetch(mut r: Run, move w: bleet.wire.Wire, name: str, id: str, signa
         let again = false
         for m in got {
             if m.kind == bleet.talk.NO {
-                let why = if (try std.json.decode_bytes<bleet.talk.Why>(m.body)) is .Ok(y) { y.why } else { "" }
+                let why = if (try bleet.json.decode_bytes<bleet.talk.Why>(m.body)) is .Ok(y) { y.why } else { "" }
                 refusals += 1
                 // Its helper can be on its way out after a lost connection.
                 if refusals > 8 || why.contains(" gone") { w.close(); drop_staging(staging, mut recv); fail bleet.sys.Trouble { why: "the results could not be fetched: $why" } }

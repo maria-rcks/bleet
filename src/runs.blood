@@ -3,7 +3,7 @@
 /// that are new, that are still at work, or that were at work the time before.
 namespace bleet.runs
 
-@derive(std.Json)
+@derive(bleet.json.Json)
 pub struct Run {
     /// Ten digits made from T3's ids. By `thread` the page can ask for a title.
     pub id: str, pub thread: str, pub project: str = "", pub model: str = "",
@@ -17,14 +17,14 @@ pub struct Run {
 
 /// What one reading leaves for the next. `state` is absent without T3, unknown when it could not be read,
 /// or known.
-@derive(std.Json)
+@derive(bleet.json.Json)
 pub struct Day { pub state: str = "absent", pub at_s: i64 = 0, pub queued: u64 = 0, pub top: i64 = 0, pub open: Vec<str> = [], pub all: Vec<Run> = [] }
 
 /// To another machine: runs it has not heard of, or that changed.
-@derive(std.Json)
+@derive(bleet.json.Json)
 pub struct News { pub state: str, pub queued: u64, pub runs: Vec<Run> }
 
-@derive(std.Json)
+@derive(bleet.json.Json)
 priv struct Row { n: i64, id: str, thread: str, project: Option<str> = .None, model: Option<str> = .None, status: str, a: Option<i64> = .None, b: Option<i64> = .None }
 
 pub const DAY_MS: i64 = 86_400_000
@@ -58,7 +58,7 @@ pub fn short(id: str) -> str { std.enc.hex_str(std.hash.blake3(id)[0..5]) }
 /// Puts the rows of one answer into the day. False when they are not what we know.
 fn take(mut d: Day, text: str, now_ms: i64) -> bool {
     // Without a row `sqlite3 -json` prints nothing at all.
-    let rows = if text.trim().is_empty() { let none: Vec<Row> = []; none } else { std.json.decode<Vec<Row>>(text) catch { _ => return false } }
+    let rows = if text.trim().is_empty() { let none: Vec<Row> = []; none } else { bleet.json.decode<Vec<Row>>(text) catch { _ => return false } }
     let at: Map<str, u64> = Map.new()
     for i in 0..d.all.len() { at.insert(d.all[i].id.clone(), i) }
     let was = std.mem.replace(mut d.open, [])
@@ -111,10 +111,10 @@ pub fn ask(db: str, path: str) -> u8 needs { std.sys.Host, bleet.sys.C } {
         let good = if (try std.sys.run_bytes(cmd, 16 << 20)) is .Ok(got) && got.status is .Code(0) { take(mut d, std.text.from_utf8_lossy(got.stdout), now) } else { false }
         if good { d.state = "known"; d.at_s = now / 1000 } else if now / 1000 - d.at_s > OLD_S { d = Day { state: "unknown", at_s: now / 1000 } }
     } else { d = Day { at_s: now / 1000 } }
-    if bleet.sys.replace_private(path, std.json.encode(d)) { 0 } else { 1 }
+    if bleet.sys.replace_private(path, bleet.json.encode(d)) { 0 } else { 1 }
 }
 
-pub fn load(path: str) -> Day needs { std.sys.Fs } { std.json.decode<Day>(bleet.sys.text(path)) catch { _ => Day {} } }
+pub fn load(path: str) -> Day needs { std.sys.Fs } { bleet.json.decode<Day>(bleet.sys.text(path)) catch { _ => Day {} } }
 
 /// One machine's runs, as they are held by an agent.
 pub struct Held { pub state: str, pub queued: u64, pub all: Vec<Run>, at: u64 = 0 }
@@ -146,7 +146,7 @@ test "a day is read once, and then only what is new or still open" {
     let d = Day {}
     assert take(mut d, ROWS, 2_000_000)
     assert d.top == 8 && d.queued == 1 && d.open == ["run:1", "run:3"] && d.all.len() == 2
-    assert d.all[0].to == 0 && d.all[0].project == "shop" && d.all[1].to == 900000 && !std.json.encode(d.all).contains("example")
+    assert d.all[0].to == 0 && d.all[0].project == "shop" && d.all[1].to == 900000 && !bleet.json.encode(d.all).contains("example")
     // The open one ended, the queued one began.
     assert take(mut d, "[{\"n\":5,\"id\":\"run:1\",\"thread\":\"t1\",\"status\":\"failed\",\"a\":1000000,\"b\":2100000},{\"n\":7,\"id\":\"run:3\",\"thread\":\"t2\",\"status\":\"running\",\"a\":2100000,\"b\":null}]", 2_200_000)
     assert d.all.len() == 3 && d.all[0].to == 2100000 && !d.all[0].ok && d.all[2].to == 0 && d.queued == 0 && d.open == ["run:3"]

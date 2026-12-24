@@ -4,7 +4,7 @@ namespace bleet.health
 
 /// What travels between machines: numbers, and phrases from the list below. `drift` and `events` name
 /// files, so only how many and how old gets this far. Ages are -1 when there is nothing to count from.
-@derive(std.Json)
+@derive(bleet.json.Json)
 pub struct System {
     /// `absent` without the command, `unknown` when it gave no answer, or `known`.
     pub state: str = "absent",
@@ -24,16 +24,16 @@ const LIMIT_NS: u64 = 3_000_000_000
 /// An answer older than this no longer says anything.
 const OLD_S: i64 = 300
 
-@derive(std.Json)
-priv struct Sync { time: i64 = 0, failed: Vec<std.json.Value> = [] }
-@derive(std.Json)
+@derive(bleet.json.Json)
+priv struct Sync { time: i64 = 0, failed: Vec<bleet.json.Any> = [] }
+@derive(bleet.json.Json)
 priv struct Backup { time: i64 = 0, tested: i64 = 0 }
-@derive(std.Json)
+@derive(bleet.json.Json)
 priv struct Event { time: i64 = 0 }
-@derive(std.Json)
+@derive(bleet.json.Json)
 priv struct Said {
     schema: u64, time: i64, healthy: bool, problems: Vec<str> = [], trial: bool = false,
-    sync: Option<Sync> = .None, backup: Option<Backup> = .None, drift: Vec<std.json.Value> = [], events: Vec<Event> = [],
+    sync: Option<Sync> = .None, backup: Option<Backup> = .None, drift: Vec<bleet.json.Any> = [], events: Vec<Event> = [],
 }
 
 priv fn age(now: i64, then: i64) -> i64 { if then <= 0 || then > now { -1 } else { now - then } }
@@ -45,7 +45,7 @@ pub fn known_problem(s: str) -> str {
 
 /// Reads one answer. Whatever is not schema 1 is no answer.
 fn read(text: str) -> System {
-    let s = std.json.decode<Said>(text.trim()) catch { _ => return System { state: "unknown" } }
+    let s = bleet.json.decode<Said>(text.trim()) catch { _ => return System { state: "unknown" } }
     if s.schema != 1 { return System { state: "unknown" } }
     let out = System { state: "known", healthy: s.healthy, trial: s.trial, drift: s.drift.len(), events: s.events.len() }
     for p in s.problems { let k = known_problem(p); if !out.problems.contains(k) { out.problems.push(k) } }
@@ -78,12 +78,12 @@ pub fn ask(path: str) -> u8 needs { std.sys.Host } {
         if (try std.sys.run_bytes(cmd, 1 << 20)) is .Ok(got) && got.status is .Code(0) { said = read(std.text.from_utf8_lossy(got.stdout)) }
     }
     said.at_s = std.sys.Clock.wall().ns / 1_000_000_000
-    if (try bleet.sys.replace(path, std.json.encode(said))) is .Ok(_) { 0 } else { 1 }
+    if (try bleet.sys.replace(path, bleet.json.encode(said))) is .Ok(_) { 0 } else { 1 }
 }
 
 /// The last answer, as long as it is fresh.
 pub fn last(path: str, wall_s: i64) -> System needs { std.sys.Fs } {
-    let s = std.json.decode<System>(bleet.sys.text(path)) catch { _ => return System {} }
+    let s = bleet.json.decode<System>(bleet.sys.text(path)) catch { _ => return System {} }
     if s.state == "known" && (wall_s - s.at_s > OLD_S || s.at_s - wall_s > OLD_S) { return System { state: "unknown" } }
     s
 }
@@ -101,7 +101,7 @@ test "bloodos is read as described, and what names files is only counted" {
     let s = read("{\"schema\": 1, \"time\": 10000, \"machine\": \"m\", \"healthy\": false, \"problems\": [\"SSH does not run\", \"disk of someone@example.test is odd\"], \"trial\": true, \"sync\": {\"time\": 9400, \"since\": 0, \"commit\": \"x\", \"failed\": [\"/home/someone/x\"]}, \"drift\": [{\"what\": \"~/x\", \"how\": \"changed\", \"note\": \"\"}], \"backup\": {\"time\": 6400, \"tested\": 0, \"id\": \"i\", \"missed\": []}, \"events\": [{\"time\": 9000, \"kind\": \"drift\", \"text\": \"/home/someone/y\"}, {\"time\": 9990}], \"new\": 1}")
     assert s.state == "known" && !s.healthy && s.trial && s.problems == ["SSH does not run", OTHER.clone()]
     assert s.backup_s == 3600 && s.tested_s == -1 && s.sync_s == 600 && s.sync_failed == 1 && s.drift == 1 && s.events == 2 && s.event_s == 10
-    let text = std.json.encode(s)
+    let text = bleet.json.encode(s)
     assert !text.contains("someone") && !text.contains("~/x")
 }
 

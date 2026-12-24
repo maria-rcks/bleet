@@ -4,10 +4,10 @@
 namespace bleet.door
 
 /// Which machine the next words are for.
-@derive(std.Json)
+@derive(bleet.json.Json)
 pub struct Via { pub name: str }
 /// The agent's first word: which machine this is.
-@derive(std.Json)
+@derive(bleet.json.Json)
 pub struct Hello {
     pub name: str,
     /// Machines that understand `Ask.early`, and those that take a while to answer.
@@ -105,7 +105,7 @@ pub fn ways() -> Ways needs { std.sys.Host, bleet.sys.C, mutual.Native } fails {
             let got: Vec<bleet.wire.Message> = []
             w.pump(now(), cfg, mut got)
             for m in got {
-                if m.kind == bleet.talk.HELLO && (try std.json.decode_bytes<Hello>(m.body)) is .Ok(h) && cfg.at(h.name) is .Some(at) { return Ways { cfg: bleet.config.from_here(cfg, at), at, door, circle: .None, first: fd, early: h.early.clone(), far: h.far.clone(), tight: h.tight.clone() } }
+                if m.kind == bleet.talk.HELLO && (try bleet.json.decode_bytes<Hello>(m.body)) is .Ok(h) && cfg.at(h.name) is .Some(at) { return Ways { cfg: bleet.config.from_here(cfg, at), at, door, circle: .None, first: fd, early: h.early.clone(), far: h.far.clone(), tight: h.tight.clone() } }
             }
             std.sys.Clock.sleep(std.time.nanos(100_000))
         }

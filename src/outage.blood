@@ -4,14 +4,14 @@
 namespace bleet.outage
 
 /// Times are in seconds since 1970, by the clock of whoever wrote it down. `to_s` is 0 while it lasts.
-@derive(std.Json, Eq)
+@derive(bleet.json.Json, Eq)
 pub struct Outage { pub name: str, pub from_s: i64, pub to_s: i64 = 0 }
 
 /// Everything about `name` that ended before `until_s` has been seen.
-@derive(std.Json, Eq)
+@derive(bleet.json.Json, Eq)
 pub struct Mark { pub name: str, pub until_s: i64 }
 
-@derive(std.Json)
+@derive(bleet.json.Json)
 pub struct Book { pub all: Vec<Outage> = [], pub marks: Vec<Mark> = [] }
 
 /// Shorter silences are restarts, and leave nothing behind.
@@ -21,9 +21,9 @@ const MOST: u64 = 100
 /// Two agents never notice the same outage at the same second.
 const SLACK_S: i64 = 120
 
-pub fn load(path: str) -> Book needs { std.sys.Fs } { std.json.decode<Book>(bleet.sys.text(path)) catch { _ => Book {} } }
+pub fn load(path: str) -> Book needs { std.sys.Fs } { bleet.json.decode<Book>(bleet.sys.text(path)) catch { _ => Book {} } }
 
-pub fn Book.save(b: Book, path: str) needs { std.sys.Fs } { let _ = try bleet.sys.replace(path, std.json.encode(b)) }
+pub fn Book.save(b: Book, path: str) needs { std.sys.Fs } { let _ = try bleet.sys.replace(path, bleet.json.encode(b)) }
 
 pub fn Book.seen_until(b: Book, name: str) -> i64 {
     for m in b.marks { if m.name == name { return m.until_s } }

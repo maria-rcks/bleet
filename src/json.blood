@@ -1,0 +1,313 @@
+/// JSON for the types of this program. The rules and the text are those of `std.json`: a field gets its default when it
+/// is missing, unknown ones are skipped, and a wrong type or a field that is there twice is an error. The compiler's
+/// own derive writes a whole reader for every type, a quarter of the program. Here each field is one call.
+namespace bleet.json
+
+/// What `@bleet.json.Json(..)` can say about a field, and with `deny_unknown_fields` about a struct.
+pub struct Attrs { pub rename: str = "", pub deny_unknown_fields: bool = false }
+
+@deriver(bleet.json.derive_json, attrs: bleet.json.Attrs, uses: [bleet.json.first, bleet.json.key, bleet.json.is_key, bleet.json.close, bleet.json.object])
+pub trait Json {
+    fn write(x: Self, mut out: std.bytes.Bytes);
+    fn read(c: std.json.Cursor) -> Self from {} fails { std.json.Bad };
+    /// With every default in place, and nothing in the fields that have none.
+    fn blank() -> Self from {};
+    /// Reads the field `name`. Gives its number, or 64 when there is none.
+    fn set(mut x: Self, name: [u8], c: std.json.Cursor) -> u64 fails { std.json.Bad };
+}
+
+priv const NONE: u64 = 64
+
+/// Writes what stands before a field's value.
+@inline(never)
+pub fn key(mut out: std.bytes.Bytes, name: str) {
+    out.push_str(",\"")
+    out.push_str(name)
+    out.push_str("\":")
+}
+
+@inline(never)
+pub fn first(mut out: std.bytes.Bytes, name: str) {
+    out.push_str("{\"")
+    out.push_str(name)
+    out.push_str("\":")
+}
+
+pub fn close(mut out: std.bytes.Bytes) { out.push_byte('}') }
+
+@inline(never)
+pub fn is_key(raw: [u8], want: str) -> bool { std.json.key_eq(raw, want) }
+
+/// Reads an object field by field. A bit in `needed` is a field that has to be there, and `names` has all of them.
+pub fn object<T: Json>(c: std.json.Cursor, needed: u64, names: str, strict: bool) -> T fails { std.json.Bad } {
+    let x: T = Json.blank()
+    let seen: u64 = 0
+    let at = c
+    while next(mut at)? is .Some(f) { note(Json.set(mut x, f.key_raw, f.value) catch { e => fail named(move e, f.key_raw) }, f, strict, mut seen)? }
+    end(needed & ~seen, names)?
+    x
+}
+
+// What every type needs is here once, and not once for each.
+
+@inline(never)
+priv fn next(mut c: std.json.Cursor) -> Option<std.json.Field> fails { std.json.Bad } { c.next_field()? }
+@inline(never)
+priv fn next_in(mut c: std.json.Cursor) -> Option<std.json.Cursor> fails { std.json.Bad } { c.next_elem()? }
+@inline(never)
+priv fn note(n: u64, f: std.json.Field, strict: bool, mut seen: u64) fails { std.json.Bad } {
+    if n == NONE { if strict { fail wrong(f.key_raw, "a known field") }; let _ = f.value.kind()?; return }
+    if (seen >> n) & 1 == 1 { fail wrong(f.key_raw, "a field that is there once") }
+    seen = seen | (1 << n)
+}
+@inline(never)
+priv fn end(left: u64, names: str) fails { std.json.Bad } { if left != 0 { fail missing(left, names) } }
+@inline(never)
+priv fn a_u64(c: std.json.Cursor) -> u64 fails { std.json.Bad } { c.as_u64()? }
+@inline(never)
+priv fn a_i64(c: std.json.Cursor) -> i64 fails { std.json.Bad } { c.as_i64()? }
+@inline(never)
+priv fn a_bool(c: std.json.Cursor) -> bool fails { std.json.Bad } { c.as_bool()? }
+@inline(never)
+priv fn a_str(c: std.json.Cursor) -> str fails { std.json.Bad } { c.as_str()? }
+@inline(never)
+priv fn is_null(c: std.json.Cursor) -> bool fails { std.json.Bad } { c.kind()? is .Null }
+@inline(never)
+priv fn put_u64(mut out: std.bytes.Bytes, x: u64) { out.push_str("$x") }
+@inline(never)
+priv fn put_i64(mut out: std.bytes.Bytes, x: i64) { out.push_str("$x") }
+@inline(never)
+priv fn put_str(mut out: std.bytes.Bytes, x: str) { std.json.push_str(mut out, x) }
+
+priv fn named(move e: std.json.Bad, name: [u8]) -> std.json.Bad { if e.field is .Some(_) { e } else { std.json.Bad { field: .Some(std.text.from_utf8_lossy(name)), ..e } } }
+priv fn wrong(name: [u8], expected: str) -> std.json.Bad { std.json.Bad { at: 0, field: .Some(std.text.from_utf8_lossy(name)), expected: expected.clone(), found: std.json.Token.Missing } }
+priv fn missing(bits: u64, names: str) -> std.json.Bad {
+    let all = names.split(",")
+    let i: u64 = 0
+    while (bits >> i) & 1 == 0 { i += 1 }
+    std.json.Bad { at: 0, field: .Some(all[i].clone()), expected: "a value", found: std.json.Token.Missing }
+}
+
+pub fn encode<T: Json>(x: T) -> str {
+    let out = std.bytes.Bytes.new()
+    Json.write(x, mut out)
+    std.text.from_utf8_lossy(out)
+}
+
+pub fn decode<T: Json>(text: str) -> T fails { std.json.Bad } { decode_bytes<T>(std.bytes.of_str(text))? }
+
+pub fn decode_bytes<T: Json>(b: [u8]) -> T fails { std.json.Bad } {
+    whole(b)?
+    Json.read(std.json.Cursor.new(b))?
+}
+
+/// One value and nothing after it.
+@inline(never)
+priv fn whole(b: [u8]) fails { std.json.Bad } {
+    let at: u64 = 0
+    std.json.skip_value(b, mut at)?
+    if std.json.skip_ws(b, at) != b.len { fail std.json.Bad { at, expected: "the end", found: std.json.Token.Missing } }
+}
+
+impl Json for u64 {
+    fn write(x: u64, mut out: std.bytes.Bytes) { put_u64(mut out, x) }
+    fn read(c: std.json.Cursor) -> u64 fails { std.json.Bad } { a_u64(c)? }
+    fn blank() -> u64 { 0 }
+    fn set(mut x: u64, name: [u8], c: std.json.Cursor) -> u64 fails { std.json.Bad } { NONE }
+}
+impl Json for i64 {
+    fn write(x: i64, mut out: std.bytes.Bytes) { put_i64(mut out, x) }
+    fn read(c: std.json.Cursor) -> i64 fails { std.json.Bad } { a_i64(c)? }
+    fn blank() -> i64 { 0 }
+    fn set(mut x: i64, name: [u8], c: std.json.Cursor) -> u64 fails { std.json.Bad } { NONE }
+}
+impl Json for f64 {
+    fn write(x: f64, mut out: std.bytes.Bytes) { out.push_str(std.json.encode(x)) }
+    fn read(c: std.json.Cursor) -> f64 fails { std.json.Bad } { c.as_f64()? }
+    fn blank() -> f64 { 0.0 }
+    fn set(mut x: f64, name: [u8], c: std.json.Cursor) -> u64 fails { std.json.Bad } { NONE }
+}
+impl Json for bool {
+    fn write(x: bool, mut out: std.bytes.Bytes) { out.push_str(if x { "true" } else { "false" }) }
+    fn read(c: std.json.Cursor) -> bool fails { std.json.Bad } { a_bool(c)? }
+    fn blank() -> bool { false }
+    fn set(mut x: bool, name: [u8], c: std.json.Cursor) -> u64 fails { std.json.Bad } { NONE }
+}
+impl Json for str {
+    fn write(x: str, mut out: std.bytes.Bytes) { put_str(mut out, x) }
+    fn read(c: std.json.Cursor) -> str fails { std.json.Bad } { a_str(c)? }
+    fn blank() -> str { "" }
+    fn set(mut x: str, name: [u8], c: std.json.Cursor) -> u64 fails { std.json.Bad } { NONE }
+}
+impl<T: Json> Json for Option<T> {
+    fn write(x: Option<T>, mut out: std.bytes.Bytes) { if x is .Some(v) { Json.write(v, mut out) } else { out.push_str("null") } }
+    fn read(c: std.json.Cursor) -> Option<T> fails { std.json.Bad } { if is_null(c)? { .None } else { .Some(Json.read(c)?) } }
+    fn blank() -> Option<T> { .None }
+    fn set(mut x: Option<T>, name: [u8], c: std.json.Cursor) -> u64 fails { std.json.Bad } { NONE }
+}
+impl<T: Json> Json for Vec<T> {
+    fn write(x: Vec<T>, mut out: std.bytes.Bytes) {
+        out.push_byte('[')
+        for i in 0..x.len() { if i > 0 { out.push_byte(',') }; Json.write(x[i], mut out) }
+        out.push_byte(']')
+    }
+    fn read(c: std.json.Cursor) -> Vec<T> fails { std.json.Bad } {
+        let out: Vec<T> = []
+        let at = c
+        while next_in(mut at)? is .Some(e) { out.push(Json.read(e)?) }
+        out
+    }
+    fn blank() -> Vec<T> { [] }
+    fn set(mut x: Vec<T>, name: [u8], c: std.json.Cursor) -> u64 fails { std.json.Bad } { NONE }
+}
+impl<T: Json> Json for Map<str, T> {
+    fn write(x: Map<str, T>, mut out: std.bytes.Bytes) {
+        let n: u64 = 0
+        out.push_byte('{')
+        x.for_each({ k, v => if n > 0 { out.push_byte(',') }; n += 1; std.json.push_str(mut out, k); out.push_byte(':'); Json.write(v, mut out) })
+        out.push_byte('}')
+    }
+    fn read(c: std.json.Cursor) -> Map<str, T> fails { std.json.Bad } {
+        let out: Map<str, T> = Map.new()
+        let at = c
+        while next(mut at)? is .Some(f) { out.insert(f.key_str()?, Json.read(f.value)?) }
+        out
+    }
+    fn blank() -> Map<str, T> { Map.new() }
+    fn set(mut x: Map<str, T>, name: [u8], c: std.json.Cursor) -> u64 fails { std.json.Bad } { NONE }
+}
+
+/// Any value, of which only matters that it is there.
+pub struct Any {}
+impl Json for Any {
+    fn write(x: Any, mut out: std.bytes.Bytes) { out.push_str("null") }
+    fn read(c: std.json.Cursor) -> Any fails { std.json.Bad } { let _ = c.kind()?; Any {} }
+    fn blank() -> Any { Any {} }
+    fn set(mut x: Any, name: [u8], c: std.json.Cursor) -> u64 fails { std.json.Bad } { NONE }
+}
+
+@budget(max_steps: 4000000)
+pub fn derive_json(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try { plan(s)? } catch { std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason } }
+}
+
+priv fn plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let std.meta.DefShape.Struct { fields, .. } = std.meta.def_info(s, s.target).shape else { fail std.meta.Refused { field: "", reason: "only a struct with at most 64 fields" } }
+    if fields.is_empty() || fields.len() > 64 { fail std.meta.Refused { field: "", reason: "no fields, or more than 64" } }
+    let b = std.meta.builder(s)
+    let put_first = std.meta.declared_use(s, "bleet.json.first")?
+    let put_key = std.meta.declared_use(s, "bleet.json.key")?
+    let same = std.meta.declared_use(s, "bleet.json.is_key")?
+    let put_end = std.meta.declared_use(s, "bleet.json.close")?
+    let whole_of = std.meta.declared_use(s, "bleet.json.object")?
+    let names: Vec<str> = []
+    let needed: u64 = 0
+    let writes: Vec<std.meta.Expr> = []
+    let inits: Vec<std.meta.FieldInit> = []
+    // write
+    let x = std.meta.param(mut b, 0)
+    let out = std.meta.param(mut b, 1)
+    for i in 0..fields.len() {
+        let f = fields[i]
+        let given = std.meta.attr_str(f.attrs, "rename", "")?
+        let name = if given.is_empty() { f.name.clone() } else { given }
+        names.push(name.clone())
+        let lit = std.meta.str_lit(mut b, name)
+        let value = std.meta.field_expr(mut b, x, f.name)
+        writes.push(if i == 0 { quote { $put_first(mut $out, $lit) } } else { quote { $put_key(mut $out, $lit) } })
+        writes.push(std.meta.trait_call_typed(mut b, s.trait_def, "write", [f.ty], [std.meta.read_arg(value), std.meta.inout_arg(out)]))
+        if f.r#default is .Required {
+            let optional = std.meta.ty_node(s, f.ty) is .Named { def, .. } && is_option(std.meta.def_info(s, def))
+            if !optional { needed = needed | (1 << i) }
+            inits.push(std.meta.FieldInit { name: f.name.clone(), value: std.meta.trait_call_typed(mut b, s.trait_def, "blank", [f.ty], []) })
+        }
+    }
+    writes.push(quote { $put_end(mut $out) })
+    let write = std.meta.block_stmts(mut b, writes)
+    let blank = std.meta.quote_record(mut b, s.target, inits)
+    // set
+    let at = std.meta.param(mut b, 1)
+    let c = std.meta.param(mut b, 2)
+    let set = std.meta.u64_lit(mut b, NONE)
+    let i = fields.len()
+    while i > 0 {
+        i -= 1
+        let place = std.meta.field_expr(mut b, x, fields[i].name)
+        let call = std.meta.trait_call_typed(mut b, s.trait_def, "read", [fields[i].ty], [std.meta.read_arg(c)])
+        let value = std.meta.push_expr(mut b, .Propagate(call))
+        let assign = std.meta.push_expr(mut b, .Assign { place, value })
+        let number = std.meta.u64_lit(mut b, i)
+        let then = std.meta.block_tail(mut b, [assign], number)
+        let lit = std.meta.str_lit(mut b, names[i])
+        set = std.meta.if_expr(mut b, quote { $same($at, $lit) }, then, set)
+    }
+    // read
+    let from = std.meta.param(mut b, 0)
+    let bits = std.meta.u64_lit(mut b, needed)
+    let all = std.meta.str_lit(mut b, std.text.join(names, ","))
+    let strict = std.meta.bool_lit(mut b, std.meta.attr_bool(std.meta.def_attrs(s, s.target), "deny_unknown_fields")?)
+    let read = quote { $whole_of($from, $bits, $all, $strict)? }
+    std.meta.emit(b, [made("write", write), made("read", read), made("blank", blank), made("set", set)])
+}
+
+priv fn is_option(d: std.meta.DefInfo) -> bool { d.path == "std.Option" || d.generic_path == "std.Option" }
+
+priv fn made(name: str, body: std.meta.Expr) -> std.meta.ImplFn { std.meta.ImplFn { name: name.clone(), overflow: .Default, body } }
+
+@derive(bleet.json.Json, Show)
+struct Ours {
+    a: u64, b: i64 = -7, c: str = "x", d: bool = true, e: Option<i64>, f: Vec<OursIn> = [], g: Option<OursIn> = .None, h: Vec<Option<u64>> = [],
+    @bleet.json.Json(rename: "Self") me: str = "", i: Vec<str> = [], j: Map<str, OursIn> = Map.new(), k: OursIn = OursIn { n: 3 }, r#from: f64 = 1.5,
+}
+@derive(bleet.json.Json, Show)
+struct OursIn { n: u64, s: str = "" }
+@derive(bleet.json.Json)
+@bleet.json.Json(deny_unknown_fields)
+struct OursStrict { n: u64 = 1 }
+@derive(std.Json, Show)
+struct Theirs {
+    a: u64, b: i64 = -7, c: str = "x", d: bool = true, e: Option<i64>, f: Vec<TheirsIn> = [], g: Option<TheirsIn> = .None, h: Vec<Option<u64>> = [],
+    @std.Json(rename: "Self") me: str = "", i: Vec<str> = [], j: Map<str, TheirsIn> = Map.new(), k: TheirsIn = TheirsIn { n: 3 }, r#from: f64 = 1.5,
+}
+@derive(std.Json, Show)
+struct TheirsIn { n: u64, s: str = "" }
+
+/// What both make of a text: the same value, written the same, or an error from both.
+priv fn agree(text: str) -> bool {
+    let ours = try decode<Ours>(text)
+    let theirs = try std.json.decode<Theirs>(text)
+    match ours {
+        .Ok(x) => theirs is .Ok(y) && encode(x) == std.json.encode(y),
+        .Err(_) => theirs is .Err(_),
+    }
+}
+
+test "it reads and writes what the standard library does, and refuses what that refuses" {
+    let full = "{\"a\":1,\"b\":-9223372036854775808,\"c\":\"q\\\"\\\\\\n\\u00e9\\ud83d\\ude00\\u0001/\",\"d\":false,\"e\":5,\"f\":[{\"n\":1},{\"n\":2,\"s\":\"t\"}],\"g\":{\"n\":18446744073709551615},\"h\":[1,null,3],\"Self\":\"me\",\"i\":[\"\",\"b\"],\"j\":{\"k,\\\"\":{\"n\":4}},\"k\":{\"n\":9},\"from\":-0.25}"
+    assert (try decode<Ours>(full)) is .Ok(_) && agree(full)
+    let differ: Vec<str> = []
+    for t in [
+        "{\"a\":1}", " { \"a\" : 1 , \"new\" : [ { \"x\" : null } , 2 ] } ", "{}", "{\"a\":-1}", "{\"a\":1.5}", "{\"a\":1e2}", "{\"a\":\"1\"}", "{\"a\":null}", "{\"a\":18446744073709551616}", "{\"a\":01}",
+        "{\"a\":1,\"a\":1}", "{\"a\":1,\"new\":1,\"new\":2}", "{\"a\":1,\"b\":null}", "{\"a\":1,\"e\":null}", "{\"a\":1,\"g\":{}}", "{\"a\":1,\"g\":{\"s\":\"\"}}", "{\"a\":1,\"f\":{}}", "{\"a\":1,\"f\":[1]}", "{\"a\":1,\"j\":[]}",
+        "{\"a\":1} x", "{\"a\":1}{}", "{\"a\":1,}", "[1]", "1", "", " ", "null", "{\"a\":1", "{\"\\u0061\":2}", "{\"a\":1,\"me\":\"x\"}", "{\"a\":1,\"new\":tru}", "{\"a\":1,\"d\":1}", "{\"a\":1,\"c\":\"\t\"}", "{\"a\":1,\"from\":3}", "{\"a\":1,\"from\":1e400}", "{\"a\":1,\"j\":{\"x\":{\"n\":1},\"x\":{\"n\":2}}}",
+    ] { if !agree(t) { differ.push(t.clone()) } }
+    if !differ.is_empty() { dbg(differ.clone()) }
+    assert differ.is_empty()
+    // Every place cut, and every byte changed to some that matter.
+    let d = std.bytes.of_str(full)
+    for i in 0..d.len() {
+        if (try std.text.from_utf8_slice(d[0..i])) is .Ok(s) { assert agree(s) }
+        for v: u8 in [0u8, ' ', '"', ',', ':', '{', '}', '[', ']', '\\', '0', '-', '.', 'e', 'n', 'a', 255] {
+            let c = std.bytes.Bytes.new()
+            c.push_bytes(d)
+            c.set(i, v)
+            let ours = try decode_bytes<Ours>(c)
+            let theirs = try std.json.decode_bytes<Theirs>(c)
+            assert ours.is_ok() == theirs.is_ok()
+            if ours is .Ok(x) && theirs is .Ok(y) { assert encode(x) == std.json.encode(y) }
+        }
+    }
+    let deep = "[".repeat(200)
+    assert agree("{\"a\":1,\"new\":$deep${"]".repeat(200)}}") && agree("{\"a\":1,\"new\":${"[".repeat(100)}${"]".repeat(100)}}")
+    assert (try decode<OursStrict>("{\"n\":2}")) is .Ok(_) && (try decode<OursStrict>("{\"m\":2}")) is .Err(_)
+}

@@ -401,7 +401,7 @@ priv fn Serve.hear_local(mut s: Serve, i: u64, m: bleet.wire.Message) needs { st
         return
     }
     if m.kind != bleet.talk.VIA { return }
-    let name = if (try std.json.decode_bytes<bleet.door.Via>(m.body)) is .Ok(v) { v.name } else { "" }
+    let name = if (try bleet.json.decode_bytes<bleet.door.Via>(m.body)) is .Ok(v) { v.name } else { "" }
     let .Some(p) = s.cfg.at(name) else { s.drop_conn(i); return }
     if p == s.me {
         // It is for ourselves: from here on it is a caller like any other.
@@ -725,7 +725,7 @@ priv fn Serve.tell_runs(mut s: Serve, i: u64, p: u64) needs { std.sys.Host, blee
 }
 
 priv fn Serve.hear_runs(mut s: Serve, i: u64, body: [u8]) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
-    let .Ok(news) = try std.json.decode_bytes<bleet.runs.News>(body) else { return }
+    let .Ok(news) = try bleet.json.decode_bytes<bleet.runs.News>(body) else { return }
     let .Some(p) = s.cfg.at(s.conns[i].w.who) else { return }
     if p == s.me { return }
     let off = s.peers[p].clock_off_s * 1000
@@ -881,7 +881,7 @@ pub fn Serve.all(s: Serve) -> Vec<bleet.talk.Seen> {
 }
 
 priv fn Serve.hear_state(mut s: Serve, i: u64, body: [u8]) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
-    let .Ok(st) = try std.json.decode_bytes<bleet.talk.State>(body) else { return }
+    let .Ok(st) = try bleet.json.decode_bytes<bleet.talk.State>(body) else { return }
     // A machine speaks only for itself.
     let who = s.conns[i].w.who.clone()
     let .Some(p) = s.cfg.at(who) else { return }

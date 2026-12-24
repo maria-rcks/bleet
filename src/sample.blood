@@ -211,7 +211,7 @@ priv fn add(mut to: Map<str, bleet.talk.Eater>, name: str, n: u64, cpu: u64, pag
     to.insert(name.clone(), e)
 }
 
-@derive(std.Json)
+@derive(bleet.json.Json)
 priv struct Unit { unit: str, load: str = "", active: str = "", sub: str = "" }
 
 /// What the system manager says about services.
@@ -220,7 +220,7 @@ struct Units { meant: Vec<bleet.talk.Service>, failed: Vec<bleet.talk.Service>, 
 /// Reads its list. `meant` names the services this machine is there for: one of those that does not
 /// run matters. The system manager judges, not we.
 fn read_units(text: str, meant: Vec<str>) -> Option<Units> {
-    let units = std.json.decode<Vec<Unit>>(text) catch { _ => return .None }
+    let units = bleet.json.decode<Vec<Unit>>(text) catch { _ => return .None }
     let out = Units { meant: [], failed: [], seen: [], running: 0 }
     for u in units {
         if u.active == "active" && u.sub == "running" { out.running += 1 }

@@ -5,7 +5,7 @@ namespace bleet.alert
 /// Something that is wrong now, and for how long.
 pub struct Trouble { pub key: str, pub text: str, pub back: str, pub age_ms: u64, pub after_ms: u64 }
 
-@derive(std.Json)
+@derive(bleet.json.Json)
 pub struct Told { key: str, back: str, at_s: i64 }
 
 pub struct Teller { priv path: str, pub told: Vec<Told>, priv pid: i32, priv saying: Vec<Told>, priv clearing: str, priv next: u64, pub broken: bool, priv fails: u64 }
@@ -16,7 +16,7 @@ const FULL_MS: u64 = 300_000
 const AGAIN_MS: u64 = 60_000
 
 pub fn Teller.load(path: str) -> Teller needs { std.sys.Fs } {
-    let told = try { std.json.decode<Vec<Told>>(std.sys.Fs.read_text(path)?)? } catch { _ => [] }
+    let told = try { bleet.json.decode<Vec<Told>>(std.sys.Fs.read_text(path)?)? } catch { _ => [] }
     Teller { path: path.clone(), told, pid: 0, saying: [], clearing: "", next: 0, broken: false, fails: 0 }
 }
 
@@ -76,7 +76,7 @@ pub fn Began.age(mut b: Began, mut all: Vec<Trouble>, now: u64) {
 
 pub fn Teller.keys(t: Teller) -> Vec<str> { [x.key.clone() for x in t.told] }
 
-priv fn Teller.save(t: Teller) needs { std.sys.Fs } { let _ = try bleet.sys.replace(t.path, std.json.encode(t.told)) }
+priv fn Teller.save(t: Teller) needs { std.sys.Fs } { let _ = try bleet.sys.replace(t.path, bleet.json.encode(t.told)) }
 
 /// Says one thing at a time. `elsewhere` holds what another machine has told already.
 pub fn Teller.step(mut t: Teller, now: u64, wall: i64, troubles: Vec<Trouble>, elsewhere: Vec<str>, speaks: bool, command: Vec<str>) needs { std.sys.Process, std.sys.Fs, bleet.sys.C } {

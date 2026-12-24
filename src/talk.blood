@@ -67,7 +67,7 @@ pub const NOTE: u8 = 27
 /// caller has to go on from exactly there.
 pub const INPUT_AT: u8 = 28
 
-@derive(std.Json)
+@derive(bleet.json.Json)
 pub struct Ask {
     pub cores: u64, pub memory_mb: u64,
     /// The folder's name for the machine that asks, so that the next job finds its files again.
@@ -85,7 +85,7 @@ pub struct Ask {
     pub early: bool = false,
 }
 
-@derive(std.Json)
+@derive(bleet.json.Json)
 pub struct Take {
     pub argv: Vec<str>,
     /// Where inside the folder the command runs.
@@ -103,7 +103,7 @@ pub struct Take {
     pub early: bool = false,
 }
 
-@derive(std.Json)
+@derive(bleet.json.Json)
 pub struct Offer {
     pub id: str, pub known: bool, pub busy: u64, pub cores_free: u64, pub memory_free_mb: u64,
     /// The cloud machine behind this offer, and how long until it runs.
@@ -116,20 +116,20 @@ pub struct Offer {
     pub tight: bool = false, pub stream: bool = false,
 }
 
-@derive(std.Json)
+@derive(bleet.json.Json)
 pub struct Why { pub why: str }
 
-@derive(std.Json)
+@derive(bleet.json.Json)
 pub struct Attach {
     pub id: str, pub at: u64,
     /// Somebody looks at the job's output. Without it, it is the job's own caller that comes back.
     pub look: bool = false,
 }
 
-@derive(std.Json)
+@derive(bleet.json.Json)
 pub struct Signal { pub id: str, pub number: u64 }
 
-@derive(std.Json)
+@derive(bleet.json.Json)
 pub struct Back {
     pub id: str, pub paths: Vec<str>,
     /// The agent's word to its helper: the machine has been up ever since the job ran.
@@ -151,11 +151,11 @@ pub fn bare(s: State) -> State {
 }
 
 /// How a job ended. `lost` means nobody knows: the machine went down under it.
-@derive(std.Json)
+@derive(bleet.json.Json)
 pub struct End { pub code: u64, pub signal: u64 = 0, pub why: str = "", pub lost: bool = false, pub ran_ms: u64 = 0, pub peak_mb: u64 = 0, pub cpu_ms: u64 = 0 }
 
 /// A machine as it is now. Ages are durations, because clocks may disagree.
-@derive(std.Json)
+@derive(bleet.json.Json)
 pub struct State {
     pub name: str, pub os: str = "", pub up_s: u64 = 0, pub cores: u64 = 0,
     /// Thousandths of the whole machine.
@@ -193,25 +193,25 @@ pub struct State {
     pub takes: bool = false, pub limit_cores: u64 = 0, pub limit_mb: u64 = 0, pub cap_cores: u64 = 0, pub why_not: str = "",
 }
 
-@derive(std.Json)
+@derive(bleet.json.Json)
 pub struct Disk { pub at: str, pub total_mb: u64, pub free_mb: u64 }
 
 /// A cloud machine. `mine` was started by bleet, and only those are ever deleted.
-@derive(std.Json)
+@derive(bleet.json.Json)
 pub struct Boat {
     pub name: str, pub size: str = "", pub state: str = "", pub mine: bool = false, pub age_ms: u64 = 0,
     pub cores: u64 = 0, pub cpu: u64 = 0, pub jobs: u64 = 0,
 }
 
 /// One machine as another one sees it. `silent_ms` counts from the last word heard.
-@derive(std.Json)
+@derive(bleet.json.Json)
 pub struct Seen { pub name: str, pub state: Option<State> = .None, pub silent_ms: u64 = 0, pub down: bool = false, pub sleeps: bool = false, pub clock_off_s: i64 = 0 }
 
 /// Programs of one name together. `cpu` is thousandths of one core.
-@derive(std.Json)
+@derive(bleet.json.Json)
 pub struct Eater { pub name: str, pub n: u64, pub cpu: u64, pub mb: u64 }
 
-@derive(std.Json)
+@derive(bleet.json.Json)
 pub struct Job {
     pub id: str, pub from: str, pub what: str, pub state: str, pub cores: u64, pub memory_mb: u64,
     pub age_ms: u64 = 0, pub cpu: u64 = 0, pub mb: u64 = 0, pub code: u64 = 0, pub why: str = "",
@@ -221,10 +221,10 @@ pub struct Job {
     pub boat: str = "",
 }
 
-@derive(std.Json)
+@derive(bleet.json.Json)
 pub struct Waiting { pub from: str, pub what: str, pub cores: u64, pub memory_mb: u64, pub age_ms: u64 }
 
-@derive(std.Json)
+@derive(bleet.json.Json)
 pub struct Service { pub name: str, pub state: str }
 
 /// A job's name as an agent wrote it. It is shown to anyone who sees the page, so what could be an
@@ -276,7 +276,7 @@ test "a job's name keeps its words and loses addresses and paths" {
 }
 
 test "a state from a newer machine is still read" {
-    let s = std.json.decode<State>("{\"name\":\"a\",\"future\":[1,{\"x\":2}],\"cores\":4}")?
+    let s = bleet.json.decode<State>("{\"name\":\"a\",\"future\":[1,{\"x\":2}],\"cores\":4}")?
     assert s.name == "a" && s.cores == 4 && s.jobs.is_empty()
 }
 

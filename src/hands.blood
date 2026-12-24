@@ -4,29 +4,29 @@
 namespace bleet.hands
 
 /// A folder to work in. `busy` are the ones other jobs use, `at` one that a job already has.
-@derive(std.Json)
+@derive(bleet.json.Json)
 pub struct Work {
     pub name: str, pub busy: Vec<str>, pub at: str = "",
     /// The command that will run there. Its first process waits until all files have come.
     pub start: Option<Start> = .None,
 }
 
-@derive(std.Json)
+@derive(bleet.json.Json)
 pub struct Place { pub at: str }
 
 /// A command to start. `cwd` is a folder inside the job's.
-@derive(std.Json)
+@derive(bleet.json.Json)
 pub struct Start { pub cwd: str, pub stdin: bool, pub argv: Vec<str>, pub env: Vec<str> }
 
 /// Folders kept for the next job, and what to delete.
-@derive(std.Json)
+@derive(bleet.json.Json)
 pub struct Sweep {
     pub busy: Vec<str>, pub older_s: u64,
     /// Somebody waits for the disk: the oldest go, until so many megabytes are free and so many files can be made.
     pub oldest: bool, pub free_mb: u64 = 0, pub files: u64 = 0,
 }
 
-@derive(std.Json)
+@derive(bleet.json.Json)
 pub struct Kept { pub names: Vec<str> }
 
 const BLOCK: u64 = 1 << 20
@@ -172,7 +172,7 @@ priv fn Hands.take(mut h: Hands, at: str) -> bool needs { std.sys.Fs, bleet.sys.
 }
 
 priv fn Hands.settle(mut h: Hands, body: [u8]) needs { std.tasks.Tasks, std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
-    let .Ok(w) = try std.json.decode_bytes<Work>(body) else { h.refuse("a broken request"); return }
+    let .Ok(w) = try bleet.json.decode_bytes<Work>(body) else { h.refuse("a broken request"); return }
     if !h.at.is_empty() { return }
     defer { h.touch() }
     // Results of an earlier job are nobody's any more once the next one has the folder.
@@ -253,7 +253,7 @@ priv fn Hands.store(mut h: Hands, plain: [u8]) needs { std.tasks.Tasks, std.sys.
 priv fn Hands.last(mut h: Hands, body: [u8]) needs { std.sys.Host, bleet.sys.C, mutual.Native } {
     let taken = std.mem.replace(mut h.recv, .None)
     let .Some(r) = move taken else { return }
-    let said = try std.json.decode_bytes<bleet.talk.Why>(body)
+    let said = try bleet.json.decode_bytes<bleet.talk.Why>(body)
     let fine = r.blind && r.got == r.total && said is .Ok(_)
     let changed = if said is .Ok(y) { y.why } else { "" }
     let items = r.items.clone()
@@ -280,7 +280,7 @@ priv const SEALED: str = "bleet results 1\n"
 /// After a power cut a file can be empty or full of zeros and look like one that the job changed. So the list
 /// and the files are stored for good right after the job, and afterwards only the list says what a result is.
 priv fn Hands.results(mut h: Hands, body: [u8]) -> bool needs { std.sys.Host, bleet.sys.C, mutual.Native } {
-    let .Ok(b) = try std.json.decode_bytes<bleet.talk.Back>(body) else { return false }
+    let .Ok(b) = try bleet.json.decode_bytes<bleet.talk.Back>(body) else { return false }
     if h.at.is_empty() { h.refuse("it knows no such folder"); return false }
     if !bleet.talk.is_job(b.id) { h.refuse("a broken request"); return false }
     if h.sealed == b.id { return true }
@@ -397,7 +397,7 @@ priv fn used_at(at: str) -> i64 needs { bleet.sys.C } {
 
 /// Deletes folders nobody used for long, and with `oldest` the oldest ones until there is room.
 priv fn Hands.sweep(mut h: Hands, body: [u8]) needs { std.sys.Host, bleet.sys.C, mutual.Native } {
-    let .Ok(s) = try std.json.decode_bytes<Sweep>(body) else { return }
+    let .Ok(s) = try bleet.json.decode_bytes<Sweep>(body) else { return }
     let names: Vec<str> = []
     let all: Vec<(i64, str)> = []
     for e in std.sys.Fs.list(h.base) ?? [] {

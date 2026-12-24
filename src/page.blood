@@ -2,38 +2,38 @@
 /// personal data. Commands and folders are not in it: a click asks for one of them.
 namespace bleet.page
 
-@derive(std.Json)
+@derive(bleet.json.Json)
 struct Page { at: i64, me: str, runs_n: u64, accounts: Option<Accounts>, machines: Vec<Machine>, warnings: Vec<Warning>, cloud: Option<Cloud>, outages: Vec<Outage> }
 
-@derive(std.Json)
+@derive(bleet.json.Json)
 struct Accounts { known: bool, all: Vec<Account> }
-@derive(std.Json)
+@derive(bleet.json.Json)
 struct Account { name: str, left: u64, back: i64, off: bool }
 
 /// What fills one disk. Growth is since the scan before.
-@derive(std.Json)
+@derive(bleet.json.Json)
 struct Fill { at: str, seen: i64, whole: bool, unread_mb: u64, mb: u64, kinds: Vec<bleet.disk.Kind>, spots: Vec<Spot> }
-@derive(std.Json)
+@derive(bleet.json.Json)
 struct Spot { id: str, mb: u64, grew_mb: i64, file: bool }
 
-@derive(std.Json)
+@derive(bleet.json.Json)
 struct Login { id: str, kind: str, ends: i64, named: bool }
 
 /// An outage that is over and that the owner has not clicked away.
-@derive(std.Json)
+@derive(bleet.json.Json)
 struct Outage { name: str, from: i64, to: i64 }
 
-@derive(std.Json)
+@derive(bleet.json.Json)
 struct Thread { id: str, project: str, model: str, since: i64, asks: bool, queued: u64 }
 
 /// Cloud machines, as the machine with the login tells of them.
-@derive(std.Json)
+@derive(bleet.json.Json)
 struct Cloud { cents: u64, since: i64, known: bool, boats: Vec<Vm> }
 
-@derive(std.Json)
+@derive(bleet.json.Json)
 struct Vm { name: str, size: str, state: str, mine: bool, born: i64, cores: u64, cpu: u64, jobs: u64 }
 
-@derive(std.Json)
+@derive(bleet.json.Json)
 struct Machine {
     name: str, down: bool, sleeps: bool, known: bool, heard_at: i64, os: str, up_s: u64, cores: u64, loads: Vec<u64>, runs_state: str, queued: u64, cpu: u64, cpu_jobs: u64, steal: u64,
     memory_mb: u64, used_mb: u64, jobs_mb: u64, swap_mb: u64, swap_used_mb: u64, heat: u64,
@@ -41,14 +41,14 @@ struct Machine {
     services: Vec<bleet.talk.Service>, others_failed: Vec<str>, system: bleet.health.System, threads_state: str, threads: Vec<Thread>, fills: Vec<Fill>, logins: Vec<Login>, clock_off_s: i64, services_running: u64, services_known: bool, takes: bool, limit_cores: u64, limit_mb: u64, cap_cores: u64,
 }
 
-@derive(std.Json)
+@derive(bleet.json.Json)
 struct Job { id: str, from: str, what: str, state: str, cores: u64, memory_mb: u64, since: i64, cpu: u64, mb: u64, code: u64, why: str, boat: str }
 
-@derive(std.Json)
+@derive(bleet.json.Json)
 struct Waiting { from: str, what: str, cores: u64, memory_mb: u64, since: i64 }
 
 /// `kind` is down, system, login, disk, memory, heat, service, clock or config.
-@derive(std.Json)
+@derive(bleet.json.Json)
 struct Warning { kind: str, machine: str, text: str }
 
 const HOT: u64 = 90
@@ -143,7 +143,7 @@ fn runs(peers: Vec<bleet.serve.Peer>, since: u64, n: u64) -> str {
             if r.n <= since || !is_id(r.id) || !is_id(r.thread) { continue }
             if !first { out.push(",") }
             first = false
-            out.push("[$i,\"${r.id}\",\"${r.thread}\",${std.json.encode(bleet.talk.plain_words(r.project))},${std.json.encode(bleet.talk.plain_name(r.model))},${r.from - off},${if r.to == 0 { r.to } else { r.to - off }},${if r.ok { "1" } else { "0" }}]")
+            out.push("[$i,\"${r.id}\",\"${r.thread}\",${bleet.json.encode(bleet.talk.plain_words(r.project))},${bleet.json.encode(bleet.talk.plain_name(r.model))},${r.from - off},${if r.to == 0 { r.to } else { r.to - off }},${if r.ok { "1" } else { "0" }}]")
         }
     }
     out.push("]}")
@@ -162,13 +162,13 @@ pub fn state(s: bleet.serve.Serve) -> str {
     let warnings: Vec<Warning> = []
     for m in machines { for w in warn(m, at) { warnings.push(w.clone()) } }
     if !s.wrong.is_empty() { warnings.push(Warning { kind: "config", machine: s.state.name.clone(), text: "The changed list of machines is wrong, so the old one is used" }) }
-    std.json.encode(Page { at, me: s.state.name.clone(), runs_n: s.runs_n, accounts: accounts(s.all()), machines, warnings, cloud: cloud(s.all(), at), outages: [Outage { name: o.name.clone(), from: o.from_s * 1000, to: o.to_s * 1000 } for o in s.outages()] })
+    bleet.json.encode(Page { at, me: s.state.name.clone(), runs_n: s.runs_n, accounts: accounts(s.all()), machines, warnings, cloud: cloud(s.all(), at), outages: [Outage { name: o.name.clone(), from: o.from_s * 1000, to: o.to_s * 1000 } for o in s.outages()] })
 }
 
-@derive(std.Json)
+@derive(bleet.json.Json)
 struct Past { to: i64, step: i64, points: u64, machines: Vec<Line> }
 /// Thousandths, and nothing where no word came.
-@derive(std.Json)
+@derive(bleet.json.Json)
 struct Line { name: str, cpu: Vec<Option<u64>>, jobs: Vec<Option<u64>>, memory: Vec<Option<u64>>, disk: Vec<Option<u64>>, steal: Vec<Option<u64>> }
 
 priv fn history(s: bleet.serve.Serve, range: str) -> str {
@@ -187,14 +187,14 @@ priv fn history(s: bleet.serve.Serve, range: str) -> str {
         }
         lines.push(l)
     }
-    std.json.encode(Past { to: end.to_i64() * 60_000, step: step.to_i64() * 60_000, points, machines: lines })
+    bleet.json.encode(Past { to: end.to_i64() * 60_000, step: step.to_i64() * 60_000, points, machines: lines })
 }
 
-@derive(std.Json)
+@derive(bleet.json.Json)
 struct Shown { text: str }
 
 priv fn json(status: u64, move body: str) -> bleet.web.Answer { bleet.web.Answer { status, kind: "application/json", body } }
-priv fn refuse(status: u64, why: str) -> bleet.web.Answer { json(status, std.json.encode(bleet.talk.Why { why: why.clone() })) }
+priv fn refuse(status: u64, why: str) -> bleet.web.Answer { json(status, bleet.json.encode(bleet.talk.Why { why: why.clone() })) }
 
 const SIGNED_IN_S: i64 = 30 * 86_400
 
@@ -208,11 +208,11 @@ fn token_ok(key: str, token: str, now: i64) -> bool {
     until > now && std.crypto.ct_eq(token_for(key, until), token)
 }
 
-@derive(std.Json)
+@derive(bleet.json.Json)
 struct SignIn { key: str }
-@derive(std.Json)
+@derive(bleet.json.Json)
 struct Named { name: str }
-@derive(std.Json)
+@derive(bleet.json.Json)
 struct SignedIn { token: str }
 
 pub fn answer(mut s: bleet.serve.Serve, web: bleet.web.Web, q: bleet.web.Query) -> bleet.web.Answer needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
@@ -221,15 +221,15 @@ pub fn answer(mut s: bleet.serve.Serve, web: bleet.web.Web, q: bleet.web.Query) 
     let key = bleet.sys.text("${bleet.config.folder()}/page-key").trim().clone()
     let now = s.wall / 1_000_000_000
     if q.path == "/api/sign-in" && q.method == "POST" {
-        let .Ok(asked) = try std.json.decode_bytes<SignIn>(q.body) else { return refuse(400, "bad request") }
+        let .Ok(asked) = try bleet.json.decode_bytes<SignIn>(q.body) else { return refuse(400, "bad request") }
         if key.len() < 16 || !std.crypto.ct_eq(key, asked.key.trim()) { return refuse(401, "That key is not right.") }
-        return json(200, std.json.encode(SignedIn { token: token_for(key, now + SIGNED_IN_S) }))
+        return json(200, bleet.json.encode(SignedIn { token: token_for(key, now + SIGNED_IN_S) }))
     }
     let given = q.only("authorization") ?? ""
     let signed = given.starts_with("Bearer ") && token_ok(key, given[7..given.len()], now)
     if !signed && !bleet.web.is_trusted(s.cfg.trusted, s.cfg.trusted_hosts, q) { return refuse(401, "signed out") }
     if q.path == "/api/seen" && q.method == "POST" {
-        let .Ok(asked) = try std.json.decode_bytes<Named>(q.body) else { return refuse(400, "bad request") }
+        let .Ok(asked) = try bleet.json.decode_bytes<Named>(q.body) else { return refuse(400, "bad request") }
         s.has_seen(asked.name)
         return json(200, state(s))
     }
@@ -239,7 +239,7 @@ pub fn answer(mut s: bleet.serve.Serve, web: bleet.web.Web, q: bleet.web.Query) 
     if q.path == "/api/events" { return bleet.web.Answer { status: 200, kind: "text/event-stream", body: "data: ${state(s)}\n\n", stream: true } }
     if q.path == "/api/job" {
         let id = q.param("id")
-        for x in s.all() { if x.state is .Some(st) { for j in st.jobs { if j.id == id { return json(200, std.json.encode(Shown { text: "${j.line}\n${j.place}" })) } } } }
+        for x in s.all() { if x.state is .Some(st) { for j in st.jobs { if j.id == id { return json(200, bleet.json.encode(Shown { text: "${j.line}\n${j.place}" })) } } } }
         return refuse(404, "That job is gone.")
     }
     if q.path == "/api/runs" {
@@ -253,13 +253,13 @@ pub fn answer(mut s: bleet.serve.Serve, web: bleet.web.Web, q: bleet.web.Query) 
             let .Some(st) = x.state else { continue }
             let found: Option<str> = .None
             if q.path == "/api/folder" { for f in st.fills { for p in f.spots { if p.id == id { found = .Some(p.path.clone()) } } } } else { for l in st.logins.all { if l.id == id { found = .Some(l.label.clone()) } } }
-            if found is .Some(t) { return json(200, std.json.encode(Shown { text: if t.is_empty() { "Only the page of ${x.name} can show this" } else { t.clone() } })) }
+            if found is .Some(t) { return json(200, bleet.json.encode(Shown { text: if t.is_empty() { "Only the page of ${x.name} can show this" } else { t.clone() } })) }
         }
         return refuse(404, "That is gone.")
     }
     if q.path == "/api/thread" {
         let id = q.param("id")
-        for x in s.all() { if x.state is .Some(st) { for t in st.threads.all { if t.id == id { return json(200, std.json.encode(Shown { text: if t.title.is_empty() { "Only the page of ${x.name} can show this" } else { t.title.clone() } })) } } } }
+        for x in s.all() { if x.state is .Some(st) { for t in st.threads.all { if t.id == id { return json(200, bleet.json.encode(Shown { text: if t.title.is_empty() { "Only the page of ${x.name} can show this" } else { t.title.clone() } })) } } } }
         return refuse(404, "That thread is done.")
     }
     refuse(404, "not here")
@@ -280,7 +280,7 @@ test "nothing personal passes, whatever a machine says" {
     st.queue = [bleet.talk.Waiting { from: bad.clone(), what: "x /home/someone someone@example.test", cores: 1, memory_mb: 1, age_ms: 0 }]
     let x = bleet.talk.Seen { name: "box", state: .Some(st) }
     let m = one(x, 1000, ["box"])
-    let text = std.json.encode(Page { runs_n: 0, accounts: accounts([x]), at: 0, me: "box", warnings: warn(m, 0), machines: [m], cloud: .None, outages: [] })
+    let text = bleet.json.encode(Page { runs_n: 0, accounts: accounts([x]), at: 0, me: "box", warnings: warn(m, 0), machines: [m], cloud: .None, outages: [] })
     assert !text.contains("example") && !text.contains("home/someone")  && text.contains("0123456789")
     let run = bleet.runs.Run { id: "0123456789", thread: "abcdefabcd", project: "a \"b\" someone@example.test", model: bad.clone(), from: 5000, to: 0, n: 7 }
     let p = bleet.serve.Peer { state: .None, heard: 0, since: 0, clock_off_s: 2, conn: 0, dial_at: 0, runs: bleet.runs.Held { state: "known", queued: 0, all: [run.clone(), bleet.runs.Run { id: bad.clone(), ..run.clone() }] } }

@@ -118,7 +118,7 @@ pub fn Wire.send(mut w: Wire, kind: u8, body: [u8]) needs { mutual.Native } {
     }
 }
 
-pub fn Wire.send_json<T: std.Json>(mut w: Wire, kind: u8, value: T) needs { mutual.Native } { w.send(kind, std.json.encode(value)) }
+pub fn Wire.send_json<T: bleet.json.Json>(mut w: Wire, kind: u8, value: T) needs { mutual.Native } { w.send(kind, bleet.json.encode(value)) }
 
 /// Moves bytes both ways. Complete messages land in `got`.
 pub fn Wire.pump(mut w: Wire, now: u64, fleet: bleet.config.Config, mut got: Vec<Message>) needs { bleet.sys.C, mutual.Native } {

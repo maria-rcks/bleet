@@ -2,7 +2,7 @@
 /// it. bapi's own page data has neutral names such as `Claude 1`, and nothing else is taken from it.
 namespace bleet.accounts
 
-@derive(std.Json)
+@derive(bleet.json.Json)
 pub struct Account {
     pub name: str,
     /// Thousandths of the week that are left, and when it starts again.
@@ -12,20 +12,20 @@ pub struct Account {
 }
 
 /// `state` is absent without bapi, unknown when it did not answer, or known.
-@derive(std.Json)
+@derive(bleet.json.Json)
 pub struct Accounts { pub state: str = "absent", pub at_s: i64 = 0, pub all: Vec<Account> = [] }
 
-@derive(std.Json)
+@derive(bleet.json.Json)
 priv struct Window { id: str, used: f64, resets_at: i64 = 0 }
-@derive(std.Json)
+@derive(bleet.json.Json)
 priv struct View { label: str, enabled: bool = true, warning: str = "", windows: Vec<Window> = [] }
-@derive(std.Json)
+@derive(bleet.json.Json)
 priv struct Told { accounts: Vec<View> }
 
 const OLD_S: i64 = 900
 
 fn read(text: str) -> Option<Vec<Account>> {
-    let t = std.json.decode<Told>(text) catch { _ => return .None }
+    let t = bleet.json.decode<Told>(text) catch { _ => return .None }
     let out: Vec<Account> = []
     for a in t.accounts {
         if out.len() == 40 { break }
@@ -55,11 +55,11 @@ pub fn ask(url: str, key: str, path: str) -> u8 needs { std.sys.Host, bleet.sys.
     let _ = try std.sys.Fs.remove(note)
     let old = last(path, said.at_s)
     if said.state == "unknown" && old.state == "known" { return 0 }
-    if bleet.sys.replace_private(path, std.json.encode(said)) { 0 } else { 1 }
+    if bleet.sys.replace_private(path, bleet.json.encode(said)) { 0 } else { 1 }
 }
 
 pub fn last(path: str, wall_s: i64) -> Accounts needs { std.sys.Fs } {
-    let a = std.json.decode<Accounts>(bleet.sys.text(path)) catch { _ => return Accounts {} }
+    let a = bleet.json.decode<Accounts>(bleet.sys.text(path)) catch { _ => return Accounts {} }
     if a.state == "known" && (wall_s - a.at_s > OLD_S || a.at_s - wall_s > OLD_S) { return Accounts { state: "unknown" } }
     a
 }
@@ -68,6 +68,6 @@ test "what is left of the week, by neutral names" {
     let text = "{\"accounts\":[{\"id\":\"claude-someone@example.test.json\",\"label\":\"Claude 1\",\"provider\":\"claude\",\"enabled\":true,\"warning\":\"\",\"windows\":[{\"id\":\"5h\",\"used\":0.9,\"resets_at\":1},{\"id\":\"7d\",\"used\":0.24,\"resets_at\":1798000000}]},{\"label\":\"Codex 1\",\"warning\":\"Sign in again\",\"windows\":[{\"id\":\"7d\",\"used\":1.2,\"resets_at\":1798000000000}]},{\"label\":\"New\",\"windows\":[]}],\"live\":[]}"
     let .Some(all) = read(text) else { assert false; return }
     assert all.len() == 2 && all[0].name == "Claude 1" && all[0].left == 760 && all[0].back_s == 1798000000 && !all[0].off
-    assert all[1].left == 0 && all[1].back_s == 1798000000 && all[1].off && !std.json.encode(all).contains("example")
+    assert all[1].left == 0 && all[1].back_s == 1798000000 && all[1].off && !bleet.json.encode(all).contains("example")
     assert read("{}") is .None && read("") is .None
 }

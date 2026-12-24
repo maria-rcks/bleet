@@ -3,7 +3,7 @@
 namespace bleet.keeper
 
 /// What the agent leaves in a job's folder for its keeper, and for itself after a restart.
-@derive(std.Json)
+@derive(bleet.json.Json)
 pub struct Spec {
     pub id: str, pub from: str, pub argv: Vec<str>, pub cwd: str, pub env: Vec<str>, pub group: str, pub stdin: bool = false, pub back: bool = false, pub paths: Vec<str> = [],
     pub cores: u64, pub memory_mb: u64, pub what: str, pub line: str, pub place: str, pub work: str, pub boot: str,
@@ -96,7 +96,7 @@ const BELL: u64 = 9
 /// Tries of 50 ms each to write to a full disk.
 const PATIENT: u64 = 200
 
-@derive(std.Json)
+@derive(bleet.json.Json)
 pub struct Note {
     pub code: u64, pub signal: u64, pub cut: bool = false,
     /// How long the log was then. After a power cut it can be shorter.
@@ -109,7 +109,7 @@ pub fn is_whole(dir: str, n: Note) -> bool needs { bleet.sys.C } { n.log == 0 ||
 pub fn read_note(dir: str) -> Option<Note> needs { std.sys.Fs } {
     let t = bleet.sys.text("$dir/end").trim().clone()
     if t.is_empty() { return .None }
-    let n = std.json.decode<Note>(t) catch { _ => return .None }
+    let n = bleet.json.decode<Note>(t) catch { _ => return .None }
     .Some(n)
 }
 
@@ -133,7 +133,7 @@ pub fn is_kept(dir: str) -> bool needs { bleet.sys.C } {
 pub fn keep(dir: str) -> u8 needs { std.sys.Host, bleet.sys.C } {
     // A command may close its input before all of it is there. That must not end us.
     std.sys.Process.ignore_sigpipe()
-    let spec = std.json.decode<Spec>(bleet.sys.text("$dir/spec.json")) catch { _ => return 125 }
+    let spec = bleet.json.decode<Spec>(bleet.sys.text("$dir/spec.json")) catch { _ => return 125 }
     let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC | std.os.O_CLOEXEC
     let end = bleet.sys.C.open(bleet.sys.cpath("$dir/end"), flags, 0o600) catch { _ => return 125 }
     // Held until this process ends. An agent that was restarted meanwhile sees by it that the note comes.
@@ -155,7 +155,7 @@ pub fn keep(dir: str) -> u8 needs { std.sys.Host, bleet.sys.C } {
         return 0
     }
     note.log = bleet.sys.size_of(log)
-    let text = std.json.encode(note)
+    let text = bleet.json.encode(note)
     let _ = try bleet.sys.C.pwrite(end, text, 0)
     // The agent has seen it already. From here on a power cut takes nothing away.
     let _ = bleet.sys.C.fsync(log)

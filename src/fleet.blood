@@ -38,7 +38,7 @@ pub fn look(cfg: bleet.config.Config, me: u64, circle: mutual.Circle) -> Vec<ble
         w.send(bleet.talk.ALL, "")
         let got = wait_for(mut w, cfg, bleet.talk.ALL, 3_000)
         w.close()
-        if got is .Some(m) { if (try std.json.decode_bytes<Vec<bleet.talk.Seen>>(m.body)) is .Ok(all) { return all } }
+        if got is .Some(m) { if (try bleet.json.decode_bytes<Vec<bleet.talk.Seen>>(m.body)) is .Ok(all) { return all } }
     }
     fail bleet.sys.Trouble { why: "no machine answers" }
 }
@@ -115,7 +115,7 @@ pub fn logs(id: str) -> u8 needs { std.sys.Host, bleet.sys.C, mutual.Native } fa
             if m.kind == bleet.talk.LOG && !v.take(m.body) { w.close(); return 0 }
             if m.kind == bleet.talk.END {
                 w.close()
-                if (try std.json.decode_bytes<bleet.talk.End>(m.body)) is .Ok(e) && e.lost && !e.why.is_empty() { fail bleet.sys.Trouble { why: "$id: ${e.why}" } }
+                if (try bleet.json.decode_bytes<bleet.talk.End>(m.body)) is .Ok(e) && e.lost && !e.why.is_empty() { fail bleet.sys.Trouble { why: "$id: ${e.why}" } }
                 return 0
             }
         }

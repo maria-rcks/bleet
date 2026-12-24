@@ -231,7 +231,7 @@ priv fn is_folder(kind: u8) -> bool { kind == bleet.talk.FILES || kind == bleet.
 fn Serve.hear_caller(mut s: Serve, i: u64, m: bleet.wire.Message) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
     let body = m.body.view_of()
     if s.conns[i].skip {
-        if m.kind == bleet.talk.TAKE { if (try std.json.decode_bytes<bleet.talk.Take>(body)) is .Ok(t) && !t.early { s.conns[i].skip = false } else { return } }
+        if m.kind == bleet.talk.TAKE { if (try bleet.json.decode_bytes<bleet.talk.Take>(body)) is .Ok(t) && !t.early { s.conns[i].skip = false } else { return } }
         else if is_folder(m.kind) { return }
     }
     if s.hear_for_boat(i, m) { return }
@@ -263,7 +263,7 @@ priv fn Serve.hear_ask(mut s: Serve, i: u64, body: [u8]) needs { std.sys.Host, b
     // Room is judged by what is known of this machine, and that may be old.
     s.stirred = s.now
     if s.now - s.sampled > 2 * EVERY_MS { s.measure() }
-    let .Ok(ask) = try std.json.decode_bytes<bleet.talk.Ask>(body) else { return }
+    let .Ok(ask) = try bleet.json.decode_bytes<bleet.talk.Ask>(body) else { return }
     if !s.conns[i].job.is_empty() || s.conns[i].ask is .Some(_) { return }
     let early = ask.early
     s.conns[i].ask = .Some(ask)
@@ -278,7 +278,7 @@ priv fn Serve.hear_ask(mut s: Serve, i: u64, body: [u8]) needs { std.sys.Host, b
 }
 
 priv fn Serve.hear_take(mut s: Serve, i: u64, body: [u8]) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
-    let .Ok(t) = try std.json.decode_bytes<bleet.talk.Take>(body) else { return }
+    let .Ok(t) = try bleet.json.decode_bytes<bleet.talk.Take>(body) else { return }
     let .Some(j) = s.find(s.conns[i].job) else { return }
     if s.jobs[j].stage != .Held { return }
     if t.argv.is_empty() || !t.at.is_empty() && !bleet.files.is_inside(t.at) { s.refuse(i, "a broken request"); return }
@@ -301,7 +301,7 @@ fn Serve.hear_hands(mut s: Serve, h: u64, m: bleet.wire.Message) needs { std.sys
     let .Some(j) = s.find(id) else { return }
     s.jobs[j].moved = s.now
     if m.kind == bleet.talk.WORK {
-        if (try std.json.decode_bytes<bleet.hands.Place>(m.body)) is .Ok(p) { s.jobs[j].spec.at = p.at.clone(); if s.jobs[j].stage == .Sending { s.prepare(j) } }
+        if (try bleet.json.decode_bytes<bleet.hands.Place>(m.body)) is .Ok(p) { s.jobs[j].spec.at = p.at.clone(); if s.jobs[j].stage == .Sending { s.prepare(j) } }
         return
     }
     let caller = s.caller_of(id)
@@ -312,7 +312,7 @@ fn Serve.hear_hands(mut s: Serve, h: u64, m: bleet.wire.Message) needs { std.sys
     }
     let .Some(i) = caller else { return }
     if m.kind == bleet.talk.NO && s.jobs[j].stage == .Sending {
-        let why = if (try std.json.decode_bytes<bleet.talk.Why>(m.body)) is .Ok(y) { y.why } else { "" }
+        let why = if (try bleet.json.decode_bytes<bleet.talk.Why>(m.body)) is .Ok(y) { y.why } else { "" }
         s.refuse(i, why)
         return
     }
@@ -379,7 +379,7 @@ priv fn Serve.hear_input(mut s: Serve, i: u64, body: [u8], last: bool) needs { s
 
 /// The caller has its results. Only now may they go.
 priv fn Serve.hear_fetched(mut s: Serve, i: u64, body: [u8]) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
-    let .Ok(a) = try std.json.decode_bytes<bleet.talk.Signal>(body) else { return }
+    let .Ok(a) = try bleet.json.decode_bytes<bleet.talk.Signal>(body) else { return }
     if s.find(a.id) is .Some(j) && s.may_touch(s.conns[i].w.who, j) && s.jobs[j].stage == .Done {
         let _ = try std.sys.write_text("${s.job_dir(j)}/fetched", "")
         s.jobs[j].spec.back = false
@@ -389,7 +389,7 @@ priv fn Serve.hear_fetched(mut s: Serve, i: u64, body: [u8]) needs { std.sys.Hos
 }
 
 priv fn Serve.hear_attach(mut s: Serve, i: u64, body: [u8]) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
-    let .Ok(a) = try std.json.decode_bytes<bleet.talk.Attach>(body) else { return }
+    let .Ok(a) = try bleet.json.decode_bytes<bleet.talk.Attach>(body) else { return }
     let who = s.conns[i].w.who.clone()
     // The caller lost its connection before the start, and will look elsewhere when it hears that we know no
     // such job. So it must not start here any more either.
@@ -418,7 +418,7 @@ priv fn Serve.hear_attach(mut s: Serve, i: u64, body: [u8]) needs { std.sys.Host
 
 /// The files a job changed, or the ones it was asked for by name.
 priv fn Serve.hear_back(mut s: Serve, i: u64, m: bleet.wire.Message) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
-    let .Ok(b) = try std.json.decode_bytes<bleet.talk.Back>(m.body) else { return }
+    let .Ok(b) = try bleet.json.decode_bytes<bleet.talk.Back>(m.body) else { return }
     let who = s.conns[i].w.who.clone()
     let j = s.find(b.id) ?? NONE
     if j == NONE || !s.may_touch(who, j) || s.jobs[j].stage != .Done || s.jobs[j].spec.at.is_empty() || s.jobs[j].free_at == 0 { s.conns[i].w.send_json(bleet.talk.NO, bleet.talk.Why { why: "that job's folder is gone" }); return }
@@ -430,13 +430,13 @@ priv fn Serve.hear_back(mut s: Serve, i: u64, m: bleet.wire.Message) needs { std
 }
 
 priv fn Serve.hear_signal(mut s: Serve, i: u64, body: [u8]) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
-    let .Ok(a) = try std.json.decode_bytes<bleet.talk.Signal>(body) else { return }
+    let .Ok(a) = try bleet.json.decode_bytes<bleet.talk.Signal>(body) else { return }
     if s.find(a.id) is .Some(j) && s.may_touch(s.conns[i].w.who, j) && a.number > 0 && a.number < 65 { s.signal(j, a.number) }
     s.conns[i].w.send(bleet.talk.OK, "")
 }
 
 priv fn Serve.hear_stop(mut s: Serve, i: u64, body: [u8]) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
-    let .Ok(a) = try std.json.decode_bytes<bleet.talk.Signal>(body) else { return }
+    let .Ok(a) = try bleet.json.decode_bytes<bleet.talk.Signal>(body) else { return }
     // One that is still getting ready does not start any more.
     if s.find(a.id) is .Some(j) && s.may_touch(s.conns[i].w.who, j) && (s.jobs[j].stage == .Held || s.jobs[j].stage == .Sending) {
         if s.caller_of(a.id) is .Some(c) { s.conns[c].job = ""; s.conns[c].pair = NONE }
@@ -477,7 +477,7 @@ priv fn Serve.prepare(mut s: Serve, j: u64) needs { std.sys.Host, bleet.sys.C, m
     let dir = s.job_dir(j)
     let why = ""
     // Nobody here waits for the disk, or all other jobs would wait too. The keeper does, before the command starts.
-    if (try std.sys.Fs.make_dir_all(if spec.stdin { "$dir/in" } else { dir })) is .Err(_) || !bleet.sys.replace_private("$dir/spec.json", std.json.encode(spec)) { why = "its disk is full" } else {
+    if (try std.sys.Fs.make_dir_all(if spec.stdin { "$dir/in" } else { dir })) is .Err(_) || !bleet.sys.replace_private("$dir/spec.json", bleet.json.encode(spec)) { why = "its disk is full" } else {
         if !bleet.sys.rings_for(s.bell, dir) { s.deaf = true }
         let cmd = std.sys.command(s.self_path)
         std.sys.arg(mut cmd, "__keep")
@@ -515,7 +515,7 @@ fn Serve.open_ledger(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Nat
         // From here on its folder tells the same, also when its place in the ledger has another job.
         let dir = "${s.cfg.dir}/jobs/${e.id}"
         let _ = try std.sys.Fs.make_dir_all(dir)
-        if bleet.sys.replace_private("$dir/spec.json", std.json.encode(spec)) && bleet.sys.replace_private("$dir/result.json", std.json.encode(end)) { bleet.sys.make_last(dir, "spec.json"); bleet.sys.make_last(dir, "result.json"); bleet.keeper.leave_ledger(spec) }
+        if bleet.sys.replace_private("$dir/spec.json", bleet.json.encode(spec)) && bleet.sys.replace_private("$dir/result.json", bleet.json.encode(end)) { bleet.sys.make_last(dir, "spec.json"); bleet.sys.make_last(dir, "result.json"); bleet.keeper.leave_ledger(spec) }
         s.jobs.push(Job { spec, stage: .Done, since: s.now, moved: s.now, end: .Some(end), cpu: 0, mb: 0, cpu_us: 0, pid: 0, hands: NONE, free_at: 0, done_wall: s.wall, broken: "", owed: 0 })
     }
 }
@@ -658,7 +658,7 @@ priv fn Serve.look_after(mut s: Serve, j: u64) needs { std.sys.Host, bleet.sys.C
     s.groups.kill(id)
     let _ = s.groups.remove(id)
     // Should this get lost with the power, the keeper's note still says how it ended.
-    let _ = bleet.sys.replace_private("$dir/result.json", std.json.encode(end))
+    let _ = bleet.sys.replace_private("$dir/result.json", bleet.json.encode(end))
     s.jobs[j].end = .Some(end)
     s.jobs[j].stage = .Done
     s.jobs[j].since = s.now
@@ -719,9 +719,9 @@ fn Serve.follow_log(mut s: Serve, i: u64) -> bool needs { std.sys.Host, bleet.sy
 fn Serve.adopt(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
     for e in std.sys.Fs.list("${s.cfg.dir}/jobs") ?? [] {
         let dir = "${s.cfg.dir}/jobs/${e.name}"
-        let .Ok(spec) = try std.json.decode<bleet.keeper.Spec>(bleet.sys.text("$dir/spec.json")) else { continue }
+        let .Ok(spec) = try bleet.json.decode<bleet.keeper.Spec>(bleet.sys.text("$dir/spec.json")) else { continue }
         let job = Job { spec, stage: .Running, since: s.now, moved: s.now, end: .None, cpu: 0, mb: 0, cpu_us: 0, pid: 0, hands: NONE, free_at: 0, done_wall: s.wall, broken: "", owed: 0, adopted: true }
-        if (try std.json.decode<bleet.talk.End>(bleet.sys.text("$dir/result.json"))) is .Ok(end) {
+        if (try bleet.json.decode<bleet.talk.End>(bleet.sys.text("$dir/result.json"))) is .Ok(end) {
             if bleet.keeper.read_note(dir) is .Some(n) && !bleet.keeper.is_whole(dir, n) { end = bleet.talk.End { code: 125, signal: 0, why: "ended with ${n.code}, but the machine lost its power and some of its output with it", ..end } }
             job.end = .Some(end)
             job.stage = .Done
@@ -767,6 +767,6 @@ fn Serve.sweep(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, s
 
 fn Serve.hear_sweeper(mut s: Serve, h: u64, m: bleet.wire.Message) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
     if m.kind != bleet.talk.SWEEP { return }
-    if (try std.json.decode_bytes<bleet.hands.Kept>(m.body)) is .Ok(k) { s.kept = k.names; s.user_ok = true; s.judge_itself() }
+    if (try bleet.json.decode_bytes<bleet.hands.Kept>(m.body)) is .Ok(k) { s.kept = k.names; s.user_ok = true; s.judge_itself() }
     s.drop_conn(h)
 }

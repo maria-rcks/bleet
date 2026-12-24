@@ -8,30 +8,30 @@ namespace bleet.logins
 
 /// `label` is the account's name. It goes only to machines that may send jobs here, and to the page on
 /// a click.
-@derive(std.Json)
+@derive(bleet.json.Json)
 pub struct Login { pub id: str, pub kind: str, pub expires_s: i64, pub label: str = "" }
 
-@derive(std.Json)
+@derive(bleet.json.Json)
 pub struct Logins { pub at_s: i64 = 0, pub all: Vec<Login> = [] }
 
 /// Two weeks are enough to find a quiet moment for it.
 pub const SOON_S: i64 = 14 * 86_400
 const LARGEST: u64 = 1024
 
-@derive(std.Json)
+@derive(bleet.json.Json)
 priv struct Node { KeyExpiry: str = "", UserID: u64 = 0 }
-@derive(std.Json)
+@derive(bleet.json.Json)
 priv struct User { LoginName: str = "" }
-@derive(std.Json)
-priv struct Tailnet { @std.Json(rename: "Self") me: Option<Node> = .None, User: Map<str, User> = Map.new() }
+@derive(bleet.json.Json)
+priv struct Tailnet { @bleet.json.Json(rename: "Self") me: Option<Node> = .None, User: Map<str, User> = Map.new() }
 
-@derive(std.Json)
-@std.Json(deny_unknown_fields)
+@derive(bleet.json.Json)
+@bleet.json.Json(deny_unknown_fields)
 priv struct Told { kind: str, label: str = "", expires_s: i64 }
 
 /// This machine's key. One that never ends is left out.
 fn read_tailscale(text: str) -> Option<Login> {
-    let t = std.json.decode<Tailnet>(text) catch { _ => return .None }
+    let t = bleet.json.decode<Tailnet>(text) catch { _ => return .None }
     let .Some(me) = t.me else { return .None }
     let at = std.time.parse_rfc3339(me.KeyExpiry) catch { _ => return .None }
     let label = if t.User.get_view("${me.UserID}") is .Some(u) { u.LoginName.clone() } else { "" }
@@ -39,7 +39,7 @@ fn read_tailscale(text: str) -> Option<Login> {
 }
 
 fn read_told(text: str) -> Option<Login> {
-    let t = std.json.decode<Told>(text) catch { _ => return .None }
+    let t = bleet.json.decode<Told>(text) catch { _ => return .None }
     if t.expires_s <= 0 || t.label.len() > 200 { return .None }
     let kind = bleet.talk.plain_name(t.kind)
     .Some(Login { id: "", kind, expires_s: t.expires_s, label: t.label.clone() })
@@ -65,10 +65,10 @@ pub fn ask(folder: str, path: str) -> u8 needs { std.sys.Host, bleet.sys.C } {
         for w in was.all { if w.kind == l.kind && w.label == l.label && !w.id.is_empty() { l.id = w.id.clone() } }
     }
     said.all.sort_by { a, b => a.expires_s.cmp(b.expires_s) }
-    if bleet.sys.replace_private(path, std.json.encode(said)) { 0 } else { 1 }
+    if bleet.sys.replace_private(path, bleet.json.encode(said)) { 0 } else { 1 }
 }
 
-pub fn last(path: str) -> Logins needs { std.sys.Fs } { std.json.decode<Logins>(bleet.sys.text(path)) catch { _ => Logins {} } }
+pub fn last(path: str) -> Logins needs { std.sys.Fs } { bleet.json.decode<Logins>(bleet.sys.text(path)) catch { _ => Logins {} } }
 
 /// The same without labels.
 pub fn unlabelled(l: Logins) -> Logins {
@@ -81,7 +81,7 @@ test "Tailscale's answer gives a date and an account, and no date gives nothing"
     let text = "{\"Version\":\"1\",\"Self\":{\"ID\":\"n\",\"UserID\":42,\"KeyExpiry\":\"2027-02-27T04:43:02Z\",\"Online\":true},\"User\":{\"42\":{\"ID\":42,\"LoginName\":\"someone@example.test\"}},\"Peer\":null}"
     let .Some(l) = read_tailscale(text) else { assert false; return }
     assert l.kind == "Tailscale" && l.expires_s == 1803703382 && l.label == "someone@example.test"
-    assert !std.json.encode(unlabelled(Logins { all: [l] })).contains("example")
+    assert !bleet.json.encode(unlabelled(Logins { all: [l] })).contains("example")
     for none in ["", "{}", "{\"Self\":{\"UserID\":1}}", "{\"Self\":null}", "[]"] { assert read_tailscale(none) is .None }
 }
 
