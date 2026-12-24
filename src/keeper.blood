@@ -15,6 +15,17 @@ pub struct Spec {
     pub ledger: str = "", pub slot: i64 = -1,
 }
 
+/// What is only needed to start a job goes once it has ended. A machine knows a thousand of them.
+pub fn Spec.thin(mut s: Spec) {
+    s.argv = []
+    s.env = []
+    s.cwd = ""
+    s.group = ""
+    s.user = ""
+    s.ledger = ""
+    if !s.back { s.paths = [] }
+}
+
 /// The ledger is one file with a place for each job that runs. The places are on the disk from the start, so to
 /// write into one waits for nothing else. A file of its own waits for all that was written shortly before, by
 /// anybody. After a power cut the ledger tells which jobs may have begun, also when their own files are gone.

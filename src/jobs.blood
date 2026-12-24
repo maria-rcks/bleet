@@ -599,6 +599,8 @@ fn Serve.follow_jobs(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Nat
             .Running => { let n = s.jobs.len(); s.look_after(j); if s.jobs.len() < n { continue } },
             .Done => if s.jobs[j].free_at > 0 && s.now >= s.jobs[j].free_at {
                 s.jobs[j].free_at = 0
+                s.jobs[j].spec.at = ""
+                s.jobs[j].spec.work = ""
                 let h = s.jobs[j].hands
                 if h != NONE { s.rest(j, h) }
             },
@@ -668,6 +670,7 @@ priv fn Serve.look_after(mut s: Serve, j: u64) needs { std.sys.Host, bleet.sys.C
     s.changed = true
     // Whoever wants them may be gone, and the power can go too.
     if s.jobs[j].spec.back && s.need_hands(j) is .Some(h) { s.conns[h].w.send_json(bleet.talk.SEAL, bleet.talk.Back { id, paths: s.jobs[j].spec.paths.clone(), fresh: s.jobs[j].spec.boot == s.boot }) }
+    s.jobs[j].spec.thin()
 }
 
 /// A job that nobody let begin before the agent ended. Whoever sent it may send it again.
@@ -737,6 +740,7 @@ fn Serve.adopt(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, s
             if bleet.sys.look("$dir/pid") is .Some(st) { job.since = s.now.saturating_sub(std.num.max((s.wall - st.modified.ns) / 1_000_000, 0).to_u64()) }
             if job.spec.boot != s.boot { job.since = std.num.min(job.since, s.now.saturating_sub(10_000)) }
         }
+        if job.stage == .Done { job.spec.thin(); if job.free_at == 0 { job.spec.at = ""; job.spec.work = "" } }
         s.jobs.push(move job)
     }
 }
