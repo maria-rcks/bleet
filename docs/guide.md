@@ -4,7 +4,7 @@ One command to run a job on another of your machines, and one page that shows th
 
 ## How fast it is
 
-Best in 4 of 15 tests, level in 1, behind in 10. ssh, tar and rsync set no limits, choose no machine, and lose the output when the network breaks. [All tests, and where bleet is behind](numbers.md).
+Best in 7 of 15 tests, level in 4, behind in 4. ssh, tar and rsync set no limits, choose no machine, and lose the output when the network breaks. [All tests, and where bleet is behind](numbers.md).
 
 ## Use it
 

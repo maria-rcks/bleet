@@ -49,7 +49,17 @@ What the measuring itself taught:
 - **A disk that is left in peace between runs hides what real use costs.** With a `sync` before each run the ledger seemed to gain nothing. In the order of the benchmark, where other tools have just written 40,000 files, it decides the row.
 - **Rented machines are not always quiet.** On some, waking a process took 0.2 ms and a third of the processor time went to others. bleet wakes several processes for each job and loses more by that than tar does. Before measuring: one process wakes another, and half of the time that has to take less than 0.05 ms.
 
+The whole table was measured twice, one right after the other, on the same build. The [second one](numbers.md) is the one that counts, and that was decided before. In the first, three more rows were won:
+
+| Row | First table | Second table |
+|---|---|---|
+| 100 small jobs | 105 ms, ssh 172 ms | 169 ms, ssh 185 ms |
+| 40,000 files, first time | 0.44 s, tar 0.62 s | 0.69 s, tar 0.64 s |
+| A dead machine | 14.1 s, Nomad 25.7 s | 14.0 s, Nomad 14.8 s |
+
 What limits the rows that are not won:
+
+- **40,000 files, first time**, and **100 small jobs**: they are ahead on a quiet machine, and not by enough on a busy one.
 
 - **A line typed into a job**: it goes through two agents, a file and the job's keeper, so that nothing is lost when the network breaks. Each of them has to wake up. ssh only passes it on.
 - **200 MB of output**: the network's time. The kernel encrypts the tunnel on one core, for every tool. No process of bleet's is busy then.
