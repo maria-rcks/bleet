@@ -31,6 +31,7 @@ Medians of runs in turns, with the best other in the same turns. Each pair of nu
 | Files for the first time | the job and its files go right behind the question. The job's note is stored, its limits are made and its process waits before the last file is there. That was 6 ms for the disk and 5 ms for the control group, one after the other | 1,000 files: 79 ms | 44 ms | tar 44 ms |
 | 40,000 files, first time | files are read, hashed and compressed on eight cores, and unpacked beside the writing. One core had compressed 160 MB/s, less than the network takes | 1.14 s | 0.76 s | tar 0.69 s |
 | Files for the first time | files are made on eight cores where the kernel is faster that way, 6.17 and later. On older ones it was slower, so a large folder tries both | 1,000 files: 27.7 ms. 40,000: 0.55 s | 25.0 ms, 0.51 s | tar 35.0 ms, 0.62 s |
+| 1,000 files, first time | the note that a job began has a place in a ledger that is on the disk already. As a file of its own it waited for everything written shortly before, by anybody: 9 to 40 ms right after 12,000 new files, and now 0.4 to 4 ms | 50.0 ms | 32.9 ms | tar 39.4 ms |
 | 40,000 files, unchanged | a folder is looked at on all cores, on both sides | 284 ms | 202 ms | Mutagen 301 ms |
 | 40,000 files, unchanged | the worker walks its folder once and not twice, and tries to take away only folders in which it saw nothing | 161 ms | 153 ms | Mutagen 225 ms |
 | 1,000 files on a slow, far line | nothing waits for the offer | 2.1 s | 1.93 s | tar 1.92 s |
@@ -41,11 +42,11 @@ Tried and taken back:
 
 - **A line typed into a job**: keeping the files open, sending before anything else and one system call less here and there: 1.46 and 1.44 ms.
 - **100 small jobs**: keepers that serve one job after the other, so that the agent starts no process for each: 162 and 153 ms, within the spread. A job that waits for a place and keeps what it has sent: not faster either.
-- **A reserved place in one file** for the note that a job began, instead of a file of its own: 0.6 ms and not 1.6, but the worst cases stay, and it happens beside the transfer anyway.
 
 What the measuring itself taught:
 
 - **The benchmark was unfair to bleet.** Before each first sending it deleted what ssh, tar and Mutagen had sent the last time, but looked for bleet's folder under a name that it does not have. So only bleet wrote into space that was never used. tar alone takes 0.65 to 0.96 s for 40,000 files where a folder was just deleted, and 1.9 to 3.2 s in a new one. Now all of them are deleted.
+- **A disk that is left in peace between runs hides what real use costs.** With a `sync` before each run the ledger seemed to gain nothing. In the order of the benchmark, where other tools have just written 40,000 files, it decides the row.
 - **Rented machines are not always quiet.** On some, waking a process took 0.2 ms and a third of the processor time went to others. bleet wakes several processes for each job and loses more by that than tar does. Before measuring: one process wakes another, and half of the time that has to take less than 0.05 ms.
 
 What limits the rows that are not won:
