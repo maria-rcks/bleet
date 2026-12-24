@@ -66,6 +66,25 @@ The whole table was measured twice in the evening, one right after the other, on
 
 A run before these two was stopped after four rows, on machines as busy as in the second table, and looked like it.
 
+## Later that evening, at f4567d5
+
+Two machines that stayed quiet, 1 ms apart, by the same rule: two whole tables, and the [second one](numbers.md) counts. Each time the best other tool stands beside bleet.
+
+| | first | second |
+|---|---|---|
+| A small job | 15 ms, ssh 69 ms | 14 ms, ssh 58 ms |
+| 100 small jobs | 98 ms, ssh 176 ms | 171 ms, ssh 162 ms |
+| 1,000 files, first time | 28 ms, tar 32 ms | 29 ms, tar 41 ms |
+| 1,000 files, unchanged | 14 ms, Mutagen 23 ms | 14 ms, Mutagen 20 ms |
+| 40,000 files, first time | 485 ms, tar 608 ms | 498 ms, tar 656 ms |
+| 40,000 files, unchanged | 160 ms, Mutagen 223 ms | 157 ms, Mutagen 224 ms |
+| 1,000 files on a slow, far line | 1.64 s, tar 1.92 s | 1.63 s, tar 1.92 s |
+| A line typed into a job | 1.2 ms, ssh 1.0 ms | 1.0 ms, ssh 0.8 ms |
+| 200 MB of output | 1.78 s, ssh 1.78 s | 1.93 s, ssh 1.96 s |
+| A dead machine | 14.7 s, Nomad 26.9 s | 14.1 s, Nomad 27.8 s |
+
+Until then bleet was best in 6 of 15 tests, level in 2 and behind in 7. How much of the change comes from the program and how much from quieter machines, these tables can't tell. The comparisons in turns below can. 100 small jobs swing the most: ahead in the first table, level in the second.
+
 What limits the rows that are not won:
 
 - **100 small jobs, 1,000 files and the output, when other customers use the same host**: bleet loses more time than ssh and tar. For 1,000 files one cause was found on such a pair of machines. An agent measured how far away another machine is with a single question, and its own work was part of that time. One late answer made a machine 3 ms away a far one for half a minute, and files for a far machine are packed small and slowly: 201 ms instead of 75. Now the shortest of the last eight answers counts. In four turns each on that pair the old build took the machine for a far one in 20 to 39 of 140 questions and needed 90 ms (quartiles 75 to 183), the new one never did and needed 80 (74 to 93). tar needed 198. The 100 small jobs wait in line for the worker's agent, which starts one keeper after the other. A helper process that starts them gained nothing outside the noise (faster in 3 of 6 turns) and was taken out again. This page first said that bleet wakes more processes. Counting them showed that this is wrong: 303 times for 1,000 files, where tar through ssh takes 552, and 33 for a small job, where ssh with rsync takes 42. It is not load on the machine itself either. With 20 processes at work on its 16 cores bleet is ahead: 100 small jobs in 0.32 to 0.36 s, ssh 0.50 to 0.59 and HyperQueue 0.42 to 0.60. 1,000 files in 81 to 87 ms, tar 103 to 174.

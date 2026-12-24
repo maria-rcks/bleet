@@ -4,6 +4,18 @@ December 23, 2026. The agent, `run`, `ps`, `logs`, `stop`, the page with outages
 
 ## Known faults
 
+Found at f4567d5 on December 24, and not repaired yet:
+
+- **Files that need more than about 20 seconds to send do not arrive.** 100 MB at 3 MB/s are enough. bleet tries again from the beginning, up to five times, and then ends with 125 and "no machine could take the job". It says so and nothing runs, but on a slow line a large folder can't be sent for the first time. Results and output that come home are not affected.
+- **Results can fail to come back when the versions are mixed.** A caller from before December 23, 18:20 UTC (4b25ae2) that uses `--back` with a newer machine hears "0 files came back", and the files are missing. Update the machines that send jobs first, and use no `--back` until then.
+- **A promise about results that isn't kept.** When a run is stopped before its results are here, it says that `bleet back <id>` brings them home. If the note about them could not be written, for example because `XDG_CACHE_HOME` is set but empty, `bleet back` doesn't find them.
+- **`--env` leaves out some names without a word:** those with more than 32 characters and those that start with `_`.
+- **`--with dist/`, `--with ./dist` and `--with ./.env` send nothing,** and the job runs without them. `--with dist` works. In a subfolder, `--with .env` sends the `.env` of the top folder.
+- **A cloud machine can be left running.** If `boat new` fails after it made the machine, and `boat list` fails too, bleet calls the machine gone. It runs on until its hour ends.
+- **A login script that prints something** costs each job the first variable of its environment.
+- **The cost of cloud machines can be old or 0** when `boat billing` fails, and still have a fresh time.
+- **An error is printed like a line of the agent's log** when one of the command's words is `serve`, as in `bleet run -- npm run serve`.
+
 Somebody else went through dfa4894 and made twenty faults happen on machines of their own. What each was, and what is done about it:
 
 | | Fault | Now |
