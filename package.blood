@@ -2,7 +2,7 @@ Package {
     name: "bleet"
     version: "0.1.0"
     entry: "bleet.main"
-    toolchain: "0.0.20"
+    toolchain: "0.0.22"
     ffi: Ffi {
         symbols: [
             "recv", "send", "close", "open", "read", "write", "pread", "kill", "statvfs", "getuid", "clock_gettime", "nice", "chdir",

@@ -1,6 +1,6 @@
 # bleet
 
-One binary, `bleet`, on every machine. It runs heavy commands on other machines, and shows how every machine is doing. Written in Blood 0.0.20.
+One binary, `bleet`, on every machine. It runs heavy commands on other machines, and shows how every machine is doing. Written in Blood 0.0.22.
 
 - **Agent**, `bleet serve`: measures its machine, takes jobs within limits, tells the others, serves the page.
 - **Commands**: `bleet run --cores 4 --memory 8g -- <command>`, `ps`, `logs`, `stop`.
