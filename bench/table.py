@@ -112,7 +112,9 @@ Measured {last['at'][:10]} {'; '.join(when)}, between two rented virtual machine
 
 `bench/setup.sh` makes two throwaway machines ready, and `python3 bench/compare.py` repeats all of it. `bench/table.py` writes this page and the README's picture.
 
-The tools take turns, so a slow minute hits all of them. Each answer is checked, and a wrong one counts as a failure and not as a time. {'No tool gave a wrong answer.' if not wrong else 'Failures: ' + ', '.join(f'{k} ({n})' for k, n in wrong.items()) + '.'} "Level" means less than 10% apart, which is about what the same tool differs by from one run to the next.
+Until December 23 the machines had 8 cores, so older numbers don't compare. bleet runs with its default, which leaves two of a machine's cores to its owner: 14 jobs of one core at once here. HyperQueue's worker takes all 16. ssh and GNU parallel are told to run eight at once.
+
+The tools take turns, so a slow minute hits all of them. Before each first sending, what the same tool sent the last time is deleted. Until December 24 the script missed bleet's folder, so only bleet wrote to unused disk space, which is two to three times slower for any tool. The repair helped bleet. Each answer is checked, and a wrong one counts as a failure and not as a time. {'No tool gave a wrong answer.' if not wrong else 'Failures: ' + ', '.join(f'{k} ({n})' for k, n in wrong.items()) + '.'} "Level" means less than 10% apart, which is about what the same tool differs by from one run to the next.
 
 {table}
 

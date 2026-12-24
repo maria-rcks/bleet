@@ -241,14 +241,17 @@ def lost_output():
 
 
 def full():
-    p = subprocess.Popen([*RUN, "--", "sleep 5; for i in $(seq 3000); do echo row $i; sleep 0.001; done"], cwd=folder(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    p = subprocess.Popen([*RUN, "--", "sleep 5; for i in $(seq 20000); do echo row $i; sleep 0.001; done"], cwd=folder(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     time.sleep(2)
-    there("sudo fallocate -l $(df --output=avail -B1 /home | tail -1) /var/tmp/filler; sudo dd if=/dev/zero of=/var/tmp/filler2 bs=4k 2>/dev/null; true")
-    time.sleep(12)
-    there("sudo rm -f /var/tmp/filler /var/tmp/filler2")
+    try:
+        # Root has some space of its own. It goes in large steps, and the rest in small ones.
+        there("sudo fallocate -l $(df --output=avail -B1 /home | tail -1) /var/tmp/filler; sudo dd if=/dev/zero of=/var/tmp/filler2 bs=16M oflag=direct 2>/dev/null; sudo dd if=/dev/zero of=/var/tmp/filler3 bs=4k 2>/dev/null; true", timeout=150)
+        time.sleep(12)
+    finally:
+        there("sudo rm -f /var/tmp/filler /var/tmp/filler2 /var/tmp/filler3")
     out, err = p.communicate(timeout=200)
     n = out.count("\n")
-    check("full-disk", p.returncode == 0 and n == 3000 or p.returncode == 125, f"code {p.returncode}, {n} of 3000 rows: {err[-160:]!r}")
+    check("full-disk", p.returncode == 0 and n == 20000 or p.returncode == 125, f"code {p.returncode}, {n} of 20000 rows: {err[-160:]!r}")
 
 
 def changing():

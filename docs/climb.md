@@ -63,6 +63,6 @@ What limits the rows that are not won:
 
 - **A line typed into a job**: it goes through two agents, a file and the job's keeper, so that nothing is lost when the network breaks. Each of them has to wake up. ssh only passes it on.
 - **200 MB of output**: the network's time. The kernel encrypts the tunnel on one core, for every tool. No process of bleet's is busy then.
-- **Memory at rest**: 2 MB is the agent's own. The rest is its program and OpenSSL's, mapped from the disk. `sshd` waits with 2 MB in all and does nothing else.
+- **Memory at rest**: 1.4 MB is the agent's own, where `sshd` has 1.1, and 3.1 MB are its program and OpenSSL's, mapped from the disk. A thousand ended jobs, which it knows for a day, take 0.7 MB more. That was 1.3 MB while each kept its command, environment and paths.
 - **Processor at rest**: 9 ms a minute, for saying that the machine is there and measuring it. `sshd` does nothing at all.
-- **Size**: a quarter of the program is code that the compiler makes to read and write JSON, a piece for each type. Built for size it has 2.9 MB instead of 3.5. `sshd`, `ssh` and `rsync` together have 2.4 MB.
+- **Size**: 2.3 MB, and `sshd`, `ssh` and `rsync` together have 2.4. It was 3.5: a quarter of it was code that the compiler makes to read and write JSON, a whole reader for each of 91 types. `src/json.blood` has a derive of our own that makes one call for each field, and is held against the library's by a test. That is 0.7 MB. Building for size is the rest, and costs 3 to 6% of the speed, less than two runs differ.
