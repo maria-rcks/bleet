@@ -867,7 +867,8 @@ pub fn Serve.all(s: Serve) -> Vec<bleet.talk.Seen> {
     let out: Vec<bleet.talk.Seen> = []
     for i in 0..s.peers.len() {
         let p = s.peers[i]
-        let silent = if p.heard > 0 { s.now - p.heard } else { std.num.max((s.wall - p.since) / 1_000_000, 0).to_u64() }
+        // Whoever answers here is there, however long ago it last measured itself.
+        let silent = if i == s.me { 0 } else if p.heard > 0 { s.now - p.heard } else { std.num.max((s.wall - p.since) / 1_000_000, 0).to_u64() }
         // Right after our own start nobody has had time to call yet.
         let early = p.heard == 0 && s.now - s.born < SILENT_MS
         out.push(bleet.talk.Seen { name: s.cfg.machines[i].name.clone(), state: p.state.clone(), silent_ms: silent, down: silent > SILENT_MS && !early, sleeps: s.cfg.machines[i].sleeps, clock_off_s: p.clock_off_s })

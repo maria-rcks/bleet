@@ -376,6 +376,8 @@ priv fn Run.choose(mut r: Run, signals: std.sys.SignalWatcher, move begun: Optio
             if t.w.is_open() && t0 - t.w.sent > ALIVE_MS { t.w.send(bleet.talk.PING, "") }
             t.w.flush(t0)
         }
+        // A connection that broke just now counts at once.
+        patient = r.lost > 0 && t0 - r.lost < LOST_MS
         let open = all.any({ t => t.stage == .Dialing || t.stage == .Asked })
         let offers = all.any({ t => t.stage == .Offered })
         if offers && (!open || t0 - first >= CHOOSE_MS) { break }
