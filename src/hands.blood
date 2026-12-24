@@ -211,7 +211,7 @@ priv fn Hands.expect(mut h: Hands, body: [u8], all: bool, blind: bool) needs { s
     // With all of them on their way, all of them are written, whatever is here.
     let want: Vec<u32> = if all { [k.to_u32() for k in 0..items.len()] } else { bleet.files.missing(root, items, h.memory, s) }
     h.settled = want.is_empty() && bleet.files.is_settled(items, h.memory, s)
-    if h.settled { bleet.files.drop_empty(root, s.dirs) }
+    if h.settled { bleet.files.drop_empty(root, s.empty) }
     if !all {
         let list = std.bytes.Bytes.new()
         for k in want { list.push_u32_le(k) }

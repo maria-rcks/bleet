@@ -686,7 +686,7 @@ priv fn Receiver.write_many(mut r: Receiver, data: [u8], mut memory: Memory) -> 
     let began = bleet.sys.steady_ns()
     let several = r.pace.several(some.len())
     if several {
-        let cuts = cut_by_folder(some, std.num.clamp(std.tasks.Tasks.width(), 1, 4))
+        let cuts = cut_by_folder(some, std.num.clamp(std.tasks.Tasks.width(), 1, 8))
         let parts = std.tasks.run_workers<Vec<Made>>(cuts.len() - 1, |k: u64| -> Vec<Made> { [Made { st: make_one(before, some[i], data[from[i]..from[i] + some[i].size]), hash: std.hash.blake3(data[from[i]..from[i] + some[i].size]) } for i in cuts[k]..cuts[k + 1]] })
         for p in parts { for m in p { made.push(m.st); sums.push(m.hash) } }
     } else {
@@ -885,14 +885,32 @@ pub fn remove_all(path: str) needs { std.sys.Fs, bleet.sys.C } fails { std.sys.I
 
 /// What a folder holds: every file that no ignore file names, as far as it is known, and its folders.
 /// It is made while the caller still looks at its own side.
-pub struct Survey { files: Map<str, Seen>, dirs: Vec<str> }
+pub struct Survey { files: Map<str, Seen>, dirs: Vec<str>,
+    /// Those of `dirs` in which no file was seen, not even further down.
+    pub empty: Vec<str>,
+}
 
 /// `hash` is empty for a file that changed since it was sent.
 priv struct Seen { kind: Kind, size: u64, hash: Option<[u8; 32]>, link: str }
 
 pub fn survey(root: str, memory: Memory) -> Survey needs { std.sys.Fs, bleet.sys.C, std.tasks.Tasks } {
-    let s = Survey { files: Map.new(), dirs: opened(root, false) }
-    let all = walked(root, false)
+    let s = Survey { files: Map.new(), dirs: [], empty: [] }
+    let all: Vec<str> = []
+    // One walk finds both. Only a folder that was closed shows what is in it the next time.
+    let closed = open_one(root)
+    let w = walk.Walk.new(rules(root, false))
+    while w.next() is .Some(e) { if e.kind != .Dir { all.push(e.rel.clone()) } else { s.dirs.push(e.rel.clone()); if open_one("$root/${e.rel}") { closed = true } } }
+    if closed { s.dirs = opened(root, false); all = walked(root, false) }
+    let used: Set<str> = Set.new()
+    let last = ""
+    for p in all {
+        let up = std.path.parent(p) ?? ""
+        if up == last { continue }
+        last = up.clone()
+        // Those above one that was noted are noted, too.
+        while !up.is_empty() && used.insert(up.clone()) { up = std.path.parent(up) ?? "" }
+    }
+    s.empty = [d.clone() for d in s.dirs if !used.contains(d)]
     let n = if all.len() < 256 { 1 } else { std.num.clamp(std.tasks.Tasks.width(), 1, 16) }
     let size = all.len() / n + 1
     let parts = std.tasks.run_workers<Vec<Option<std.sys.Stat>>>(n, |k: u64| -> Vec<Option<std.sys.Stat>> { [bleet.sys.look("$root/${all[i]}") for i in std.num.min(k * size, all.len())..std.num.min((k + 1) * size, all.len())] })
@@ -1097,7 +1115,24 @@ priv fn send(from: str, to: str, mut here: Memory, mut there: Memory, mut r: Dic
     let whole = r.roll(2) == 0
     if whole { x.many = 2 }
     x.write("", mut there)?
-    while !s.is_done() { let b = std.bytes.Bytes.new(); s.read(if whole { 1 << 20 } else { 1 + r.roll(12) }, mut b); x.write(b, mut there)? }
+    // Or in pieces that are read on several cores, packed or not.
+    let by = if r.roll(2) == 0 { 1 + r.roll(40) } else { 0 }
+    s.tight = r.roll(2) == 0
+    while !s.is_done() {
+        let some = if by > 0 { s.pieces(by, true) } else { [] }
+        for p in some {
+            if p.small is .Some(m) {
+                let back = std.bytes.Bytes.new()
+                if m.tight { back.push_bytes(bleet.tight.unpack(m.bytes, 1 << 20) ?? fail bleet.sys.Trouble { why: "a packed piece that cannot be read back" }) } else { back.push_bytes(std.compress.zstd.decompress(m.bytes, 1 << 20) catch { _ => fail bleet.sys.Trouble { why: "a small piece that cannot be read back" } }) }
+                if back.view_of() != p.data.view_of() { fail bleet.sys.Trouble { why: "a piece came back as another" } }
+            }
+            x.write(p.data, mut there)?
+        }
+        if !some.is_empty() { continue }
+        let b = std.bytes.Bytes.new()
+        s.read(if by > 0 { std.num.max(s.rest(), 1) } else if whole { 1 << 20 } else { 1 + r.roll(12) }, mut b)
+        x.write(b, mut there)?
+    }
     s.close()
     x.close()
     if once {
@@ -1115,7 +1150,7 @@ priv fn send(from: str, to: str, mut here: Memory, mut there: Memory, mut r: Dic
         here.settled = s.seen.settled
     }
     if !x.wrong.is_empty() { fail bleet.sys.Trouble { why: "${x.wrong[0]} is not what the list said" } }
-    if settled { drop_empty(to, was.dirs) } else { settle(to, items, mut there) }
+    if settled { drop_empty(to, was.empty) } else { settle(to, items, mut there) }
     l
 }
 
