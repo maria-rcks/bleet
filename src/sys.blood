@@ -23,6 +23,7 @@ pub shareable extern service C {
     fn chmod(@ptr path: [u8], mode: u32) -> i32 = "chmod";
     fn symlink(@ptr target: [u8], @ptr path: [u8]) -> i32 = "symlink";
     fn rmdir(@ptr path: [u8]) -> i32 = "rmdir";
+    fn mkdir(@ptr path: [u8], mode: u32) -> i32 = "mkdir";
     fn pwrite(fd: i32, buf: [u8], at: i64) -> i64 fails { std.os.Errno } = "pwrite";
     @target(os: "macos") fn mac_sysctl(@ptr name: [u8], @ptr mut out: [u8], mut len: u64, new: u64, new_len: u64) -> i32 = "sysctlbyname";
     @target(os: "macos") fn mac_host() -> u32 = "mach_host_self";

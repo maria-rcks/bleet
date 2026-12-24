@@ -411,7 +411,7 @@ priv fn clear_from(root: str, path: str, known: u64) needs { std.sys.Fs, bleet.s
         if gone <= known { continue }
         match bleet.sys.look(at) {
             .Some(st) => if st.kind != .Dir { std.sys.Fs.remove(at)?; std.sys.Fs.make_dir_all(at)? } else { let _ = open_one(at) },
-            .None => std.sys.Fs.make_dir_all(at)?,
+            .None => if bleet.sys.C.mkdir(bleet.sys.cpath(at), 0o777) != 0 { std.sys.Fs.make_dir_all(at)? },
         }
     }
     let whole = "$root/$path"
@@ -443,6 +443,9 @@ pub fn Sender.new(root: str, items: Vec<Item>, want: Vec<u32>) -> Sender {
 }
 
 pub fn Sender.is_done(s: Sender) -> bool { s.sent == s.total }
+
+/// Bytes that are missing of the file that is half sent.
+pub fn Sender.rest(s: Sender) -> u64 { s.left }
 
 pub fn Sender.close(mut s: Sender) needs { bleet.sys.C } { if s.fd >= 0 { let _ = bleet.sys.C.close(s.fd); s.fd = -1 } }
 

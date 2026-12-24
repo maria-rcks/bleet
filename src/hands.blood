@@ -353,7 +353,8 @@ pub fn push_files(mut out: bleet.files.Sender, mut w: bleet.wire.Wire) needs { b
             if !all.is_empty() { continue }
         }
         let b = std.bytes.Bytes.new()
-        out.read(if out.sent == 0 { BLOCK / 8 } else { BLOCK }, mut b)
+        // Whole files can go on all cores again once the one that is half sent is through.
+        out.read(if out.sent == 0 { BLOCK / 8 } else if out.rest() > 0 { std.num.min(out.rest(), BLOCK) } else { BLOCK }, mut b)
         if out.skip > 0 { out.skip -= 1 } else if out.slow {
             let small = std.compress.zstd.compress(b)
             if small.len() < b.len() * 9 / 10 { w.send(bleet.talk.ZDATA, small); continue }
