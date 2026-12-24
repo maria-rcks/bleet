@@ -1,6 +1,6 @@
 # The climb
 
-The climb stopped on December 23 for the [known faults](../STATUS.md#known-faults). Each row of the [comparison](numbers.md) gets better by small changes, each measured alone: old and new in turn on the same two machines, `bench/compare.py`. This is what was tried. All numbers are from two rented virtual machines with 8 cores each, 3 ms apart.
+Each row of the [comparison](numbers.md) gets better by small changes, each measured alone: old and new in turn on the same two machines, `bench/compare.py`. This is what was tried. All numbers are from two rented virtual machines with 8 cores each, 3 ms apart.
 
 Start, December 23, 2026, at 5dfd362: small job 90 ms, 100 small jobs 0.77 s, 40,000 files for the first time 4.3 s and unchanged 1.64 s, a line 5.0 ms, 200 MB of output 5.6 s.
 
@@ -22,13 +22,28 @@ The tree of 40,000 files had nearly one folder for each file until here. It has 
 | 1,000 files on a slow, far line | a machine that takes 15 ms or more to answer is far away: the list and the first files are compressed too. Before, the first 128 KB went as they were, because the agent on the caller's own machine took them at once and hid that the line is slow. 945 KB cross the line, not 1,059 | 2.06 s | 1.87 s | kept. `tar` with zstd took 2.21 s in the same runs, but the full measurement later has it ahead, 1.95 s against 2.19 s: see below |
 | 100 small jobs | the agent has one thread, and stood still four times for each job until the disk had confirmed a small file. Now the job's own keeper waits for the disk before it lets the command go, so a job that started is still never forgotten. The rest is not waited for: after a power loss the keeper's note says how a job ended | 0.74 s | 0.52 s | kept |
 
+## December 24, on two other machines with 16 cores each, 1 ms apart
+
+Medians of runs in turns, with the best other in the same turns.
+
+| Row | What was changed | Before | After | Best other |
+|---|---|---|---|---|
+| 1,000 and 40,000 files, first time | the job and its files go right behind the question. The job's note is stored, its limits are made and its process waits before the last file is there. That was 6 ms for the disk and 5 ms for the control group, and far more when the disk was busy | 79 ms | 44 ms | tar 44 ms |
+| 40,000 files, first time | files are read, hashed and compressed on eight cores, and unpacked beside the writing. One core had compressed 160 MB/s, less than the network takes | 1.14 s | 0.76 s | tar 0.69 s |
+| 40,000 files, first time | files are made on four cores where the kernel is faster that way, 6.17 and later. On older ones it was slower, so a large folder tries both | 0.96 s | 0.79 s | tar 1.29 s |
+| 40,000 files, unchanged | a folder is looked at on all cores, on both sides | 284 ms | 202 ms | Mutagen 301 ms |
+| 1,000 files on a slow, far line | nothing waits for the offer | 2.1 s | 1.93 s | tar 1.92 s |
+| 1,000 files on a slow, far line | text is packed by sorting blocks: 587 KB, where zstd makes 836 | 1.93 s | 1.63 s | tar 1.93 s |
+| At rest | the agent measures three times a minute while nobody looks, gives memory back, and hears of services over the message bus. `systemctl` twice every 30 s had taken more than the agent itself | 0.16%, 7.0 MB of its own | 0.02%, 2.0 MB of its own | sshd 0.00% |
+
+Tried and taken back:
+
+- **A line typed into a job**: keeping the files open, sending before anything else and one system call less here and there: 1.46 and 1.44 ms. ssh needs 1.19.
+- **A reserved place in one file** for the note that a job began, instead of a file of its own: 0.6 ms and not 1.6, but the worst cases stay, and it happens beside the transfer anyway.
+
 What limits the rows we lose:
 
-- **100 small jobs**: each needs three processes of bleet's own on the worker and one on the caller, a control group, which takes the kernel a millisecond, and about 3 ms of the agent's only thread. ssh over a kept connection only starts the command. HyperQueue starts all hundred from one command and one process. Next: a place on the worker is empty while its offer and the answer are on their way.
-- **1,000 files for the first time**: each new folder costs a question and an answer more than `tar`, which just sends. Next: send small folders along with the question.
-- **1,000 files on a slow, far line**: `tar` with zstd is ahead by a tenth. In a direct comparison bleet took 1.87 s and was ahead. Since then it takes 2.17 s in most runs and 1.82 s in a few, and the pause before a run makes no difference. The cause is not known yet. The first version of this table called this row won with 0.74 s. That was a mistake in the benchmark: the folder had a name from an earlier row, so the worker had the files already.
-- **40,000 files**: the first time `tar` only sends, and bleet also hashes every file on both sides. When nothing changed, bleet looks at every file, and Mutagen is told by the system what changed.
-- **200 MB of output**: it goes through a log on the worker, so that nothing is lost when the network breaks.
-- **A line typed into a job**: it goes through a file on the worker, so that nothing is lost when the network breaks. ssh only passes it on.
-- **At rest**: `sshd` and HyperQueue's worker do nothing at all then. Next: measure less often while nobody looks at the page.
-- **Size**: 3 MB for one program with its page. `sshd`, `ssh` and `rsync` together have 2.4 MB.
+- **A line typed into a job**: it goes through two agents, a file and the job's keeper, so that nothing is lost when the network breaks. Each of them has to wake up. ssh only passes it on.
+- **Memory at rest**: 2 MB is the agent's own. The rest is its program and OpenSSL's, mapped from the disk. `sshd` waits with 2 MB in all and does nothing else.
+- **Processor at rest**: 9 ms a minute, for saying that the machine is there and measuring it. `sshd` does nothing at all.
+- **Size**: a quarter of the program is code that the compiler makes to read and write JSON, a piece for each type. Built for size it has 2.9 MB instead of 3.5. `sshd`, `ssh` and `rsync` together have 2.4 MB.

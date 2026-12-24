@@ -1,22 +1,26 @@
 # bleet
 
-One binary, `bleet`, on every machine. It runs heavy commands on other machines, and shows how every machine is doing. Written in Blood 0.0.21.
+One binary, `bleet`, on every machine. It runs heavy commands on other machines, and shows how every machine is doing. Written in Blood 0.0.22.
 
 - **Agent**, `bleet serve`: measures its machine, takes jobs within limits, tells the others, serves the page.
 - **Commands**: `bleet run --cores 4 --memory 8g -- <command>`, `ps`, `logs`, `stop`.
 - **Page**, `http://<machine>:7118`: the same on every machine, so it outlives any one of them.
 
-There is no central server. Agents connect to each other and exchange their state every two seconds.
+There is no central server. Agents connect to each other and exchange their state every two seconds while a job runs or somebody looks, and every twenty seconds otherwise. In between they say that they are there.
 
 ## A job
 
 1. `run` asks every machine at once. One with room **offers** and holds that room for a few seconds, one without puts the job in its queue, one that is too small refuses. So two agents that ask together never get the same cores.
 2. `run` takes the offer with the least delay: time to send what is missing, plus load, plus `cost`, the seconds the owner would rather wait than use that machine.
-3. It sends a list of files with hashes, and the machine asks for what it lacks.
-4. The command starts in its own control group. A small supervisor writes its output to a log, so the command goes on when a connection is lost or the agent restarts. A job that prints more than 1 GB, or while the disk is full, is stopped and ends with 125.
+3. It sends a list of files with hashes, and the machine asks for what it lacks. A folder that was never sent goes at once, without asking, and is hashed on the way.
+4. While the files travel, the machine writes down for good what the job is, makes its control group and puts a waiting process inside. The last file lets it go. So the command starts in its own control group. A small supervisor writes its output to a log, so the command goes on when a connection is lost or the agent restarts. A job that prints more than 1 GB, or while the disk is full, is stopped and ends with 125.
 5. `run` prints that log. After a cut it goes on from the same byte. Signals go there, the exit code comes back, and bleet's own failures exit with 125.
 
 If the machine dies, `run` looks for it for two minutes, then says so. It repeats a command only with `--again`, because a command can have effects outside its folder. The output then comes at the end, from the run that counts. When the connection breaks in the moment a job starts, `run` asks the machine whether it did before it looks for another one.
+
+**With one machine to choose from** the job goes right behind the question, and its files behind that. If there is no room at once, the machine ignores them, and all of it is said again after the offer. The caller chooses the job's number itself then: when the connection breaks before an answer, it asks for that number, and a number that was asked for in vain never starts any more. So nothing runs twice.
+
+**Less to send.** Files go as they are while the network keeps up, and compressed with zstd when it doesn't. For a machine that is 15 ms or more away, text is packed by `src/tight.blood`, which sorts each block before it codes it. That takes longer and sends about a third less. Machines tell each other what they understand, so versions can differ.
 
 **The way there** leads through the agent on the caller's own machine. It holds connections to the others that are open and checked already, lends one to each command, and has the other side forget it afterwards. It also knows which machines are down, so nobody waits for them. Its door is a socket file that only its owner can open, and it asks the kernel who is calling. Without an agent a command calls the others itself, with the machine's own key.
 
@@ -26,7 +30,7 @@ If the machine dies, `run` looks for it for two minutes, then says so. It repeat
 
 **Files.** What git would show goes. `.git` stays home, and so do names that look secret, unless `--with` names them. The folder stays there for next time with its ignored files, and everything else is put back to what was sent. A file that changes while it is being sent is sent again. `--back <path>` brings results home. It leaves alone what has changed here since, and what was never sent, unless you asked for it by name. It says which.
 
-**Room.** Only what is really there is given: cores the provider takes away ("steal") and the owner's own work are subtracted, and the lid over all jobs follows every two seconds. Each job has a hard memory limit and no swap.
+**Room.** Only what is really there is given: cores the provider takes away ("steal") and the owner's own work are subtracted, and the lid over all jobs follows every two seconds while there are any. Each job has a hard memory limit and no swap.
 
 ## Trust
 
@@ -76,4 +80,4 @@ Its heart is the last day of agents: every run from T3 Code as one line from its
 
 **Accounts** are there when a machine's `bapi` names a [bapi](https://github.com/maria-rcks/bapi). Only its neutral names, what is left of the week and when that starts again are taken over.
 
-Service health is the system manager's word, read through `systemctl`: systemd today, [bsys](https://github.com/maria-rcks/bsys) later. "Running" never claims that a service answers. Whether a machine is fit for use is the word of `bloodos status --json`, on machines that have it. The page shows only problems from its known list, and of what names files only how many. No answer means unknown, not unhealthy.
+Service health is the system manager's word, read through `systemctl` when its message bus says that a service failed or that a watched one changed: systemd today, [bsys](https://github.com/maria-rcks/bsys) later. "Running" never claims that a service answers. Whether a machine is fit for use is the word of `bloodos status --json`, on machines that have it. The page shows only problems from its known list, and of what names files only how many. No answer means unknown, not unhealthy.

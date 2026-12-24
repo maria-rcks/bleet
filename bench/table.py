@@ -108,7 +108,7 @@ Best in {won} of {won + level + lost} tests, level in {level}, behind in {lost}.
             (ROOT / f"docs/races-{mode}.svg").write_text(svg)
         (ROOT / "docs/numbers.md").write_text(f"""# Numbers
 
-Measured {last['at'][:10]} {'; '.join(when)}, between two rented virtual machines with {last['machine']} (AMD EPYC), 16 GB of memory and Ubuntu 24.04, 3 ms apart on a WireGuard network of their own. Every tool uses the same network.
+Measured {last['at'][:10]} {'; '.join(when)}, between two rented virtual machines with {last['machine']} (AMD EPYC), 32 GB of memory and Ubuntu 24.04, 1 ms apart on a WireGuard network of their own. Every tool uses the same network.
 
 `bench/setup.sh` makes two throwaway machines ready, and `python3 bench/compare.py` repeats all of it. `bench/table.py` writes this page and the README's picture.
 
@@ -126,10 +126,10 @@ Behind in: {"; ".join(behind) or "none"}. The [log of the climb](climb.md) says 
 
 ## What the tools were asked to do
 
-- **ssh with rsync, ssh with tar**: """ + VERSIONS["ssh"] + "; " + VERSIONS["tar"] + """. They set no limits, don't choose a machine, and lose the output when the network breaks. bleet does all of it in the same time.
+- **ssh with rsync, ssh with tar**: """ + VERSIONS["ssh"] + "; " + VERSIONS["tar"] + """. They set no limits, don't choose a machine, and lose the output when the network breaks.
 """ + "\n".join(f"- **{label}** {VERSIONS[t]}." for t, label in TOOLS if t in ("mutagen", "parallel", "hq", "nomad", "netdata", "beszel")) + """
 - Nomad has no folder to send, so it is missing in those rows. HyperQueue has none either and is only in the rows for jobs. Mutagen only syncs.
-- At rest means a worker with nothing to do, watched for a minute, ten minutes after a fresh start of every tool, with all of its processes. For ssh that is `sshd`. `sshd` and HyperQueue's worker only wait there. bleet measures its machine every two seconds, Beszel every minute, and Netdata every second. After heavy use bleet's agent holds up to 36 MB.
+- At rest means a worker with nothing to do, watched for a minute, ten minutes after a fresh start of every tool, with all of its processes. For ssh that is `sshd`. `sshd` and HyperQueue's worker only wait there. bleet says every five seconds that it is there and measures its machine every twenty while nobody looks and no job runs, else every two. Beszel measures every minute, and Netdata every second.
 - Size is what has to be on a worker: for ssh `sshd`, `ssh` and `rsync`, for Netdata its whole folder.
 - A dead machine: its network goes away without a word. The time is until the other machine's own page or API calls it down. ssh and the others that only run commands never tell.
 
