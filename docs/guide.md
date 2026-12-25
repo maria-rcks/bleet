@@ -18,7 +18,7 @@ bleet: attic: 14 cores and 23 GB free, and the files are there from last time
 bleet: 3 files came back
 ```
 
-`bleet --help` lists every option.
+`bleet --help` lists every option. Paths passed to `--with` start in the directory where you run the command. Naming a subdirectory includes its ignored and private files. To include only one file, name it directly.
 
 ## Set it up
 

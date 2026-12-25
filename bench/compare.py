@@ -5,12 +5,13 @@
   bench/compare.py small many          only these
   bench/compare.py --only bleet small  only some of the tools
   bench/compare.py --second            the second set of inputs, never looked at while tuning
+  bench/compare.py --local small same1k   a loopback worker against local copy and job tools
   bench/compare.py --tries 15          more tries
 
 The tools take turns, so a slow minute hits all of them. Every answer is checked, and a wrong one is
 not counted but reported. Results go to bench/results/ with the commit, the machine and the date.
 """
-import argparse, base64, concurrent.futures, json, os, pathlib, random, statistics, subprocess, time, urllib.error, urllib.request
+import argparse, base64, concurrent.futures, ipaddress, json, os, pathlib, random, shutil, statistics, subprocess, tempfile, time, urllib.error, urllib.request
 
 HERE = pathlib.Path(__file__).resolve().parent
 HOME = pathlib.Path.home()
@@ -431,11 +432,62 @@ def main():
     a.add_argument("--tries", type=int)
     a.add_argument("--second", action="store_true")
     a.add_argument("--note", default="")
+    a.add_argument("--local", action="store_true", help="use a local bleet worker named worker, with no ssh or cloud benchmarks")
     o = a.parse_args()
     WORK.mkdir(parents=True, exist_ok=True)
     version = subprocess.run(["bleet", "--version"], capture_output=True, text=True).stdout.strip()
     results = {"at": time.strftime("%Y-%m-%d %H:%M"), "bleet": os.environ.get("BENCH_COMMIT", version), "machine": f"{os.cpu_count()} cores", "second": o.second, "note": o.note, "rows": {}}
-    for name in o.rows or ROWS:
+    if o.local:
+        # Each competitor gets a private, warm copy. Change one file on every turn after
+        # the warm-up and check all output. The local tools skip transport and scheduling.
+        if any(k not in ("small", "same1k") for k in o.rows):
+            a.error("--local accepts only small and same1k")
+        config = pathlib.Path(os.environ.get("BLEET_CONFIG", HOME / ".config/bleet")) / "bleet.json"
+        machines = json.loads(config.read_text())["machines"]
+        if not any(m["name"] == "worker" for m in machines) or any(
+            m.get("boat") or not ipaddress.ip_address(m["address"].rsplit(":", 1)[0].strip("[]")).is_loopback for m in machines
+        ):
+            a.error("--local needs a loopback-only fleet with a worker and no cloud machines")
+        results["local"] = True
+        results["bytes"] = {k: os.stat(shutil.which(k)).st_size for k in ("bleet", "rsync", "parallel", "xargs", "cp", "sh", "cat") if shutil.which(k)}
+        for name in o.rows or ["small", "same1k"]:
+            n = 1 if name == "small" else (600 if o.second else 1000)
+            with tempfile.TemporaryDirectory(dir=WORK) as area:
+                source = tree(pathlib.Path(area) / "source", n, seed=7 if o.second else 1)
+                paths = sorted(source.rglob("*.ts"))
+                body = paths[0].read_bytes()
+                names = " ".join(str(p.relative_to(source)) for p in paths)
+                command = "cat " + names
+                runs = {"bleet": [*BLEET_RUN, "--", command]}
+                for tool, copy, read in [
+                    ("rsync", "rsync -a --delete ./", command),
+                    ("cp", "cp -a .", command),
+                    ("rsync+parallel", "rsync -a --delete ./", "parallel --will-cite -j4 -k -X cat ::: " + names),
+                    ("rsync+xargs", "rsync -a --delete ./", "printf '%s\\n' " + names + " | xargs cat"),
+                ]:
+                    dest = pathlib.Path(area) / tool
+                    dest.mkdir()
+                    runs[tool] = ["sh", "-ec", copy + ' "$1" && cd "$1" && ' + read, "bench", str(dest)]
+                tools = [k for k in runs if not o.only or k in o.only]
+                if not tools: a.error("no local tools selected")
+                got = {k: [] for k in tools}
+                rest = b"".join(p.read_bytes() for p in paths[1:])
+                for t in range(1 + (o.tries or 9)):
+                    # Vary the length, so rsync sees changes even within the same second.
+                    changed = body + b"x" * t
+                    paths[0].write_bytes(changed)
+                    want = changed + rest
+                    turn = t % len(tools)
+                    for k in tools[turn:] + tools[:turn]:
+                        start = time.perf_counter()
+                        p = subprocess.run(["/usr/bin/time", "-f", "%M", *runs[k]], cwd=source, capture_output=True, timeout=120)
+                        ms = (time.perf_counter() - start) * 1000
+                        if p.returncode or p.stdout != want:
+                            raise Wrong(f"{name} {k} round {t}: exit {p.returncode}, {len(p.stdout)} bytes, {p.stderr[-300:]!r}")
+                        if t: got[k].append((ms, int(p.stderr.splitlines()[-1])))
+                results["rows"][name] = {"unit": "ms, max process RSS KiB (client side)", "files": n, "got": got, "wrong": {}}
+                print(name, {k: middle(v) for k, v in got.items()}, flush=True)
+    for name in ([] if o.local else o.rows or ROWS):
         make, unit = ROWS[name]
         got, wrong = {}, {}
         try:
@@ -484,4 +536,5 @@ def main():
     (out / (time.strftime("%Y%m%d-%H%M%S") + ".json")).write_text(json.dumps(results, indent=1) + "\n")
 
 
-main()
+if __name__ == "__main__":
+    main()

@@ -156,8 +156,8 @@ pub fn list_as(root: str, with: Vec<str>, mut memory: Memory, read: bool) -> Lis
     let asked = all.len()
     let found: Vec<(str, std.sys.Stat)> = []
     let plain = Plain { seen: Map.new() }
-    for w in with {
-        let rel = w.trim()
+    for rel in with {
+        if !is_inside(rel) || !plain.reaches(root, rel) { fail bleet.sys.Trouble { why: "--with $rel is not a path inside this folder" } }
         let .Some(st) = bleet.sys.look("$root/$rel") else { fail bleet.sys.Trouble { why: "--with $rel: there is no such file" } }
         if st.kind == .Dir { for p in walked("$root/$rel", true) { all.push("$rel/$p") } } else { all.push(rel.clone()) }
     }

@@ -116,6 +116,13 @@ pub fn run(move o: Options) -> u8 needs { std.tasks.Tasks, std.sys.Host, bleet.s
     let cwd = std.sys.Fs.resolve(".") catch { _ => fail bleet.sys.Trouble { why: "this folder is gone" } }
     let root = bleet.files.root_of(cwd)
     if root == bleet.config.home() || root == "/" { fail bleet.sys.Trouble { why: "this would send your whole home folder. Run it inside a project" } }
+    // Both the initial listing and later scans use paths from the top of the checkout.
+    let at = if cwd == root { "" } else { cwd[root.len() + 1..cwd.len()].clone() }
+    for path in mut o.with {
+        let .Some(rel) = bleet.files.plain_path(path) else { fail bleet.sys.Trouble { why: "--with $path is not a path inside this folder" } }
+        if rel == "." { fail bleet.sys.Trouble { why: "--with needs a file or subfolder" } }
+        path = if at.is_empty() { rel.clone() } else { "$at/$rel" }
+    }
     let folder = std.enc.hex_str(std.hash.blake3(root)[0..8])
     let cache = cache_folder()
     // A folder that was sent before is in both places. Then both sides look at theirs at the same time.
@@ -134,7 +141,7 @@ pub fn run(move o: Options) -> u8 needs { std.tasks.Tasks, std.sys.Host, bleet.s
     let watcher_fd = if std.sys.Signals.poll_fd(signals) is .Some(fd) { fd.raw_fd() } else { -1 }
     let typing = Typing.new(o.stdin)
     if o.stdin && o.again { typing.spool = nameless() catch { _ => fail bleet.sys.Trouble { why: "--again keeps the input for a second run, and there is no room for it here" } } }
-    let r = Run { ways, cfg, o, root: root.clone(), at: if cwd == root { "" } else { cwd[root.len() + 1..cwd.len()].clone() }, folder: folder.clone(), list, net: Net.open()?, watcher_fd, struck: 0, last_signal: 0, refused: [], early: [], began, typing, memo: "$cache/$folder" }
+    let r = Run { ways, cfg, o, root: root.clone(), at, folder: folder.clone(), list, net: Net.open()?, watcher_fd, struck: 0, last_signal: 0, refused: [], early: [], began, typing, memo: "$cache/$folder" }
     let first: Option<Try> = .None
     if early {
         let done = std.sync.WaitFlag.new()

@@ -210,7 +210,12 @@ priv fn Serve.need_hands(mut s: Serve, j: u64) -> Option<u64> needs { std.sys.Ho
         let env: Vec<str> = ["BLEET_JOB=${s.jobs[j].spec.id}"]
         for e in s.jobs[j].spec.env {
             let name = e[0..std.bytes.find_byte(e, 0, e.len(), '=')].clone()
-            if bleet.config.is_name(name.replace("_", "-")) { env.push(e.clone()) }
+            // Environment names need neither a machine name's length limit nor a leading letter.
+            let valid = true
+            for b in std.bytes.of_str(name) {
+                if !(b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_' || b == '-') { valid = false; break }
+            }
+            if valid && !name.starts_with("-") { env.push(e.clone()) }
         }
         start = .Some(bleet.hands.Start { cwd: s.jobs[j].spec.cwd.clone(), stdin: s.jobs[j].spec.stdin, argv: s.jobs[j].spec.argv.clone(), env })
     }
@@ -255,6 +260,11 @@ priv fn Serve.pass_on(mut s: Serve, i: u64, m: bleet.wire.Message) needs { std.s
     // Files may only come before the command starts, and requests for results only after it ended.
     let right = if m.kind == bleet.talk.WANT { s.jobs[j].stage == .Done } else { s.jobs[j].stage == .Sending }
     if h == NONE || !right { return }
+    // An upload can keep the caller writing for minutes without a reply. Show its relay that
+    // files are still arriving, using the same heartbeat as a running job.
+    if s.jobs[j].stage == .Sending && s.now - s.conns[i].w.sent >= ALIVE_MS && s.conns[i].w.waiting() == 0 {
+        s.conns[i].w.send(bleet.talk.PING, "")
+    }
     s.jobs[j].moved = s.now
     if s.jobs[j].free_at > 0 { s.jobs[j].free_at = std.num.max(s.jobs[j].free_at, s.now + FETCH_MS) }
     s.conns[h].w.send(m.kind, m.body)
