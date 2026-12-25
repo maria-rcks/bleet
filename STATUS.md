@@ -15,9 +15,10 @@ Found at f4567d5 on December 24, and not repaired yet:
 
 Repaired after f4567d5 on Linux
 
-- During a long upload, the worker now sends a heartbeat to the caller’s agent. A first transfer of 40,000 files at 6 Mbit/s failed after five attempts before this change. Three runs finished with matching contents after it.
+- The caller can walk a checkout in Blood with `--no-git`. It reuses the loaded hash cache when scanning a warm folder.
+- The worker sends heartbeats during uploads even while it waits for the rest of a message. Two first transfers with a 1 MiB message at 256 kbit/s finished with matching hashes and no reconnects. A stalled upload still expires.
 - The worker accepts environment names that start with an underscore or exceed 32 characters.
-- The caller resolves `--with` relative to the working directory, including paths with `./` and trailing slashes.
+- The caller resolves `--with` relative to the working directory, including paths with `./` and trailing slashes. It excludes explicitly included files from the warning about private files left behind.
 
 Somebody else went through dfa4894 and made twenty faults happen on machines of their own. What each was, and what is done about it:
 

@@ -15,6 +15,7 @@ run:
   --memory <size>  memory it may use, such as 8g (default 4g)
   --name <words>   what to call the job; everyone who opens the page can read it
   --on <machine>   only there
+  --no-git         use local ignore files without Git, its index or global excludes
   --with <path>    send this too, though it is ignored or looks secret
   --back <path>    bring this back afterwards; . is every changed file
   --env <NAME>     pass this variable on
@@ -34,6 +35,7 @@ priv fn options(args: Vec<str>) -> bleet.run.Options fails { bleet.sys.Trouble }
         if a == "--" { while i < args.len() { o.argv.push(args[i].clone()); i += 1 }; break }
         if a == "--stdin" { o.stdin = true; continue }
         if a == "--again" { o.again = true; continue }
+        if a == "--no-git" { o.no_git = true; continue }
         if a == "--quiet" { o.quiet = true; continue }
         if !a.starts_with("--") { fail usage("put -- before the command") }
         let cut = std.bytes.find_byte(a, 0, a.len(), '=')

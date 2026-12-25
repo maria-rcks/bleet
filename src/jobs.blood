@@ -260,11 +260,6 @@ priv fn Serve.pass_on(mut s: Serve, i: u64, m: bleet.wire.Message) needs { std.s
     // Files may only come before the command starts, and requests for results only after it ended.
     let right = if m.kind == bleet.talk.WANT { s.jobs[j].stage == .Done } else { s.jobs[j].stage == .Sending }
     if h == NONE || !right { return }
-    // An upload can keep the caller writing for minutes without a reply. Show its relay that
-    // files are still arriving, using the same heartbeat as a running job.
-    if s.jobs[j].stage == .Sending && s.now - s.conns[i].w.sent >= ALIVE_MS && s.conns[i].w.waiting() == 0 {
-        s.conns[i].w.send(bleet.talk.PING, "")
-    }
     s.jobs[j].moved = s.now
     if s.jobs[j].free_at > 0 { s.jobs[j].free_at = std.num.max(s.jobs[j].free_at, s.now + FETCH_MS) }
     s.conns[h].w.send(m.kind, m.body)
@@ -617,6 +612,11 @@ fn Serve.follow_jobs(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Nat
             .Held | .Sending => if s.now - s.jobs[j].moved > (if s.jobs[j].stage == .Held { HOLD_MS } else { FETCH_MS }) {
                 if s.caller_of(s.jobs[j].spec.id) is .Some(i) { s.refuse(i, "nothing came for a while") } else { s.forget(j) }
                 continue
+            }
+            // A single frame can outlast the relay's silence limit. Ping on the timer,
+            // without treating our own heartbeat as progress on the upload.
+            else if s.jobs[j].stage == .Sending && s.jobs[j].hands != NONE && s.partner(s.jobs[j].hands) is .Some(i) {
+                if s.now - s.conns[i].w.sent >= ALIVE_MS && s.conns[i].w.waiting() == 0 { s.conns[i].w.send(bleet.talk.PING, "") }
             },
             .Running => { let n = s.jobs.len(); s.look_after(j); if s.jobs.len() < n { continue } },
             .Done => if s.jobs[j].free_at > 0 && s.now >= s.jobs[j].free_at {
