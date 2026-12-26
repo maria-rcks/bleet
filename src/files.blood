@@ -160,7 +160,7 @@ pub fn list_as(root: str, with: Vec<str>, mut memory: Memory, read: bool, no_git
     let out = Listing { items: [], secrets: [], odd: 0, bytes: 0, bare: !read }
     let skip = walk.Ignore.empty()
     let own = bleet.sys.text("$root/.bleetignore")
-    if !own.is_empty() { skip.add(own, "") }
+    if !own.is_empty() { skip.add("", own) }
     let seen: Set<str> = Set.new()
     let all = paths(root, no_git)?
     let asked = all.len()
@@ -173,28 +173,33 @@ pub fn list_as(root: str, with: Vec<str>, mut memory: Memory, read: bool, no_git
     }
     // Behind a link lies something else, so what was seen there does not count. That is asked below.
     let ahead = looks(root, all)
-    for i in 0..all.len() {
+    let next: u64 = 0
+    while next < all.len() {
+        let i = next
+        next += 1
         let path = all[i].clone()
         let known = i < ahead.len()
         if !(if known { ahead[i].inside } else { is_inside(path) && !path.contains("\u{fffd}") }) { out.odd += 1; continue }
-        let named = i >= asked
+        // Only the explicit walk above can opt in. Children of Git checkouts
+        // appended below need the same full-path checks as the original list.
+        let named = i >= asked && known
         if !named && skip.ignored(path, .File) { continue }
         // Results of another job that are just coming home.
         if path.starts_with(".bleet-") { continue }
-        if !named && (if known { ahead[i].secret } else { is_secret(path) }) {
-            if bleet.sys.look("$root/$path") is .Some(_) { out.secrets.push(path.clone()) }
-            continue
-        }
-        if !seen.insert(path.clone()) { continue }
         // Git still lists what was in a folder that is a link now. Behind it lies something else, and
         // perhaps nothing of this project.
         if !plain.reaches(root, path) { continue }
         let .Some(st) = (if known { ahead[i].st } else { bleet.sys.look("$root/$path") }) else { continue }
-        // A checkout inside this one: git names only its folder.
+        // Git names only the checkout. Filter and warn on its files, not its directory.
         if st.kind == .Dir {
-            for p in walked("$root/$path", false) { if is_inside(p) && !is_secret(p) { all.push("$path/$p") } }
+            for p in walked("$root/$path", false) { if is_inside(p) { all.push("$path/$p") } }
             continue
         }
+        if !named && (if known { ahead[i].secret } else { is_secret(path) }) {
+            out.secrets.push(path.clone())
+            continue
+        }
+        if !seen.insert(path.clone()) { continue }
         found.push((path, st))
     }
     // Git can list a secret before the explicit walk of its parent. Only warn for

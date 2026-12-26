@@ -452,11 +452,21 @@ def main():
             machines = fleet["machines"]
             if fleet.get("boat") is not None or not isinstance(machines, list):
                 a.error("--local needs a fleet without cloud configuration")
-            if not any(m["name"] == "worker" for m in machines) or any(
-                m.get("boat") is not None or not ipaddress.ip_address(m["address"].rsplit(":", 1)[0].strip("[]")).is_loopback
-                for m in machines
-            ):
+            if not any(m["name"] == "worker" for m in machines) or any(m.get("boat") is not None for m in machines):
                 a.error("--local needs a loopback-only fleet with a worker and no cloud machines")
+            # Without an agent, from_here substitutes this machine's listen
+            # address. We don't know which machine that is at preflight.
+            for m in machines:
+                for field in ("address", "listen"):
+                    endpoint = m.get(field, "")
+                    if field == "listen" and endpoint == "":
+                        continue
+                    host, _, port = endpoint.rpartition(":")
+                    if host.startswith("[") and host.endswith("]"):
+                        host = host[1:-1]
+                    if not (port.isascii() and port.isdecimal() and int(port) <= 65535
+                            and "%" not in host and ipaddress.ip_address(host).is_loopback):
+                        a.error(f"--local needs a loopback {field} on every machine")
         except (OSError, KeyError, TypeError, ValueError, AttributeError):
             a.error("--local needs a valid loopback fleet in bleet.json")
         os.environ["BLEET_CONFIG"] = str(config)

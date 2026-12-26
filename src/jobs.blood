@@ -233,7 +233,7 @@ fn Serve.hands_gone(mut s: Serve, id: str) needs { std.sys.Host, bleet.sys.C, mu
 }
 
 /// Parts of the folder that a caller sends.
-priv fn is_folder(kind: u8) -> bool { kind == bleet.talk.FILES || kind == bleet.talk.ALL_FILES || kind == bleet.talk.STREAM || kind == bleet.talk.LAST || kind == bleet.talk.DATA || kind == bleet.talk.ZDATA || kind == bleet.talk.TIGHT }
+fn is_folder(kind: u8) -> bool { kind == bleet.talk.FILES || kind == bleet.talk.ALL_FILES || kind == bleet.talk.STREAM || kind == bleet.talk.LAST || kind == bleet.talk.DATA || kind == bleet.talk.ZDATA || kind == bleet.talk.TIGHT }
 
 fn Serve.hear_caller(mut s: Serve, i: u64, m: bleet.wire.Message) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
     let body = m.body.view_of()
