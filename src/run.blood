@@ -3,7 +3,7 @@ namespace bleet.run
 
 pub struct Options {
     pub cores: u64, pub memory_mb: u64, pub on: str, pub name: str, pub with: Vec<str>, pub back: Vec<str>, pub env: Vec<str>,
-    pub stdin: bool, pub again: bool, pub quiet: bool, pub argv: Vec<str>,
+    pub stdin: bool, pub again: bool, pub quiet: bool, pub argv: Vec<str>, pub no_git: bool = false,
 }
 
 /// What bleet itself could not do.
@@ -116,16 +116,27 @@ pub fn run(move o: Options) -> u8 needs { std.tasks.Tasks, std.sys.Host, bleet.s
     let cwd = std.sys.Fs.resolve(".") catch { _ => fail bleet.sys.Trouble { why: "this folder is gone" } }
     let root = bleet.files.root_of(cwd)
     if root == bleet.config.home() || root == "/" { fail bleet.sys.Trouble { why: "this would send your whole home folder. Run it inside a project" } }
-    let folder = std.enc.hex_str(std.hash.blake3(root)[0..8])
+    // Both the initial listing and later scans use paths from the top of the checkout.
+    let at = if cwd == root { "" } else { cwd[root.len() + 1..cwd.len()].clone() }
+    for path in mut o.with {
+        let .Some(rel) = bleet.files.plain_path(path) else { fail bleet.sys.Trouble { why: "--with $path is not a path inside this folder" } }
+        if rel == "." { fail bleet.sys.Trouble { why: "--with needs a file or subfolder" } }
+        path = if at.is_empty() { rel.clone() } else { "$at/$rel" }
+    }
+    // Keep distinct workspaces when Git and the local ignore files select different files.
+    let no_git = o.no_git
+    let folder = std.enc.hex_str(std.hash.blake3(if no_git { "$root\0no-git" } else { root.clone() })[0..8])
     let cache = cache_folder()
     // A folder that was sent before is in both places. Then both sides look at theirs at the same time.
-    let size = if bleet.sys.look("$cache/$folder") is .Some(_) { bleet.files.Memory.load("$cache/$folder").bytes() } else { 0 }
+    // Use the same hash cache for the initial estimate and the scan. Retries reload it.
+    let memory = bleet.files.Memory.load("$cache/$folder")
+    let size = memory.bytes()
     let early = size > 0
     let list = bleet.files.Listing { items: [], secrets: [], odd: 0, bytes: size }
     if !early {
         // Nobody has seen this folder, most likely. Then its files need not be read before they go.
         let none = bleet.files.Memory.new()
-        list = bleet.files.list_as(root, o.with, mut none, false)?
+        list = bleet.files.list_as(root, o.with, mut none, false, no_git)?
         let _ = try std.sys.Fs.make_dir_all(cache)
         tell_left_out(list, o.quiet)
     }
@@ -134,7 +145,7 @@ pub fn run(move o: Options) -> u8 needs { std.tasks.Tasks, std.sys.Host, bleet.s
     let watcher_fd = if std.sys.Signals.poll_fd(signals) is .Some(fd) { fd.raw_fd() } else { -1 }
     let typing = Typing.new(o.stdin)
     if o.stdin && o.again { typing.spool = nameless() catch { _ => fail bleet.sys.Trouble { why: "--again keeps the input for a second run, and there is no room for it here" } } }
-    let r = Run { ways, cfg, o, root: root.clone(), at: if cwd == root { "" } else { cwd[root.len() + 1..cwd.len()].clone() }, folder: folder.clone(), list, net: Net.open()?, watcher_fd, struck: 0, last_signal: 0, refused: [], early: [], began, typing, memo: "$cache/$folder" }
+    let r = Run { ways, cfg, o, root: root.clone(), at, folder: folder.clone(), list, net: Net.open()?, watcher_fd, struck: 0, last_signal: 0, refused: [], early: [], began, typing, memo: "$cache/$folder" }
     let first: Option<Try> = .None
     if early {
         let done = std.sync.WaitFlag.new()
@@ -142,8 +153,9 @@ pub fn run(move o: Options) -> u8 needs { std.tasks.Tasks, std.sys.Host, bleet.s
         // The machine that was chosen, or none. In a list, so that what is sent goes over it and not over a copy.
         let won: Vec<Try> = []
         let trouble = ""
+        let saved = std.sync.Mutex.new(move memory)
         let got = scope {
-            let look = fork { scan_and_tell(root, with, cache, folder, done) }
+            let look = fork { scan_and_tell(root, with, no_git, cache, folder, done, saved) }
             let begun = r.ask_early()
             if move begun is .Some(t) { won.push(t) } else {
                 match try r.choose(signals, .None) {
@@ -156,6 +168,7 @@ pub fn run(move o: Options) -> u8 needs { std.tasks.Tasks, std.sys.Host, bleet.s
             while !done.wait_timeout(20_000_000) { if won.len() > 0 { r.keep_warm(mut won[0].w) } }
             std.tasks.Task.join_ok(move look)
         }
+        let _ = std.sync.Mutex.into_inner(move saved)
         std.sync.WaitFlag.close(move done)
         if !trouble.is_empty() { fail bleet.sys.Trouble { why: trouble } }
         first = .Some(won.pop() ?? return (128 + r.last_signal).to_u8())
@@ -228,7 +241,8 @@ pub fn run(move o: Options) -> u8 needs { std.tasks.Tasks, std.sys.Host, bleet.s
             .Failed { why } if why.starts_with(bleet.talk.CHANGED) => {
                 w.close()
                 say("${why[bleet.talk.CHANGED.len()..why.len()]} changed while it was sent${if tries < 4 { ", sending it again" } else { "" }}")
-                r.list = scan(root, r.o.with, cache, folder).open()?
+                let fresh = bleet.files.Memory.load(r.memo)
+                r.list = scan(root, r.o.with, no_git, cache, folder, mut fresh).open()?
                 if r.lost == 0 { r.lost = now() }
             },
             .Failed { why } => {
@@ -246,16 +260,15 @@ pub fn run(move o: Options) -> u8 needs { std.tasks.Tasks, std.sys.Host, bleet.s
 priv struct Scanned { list: bleet.files.Listing, why: str }
 priv fn Scanned.open(move s: Scanned) -> bleet.files.Listing fails { bleet.sys.Trouble } { if s.why.is_empty() { s.list } else { fail bleet.sys.Trouble { why: s.why.clone() } } }
 
-priv fn scan(root: str, with: Vec<str>, cache: str, folder: str) -> Scanned needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, bleet.sys.C } {
-    let memory = bleet.files.Memory.load("$cache/$folder")
-    let list = bleet.files.list(root, with, mut memory) catch { bleet.sys.Trouble { why } => return Scanned { list: bleet.files.Listing { items: [], secrets: [], odd: 0, bytes: 0 }, why } }
+priv fn scan(root: str, with: Vec<str>, no_git: bool, cache: str, folder: str, mut memory: bleet.files.Memory) -> Scanned needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, bleet.sys.C } {
+    let list = bleet.files.list_as(root, with, mut memory, true, no_git) catch { bleet.sys.Trouble { why } => return Scanned { list: bleet.files.Listing { items: [], secrets: [], odd: 0, bytes: 0 }, why } }
     if memory.changed { let _ = try std.sys.Fs.make_dir_all(cache); memory.save("$cache/$folder") }
     Scanned { list, why: "" }
 }
 
-priv fn scan_and_tell(root: str, with: Vec<str>, cache: str, folder: str, done: std.sync.WaitFlag) -> Scanned needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, bleet.sys.C } {
+priv fn scan_and_tell(root: str, with: Vec<str>, no_git: bool, cache: str, folder: str, done: std.sync.WaitFlag, saved: std.sync.Mutex<bleet.files.Memory>) -> Scanned needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, bleet.sys.C } {
     defer done.notify_all()
-    scan(root, with, cache, folder)
+    saved.with { mut m => scan(root, with, no_git, cache, folder, mut m) }
 }
 
 priv fn tell_left_out(list: bleet.files.Listing, quiet: bool) needs { std.sys.Stdio } {

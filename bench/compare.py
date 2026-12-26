@@ -5,12 +5,15 @@
   bench/compare.py small many          only these
   bench/compare.py --only bleet small  only some of the tools
   bench/compare.py --second            the second set of inputs, never looked at while tuning
+  bench/compare.py --local small same1k   a loopback worker against local copy and job tools
+  bench/compare.py --local --more old=/path/to/bleet --out local.json
+  bench/compare.py --local --only busybox-update   check for stale copies on rapid edits
   bench/compare.py --tries 15          more tries
 
 The tools take turns, so a slow minute hits all of them. Every answer is checked, and a wrong one is
 not counted but reported. Results go to bench/results/ with the commit, the machine and the date.
 """
-import argparse, base64, concurrent.futures, json, os, pathlib, random, statistics, subprocess, time, urllib.error, urllib.request
+import argparse, base64, concurrent.futures, ipaddress, json, os, pathlib, random, shutil, statistics, subprocess, tempfile, time, urllib.error, urllib.request
 
 HERE = pathlib.Path(__file__).resolve().parent
 HOME = pathlib.Path.home()
@@ -431,11 +434,135 @@ def main():
     a.add_argument("--tries", type=int)
     a.add_argument("--second", action="store_true")
     a.add_argument("--note", default="")
+    a.add_argument("--local", action="store_true", help="use a local bleet worker named worker, with no ssh or cloud benchmarks")
+    a.add_argument("--more", action="append", default=[], metavar="NAME=PATH", help="another bleet client for --local")
+    a.add_argument("--out", type=pathlib.Path)
     o = a.parse_args()
-    WORK.mkdir(parents=True, exist_ok=True)
+    if o.more and not o.local: a.error("--more requires --local")
+    if o.tries is not None and o.tries < 1: a.error("--tries must be positive")
+    if o.local:
+        if any(k not in ("small", "same1k") for k in o.rows):
+            a.error("--local accepts only small and same1k")
+        # Validate before even probing tool versions. Keep the same config when
+        # clients change directory to their individual input trees.
+        config = pathlib.Path(os.environ.get("BLEET_CONFIG", HOME / ".config/bleet")).resolve()
+        try:
+            fleet = json.loads((config / "bleet.json").read_text(),
+                               object_pairs_hook=lambda fields: dict(fields) if len(dict(fields)) == len(fields) else a.error("duplicate config field"))
+            machines = fleet["machines"]
+            if fleet.get("boat") is not None or not isinstance(machines, list):
+                a.error("--local needs a fleet without cloud configuration")
+            if not any(m["name"] == "worker" for m in machines) or any(m.get("boat") is not None for m in machines):
+                a.error("--local needs a loopback-only fleet with a worker and no cloud machines")
+            # Without an agent, from_here substitutes this machine's listen
+            # address. We don't know which machine that is at preflight.
+            for m in machines:
+                for field in ("address", "listen"):
+                    endpoint = m.get(field, "")
+                    if field == "listen" and endpoint == "":
+                        continue
+                    host, _, port = endpoint.rpartition(":")
+                    if host.startswith("[") and host.endswith("]"):
+                        host = host[1:-1]
+                    if not (port.isascii() and port.isdecimal() and int(port) <= 65535
+                            and "%" not in host and ipaddress.ip_address(host).is_loopback):
+                        a.error(f"--local needs a loopback {field} on every machine")
+        except (OSError, KeyError, TypeError, ValueError, AttributeError):
+            a.error("--local needs a valid loopback fleet in bleet.json")
+        os.environ["BLEET_CONFIG"] = str(config)
+        # bleet sends the enclosing checkout, even with --no-git. Keep both
+        # HOME/bench and TMPDIR (either can be a checkout) out of the inputs.
+        scratch = pathlib.Path("/tmp").resolve()
+        if any(os.path.lexists(parent / ".git") for parent in (scratch, *scratch.parents)):
+            a.error("--local needs /tmp outside a checkout")
+        timer = "/usr/bin/time"
+        try:
+            probe = subprocess.run([timer, "--version"], capture_output=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            a.error("--local requires GNU time at /usr/bin/time")
+        if probe.returncode or not probe.stdout.lower().startswith((b"time (gnu time)", b"gnu time ")):
+            a.error("--local requires GNU time at /usr/bin/time")
+    else:
+        WORK.mkdir(parents=True, exist_ok=True)
     version = subprocess.run(["bleet", "--version"], capture_output=True, text=True).stdout.strip()
     results = {"at": time.strftime("%Y-%m-%d %H:%M"), "bleet": os.environ.get("BENCH_COMMIT", version), "machine": f"{os.cpu_count()} cores", "second": o.second, "note": o.note, "rows": {}}
-    for name in o.rows or ROWS:
+    if o.local:
+        # Each competitor gets a private, warm copy. Change one file on every turn after
+        # the warm-up and check all output. The local tools skip transport and scheduling.
+        results["local"] = True
+        results["timer"] = probe.stdout.splitlines()[0].decode()
+        clients = {"bleet": shutil.which("bleet")}
+        for spec in o.more:
+            label, sep, path = spec.partition("=")
+            if not sep or not label.isidentifier() or label in clients or not os.access(path, os.X_OK):
+                a.error("--more needs a unique name and an executable path")
+            clients[label] = str(pathlib.Path(path).absolute())
+        results["bytes"] = {k: os.stat(shutil.which(k)).st_size for k in ("bleet", "rsync", "parallel", "xargs", "cp", "sh", "cat", "bash", "tar", "cpio", "find", "busybox") if shutil.which(k)}
+        results["bytes"].update({k: os.stat(v).st_size for k, v in clients.items()})
+        for name in o.rows or ["small", "same1k"]:
+            n = 1 if name == "small" else (600 if o.second else 1000)
+            with tempfile.TemporaryDirectory(dir=scratch) as area:
+                source = tree(pathlib.Path(area) / "source", n, seed=7 if o.second else 1)
+                paths = sorted(source.rglob("*.ts"))
+                body = paths[0].read_bytes()
+                names = " ".join(str(p.relative_to(source)) for p in paths)
+                command = "cat " + names
+                runs = {k: [v, *BLEET_RUN[1:], "--", command] for k, v in clients.items()}
+                sources = {k: source for k in runs}
+                # Each client needs its own absolute root. The worker keys its copy by that path.
+                for k in clients:
+                    if k != "bleet" and (not o.only or k in o.only):
+                        sources[k] = tree(pathlib.Path(area) / ("source-" + k), n, seed=7 if o.second else 1)
+                for tool, copy, read in [
+                    ("rsync", "rsync -a --delete ./", command),
+                    ("rsync-inplace", "rsync -a --inplace --delete ./", command),
+                    ("cp", "cp -a .", command),
+                    ("cp-update", "cp -au .", command),
+                    ("busybox", "busybox cp -a .", command),
+                    ("busybox-update", "busybox cp -au .", command),
+                    ("tar", "tar cf - . | tar xf - -C", command),
+                    ("cpio", "find . -print0 | cpio -0pdmu --quiet", command),
+                    ("rsync+parallel", "rsync -a --delete ./", "parallel --will-cite -j4 -k -X cat ::: " + names),
+                    ("rsync+xargs", "rsync -a --delete ./", "printf '%s\\n' " + names + " | xargs cat"),
+                ]:
+                    # BusyBox -u can skip same-second edits. Keep that failure
+                    # reproducible with --only, and use plain -a by default.
+                    if tool == "busybox-update" and not o.only: continue
+                    if tool in clients: a.error(f"client name conflicts with {tool}")
+                    need = {"cp-update": "cp", "busybox-update": "busybox", "cpio": "find cpio", "rsync-inplace": "rsync",
+                            "rsync+xargs": "rsync xargs", "rsync+parallel": "rsync parallel"}.get(tool, tool)
+                    if any(not shutil.which(program) for program in need.split()): continue
+                    dest = pathlib.Path(area) / tool
+                    dest.mkdir()
+                    shell = ["bash", "-o", "pipefail"] if "|" in copy + read else ["sh"]
+                    runs[tool] = [*shell, "-ec", copy + ' "$1" && cd "$1" && ' + read, "bench", str(dest)]
+                tools = [k for k in runs if not o.only or k in o.only]
+                if not tools: a.error("no local tools selected")
+                got = {k: [] for k in tools}
+                wrong = {}
+                rest = b"".join(p.read_bytes() for p in paths[1:])
+                for t in range(1 + (o.tries or 9)):
+                    # Vary the length, so rsync sees changes even within the same second.
+                    changed = body + b"x" * t
+                    for root in set(sources.values()):
+                        (root / paths[0].relative_to(source)).write_bytes(changed)
+                    want = changed + rest
+                    # Alternate offsets so a client does not always inherit a warm agent
+                    # from the same predecessor. For even counts all ordered pairs occur.
+                    order = [tools[(t + ((j + 1) // 2 if j % 2 else -j // 2)) % len(tools)] for j in range(len(tools))]
+                    for k in order:
+                        try:
+                            start = time.perf_counter()
+                            p = subprocess.run([timer, "-f", "\n%M", *runs[k]], cwd=sources.get(k, source), capture_output=True, timeout=120)
+                            ms = (time.perf_counter() - start) * 1000
+                            if p.returncode or p.stdout != want:
+                                raise Wrong(f"exit {p.returncode}, {len(p.stdout)} bytes, {p.stderr[-300:]!r}")
+                            if t: got[k].append((ms, int(p.stderr.splitlines()[-1])))
+                        except (Wrong, OSError, ValueError, IndexError, subprocess.SubprocessError) as e:
+                            wrong.setdefault(k, []).append(f"round {t}: {str(e)[:400]}")
+                results["rows"][name] = {"unit": "ms, max process RSS KiB (client side)", "files": n, "got": got, "wrong": wrong}
+                print(name, {k: middle(v) for k, v in got.items() if v}, wrong, flush=True)
+    for name in ([] if o.local else o.rows or ROWS):
         make, unit = ROWS[name]
         got, wrong = {}, {}
         try:
@@ -481,7 +608,11 @@ def main():
             print(f"          WRONG {k} x{len(v)}: {v[0]}", flush=True)
     out = HERE / "results"
     out.mkdir(exist_ok=True)
-    (out / (time.strftime("%Y%m%d-%H%M%S") + ".json")).write_text(json.dumps(results, indent=1) + "\n")
+    target = o.out or out / (time.strftime("%Y%m%d-%H%M%S") + ".json")
+    target.write_text(json.dumps(results, indent=1) + "\n")
+    if o.local and any(row["wrong"] for row in results["rows"].values()):
+        raise SystemExit(1)
 
 
-main()
+if __name__ == "__main__":
+    main()

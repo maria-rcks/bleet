@@ -491,6 +491,7 @@ priv fn Serve.on_conn(mut s: Serve, t: u64) needs { std.sys.Host, bleet.sys.C, m
     let i = (t & 0x7fff_ffff) - 256
     if i >= s.conns.len() || (s.conns[i].gen & 0xff_ffff) != t >> 32 || s.conns[i].w.fd < 0 { return }
     let got: Vec<bleet.wire.Message> = []
+    let before = s.conns[i].w.buffered()
     if s.is_held(i) { s.conns[i].w.flush(s.now) } else {
         // A cloud machine has a list of its own.
         match s.conns[i].role {
@@ -500,6 +501,13 @@ priv fn Serve.on_conn(mut s: Serve, t: u64) needs { std.sys.Host, bleet.sys.C, m
     }
     // Also when the other side has hung up: its last word may be to stop a job.
     for m in got { s.hear(i, m) }
+    // A folder message can take longer than FETCH_MS. Count new payload bytes
+    // on this job's connection, never a ping or time spent holding a read.
+    if s.conns[i].role == .Called && (!got.is_empty() || s.conns[i].w.buffered() > before)
+        && s.conns[i].w.partial_kind() is .Some(kind) && is_folder(kind)
+        && s.find(s.conns[i].job) is .Some(j) && s.jobs[j].stage == .Sending {
+        s.jobs[j].moved = s.now
+    }
 }
 
 /// Whether what comes in here has to wait, because its other half cannot pass it on fast enough.

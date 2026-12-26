@@ -107,7 +107,7 @@ pub fn safe(path: [u8]) -> bool {
     while from <= path.len {
         let to: u64 = std.bytes.find_byte(path, from, path.len, '/')
         let part: [u8] = path[from..to]
-        if std.bytes.eq(part, b"..") || std.bytes.eq(part, b".git") { return false }
+        if part.len == 0 || std.bytes.eq(part, b".") || std.bytes.eq(part, b"..") || std.bytes.eq(part, b".git") { return false }
         from = to + 1
     }
     true

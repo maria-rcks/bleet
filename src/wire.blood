@@ -86,6 +86,13 @@ pub fn Wire.is_dead(w: Wire) -> bool { w.phase == .Dead }
 /// Bytes that wait for the network.
 pub fn Wire.waiting(w: Wire) -> u64 { w.tx.len() - w.tx_at }
 
+/// Bytes of the next message left after splitting, excluding TLS framing.
+pub fn Wire.buffered(w: Wire) -> u64 { w.rx.len() - w.rx_at }
+
+pub fn Wire.partial_kind(w: Wire) -> Option<u8> {
+    if w.buffered() >= HEAD { .Some(w.rx.view_of()[w.rx_at + HEAD - 1]) } else { .None }
+}
+
 /// What to watch the socket for. With `hold`, what arrives stays in the network for now.
 pub fn Wire.interest(w: Wire, hold: bool) -> std.sys.Interest {
     let i = if hold && w.phase == .Open { std.sys.Interest.empty() } else { std.sys.Interest.of(.Readable) }
