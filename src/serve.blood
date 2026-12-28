@@ -668,7 +668,7 @@ fn Serve.measure(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native,
     s.measure_jobs(ms)
     s.measure_boats()
     s.measure_health()
-    s.measure_threads()
+    s.state.threads = measure_threads(mut s.read_pid, mut s.read_at, s.now, s.state.wall_s, m.t3, "${s.cfg.dir}/threads.json", s.self_path)
     s.measure_runs()
     s.measure_accounts()
     s.measure_fills()
@@ -702,20 +702,61 @@ priv fn Serve.has_t3(s: Serve) -> bool needs { std.sys.Env, bleet.sys.C } {
 }
 
 /// The same for T3's threads, twice a minute.
-priv fn Serve.measure_threads(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
-    let file = "${s.cfg.dir}/threads.json"
-    if !s.has_t3() && s.read_pid == 0 { s.state.threads = bleet.threads.Threads {}; return }
-    if s.read_pid > 0 { let status: i32 = 0; if bleet.sys.C.waitpid(s.read_pid, mut status, 1) != 0 { s.read_pid = 0 } }
-    if s.read_pid == 0 && (s.read_at == 0 || s.now - s.read_at > THREADS_MS) {
-        s.read_at = s.now
-        let m = s.mine()
-        let cmd = std.sys.command(s.self_path)
+priv fn measure_threads(mut pid: i32, mut read_at: u64, now: u64, wall_s: i64, source: str, file: str, exe: str) -> bleet.threads.Threads needs { std.sys.Host, bleet.sys.C } {
+    let db = if source.is_empty() { "${bleet.config.home()}/.t3/userdata/statev2.sqlite" } else { source.clone() }
+    if pid > 0 { let status: i32 = 0; if bleet.sys.C.waitpid(pid, mut status, 1) != 0 { pid = 0 } }
+    // A late reader still needs collecting, but its snapshot is no longer current without the source.
+    if bleet.sys.look(db) is .None { return bleet.threads.Threads {} }
+    if pid == 0 && (read_at == 0 || now - read_at > THREADS_MS) {
+        read_at = now
+        let cmd = std.sys.command(exe)
         std.sys.arg(mut cmd, "__threads")
-        std.sys.arg(mut cmd, if m.t3.is_empty() { "${bleet.config.home()}/.t3/userdata/statev2.sqlite" } else { m.t3 })
+        std.sys.arg(mut cmd, db)
         std.sys.arg(mut cmd, file)
-        s.read_pid = start_alone(cmd)
+        pid = start_alone(cmd)
     }
-    s.state.threads = bleet.threads.last(file, s.wall / 1_000_000_000)
+    bleet.threads.last(file, wall_s)
+}
+
+test "a missing thread source clears the view while a late reader finishes" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host, bleet.sys.C, std.sys.ProcSys } {
+        let t = std.r#test.TempDir.with_prefix("bleet")?
+        defer std.r#test.TempDir.close(move t)?
+        let db = t.join("source")?
+        let file = t.join("threads.json")?
+        std.sys.write_text(db, "")?
+        std.sys.write_text(file, "{\"state\":\"known\",\"at_s\":100,\"all\":[{\"id\":\"sample\",\"queued\":7}]}")?
+        let at: u64 = 100
+        let due = at + THREADS_MS + 1
+        let pid: i32 = 0
+        let before = measure_threads(mut pid, mut at, due - 1, 130, db, file, "/bin/false")
+        assert pid == 0 && before.state == "known" && before.all[0].queued == 7
+        let .Some(child) = bleet.sys.start_talking(["/bin/cat"]) else { assert false; return }
+        pid = child.0
+        std.sys.Fs.remove(db)?
+        let pending = measure_threads(mut pid, mut at, due, 130, db, file, "/bin/false")
+        let held = pid == child.0
+        let _ = bleet.sys.C.close(child.1)
+        let _ = bleet.sys.C.close(child.2)
+        let after = bleet.threads.Threads {}
+        for _ in 0..1000 {
+            after = measure_threads(mut pid, mut at, due, 130, db, file, "/bin/false")
+            if pid != child.0 { break }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        let status: i32 = 0
+        if pid > 0 { let _ = bleet.sys.C.waitpid(pid, mut status, 0) }
+        assert held && pending.state == "absent" && pending.all.is_empty()
+        assert pid == 0 && at == 100 && after.state == "absent" && after.all.is_empty()
+        assert bleet.sys.C.waitpid(child.0, mut status, 1) < 0
+        std.sys.write_text(db, "")?
+        let _ = measure_threads(mut pid, mut at, due, 130, db, file, "/bin/false")
+        assert pid > 0 && at == due
+        assert bleet.sys.C.waitpid(pid, mut status, 0) == pid
+        let _ = measure_threads(mut pid, mut at, due + 1, 130, db, file, "/bin/false")
+        assert pid == 0 && at == due
+    }
 }
 
 /// The runs of the last day. They are not part of the state that goes round every two seconds.
