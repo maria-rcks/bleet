@@ -189,16 +189,20 @@ priv fn Serve.rest(mut s: Serve, j: u64, h: u64) needs { std.sys.Host, bleet.sys
     s.conns[h].w.send(bleet.talk.REST, "")
 }
 
-/// Only the name before the first '=' has to be a shell identifier.
+/// Accept shell identifiers and the names older workers passed through.
 priv fn is_assignment(e: str) -> bool {
-    if e.contains("\0") { return false }
+    let end = std.bytes.find_byte(e, 0, e.len(), '=')
+    if end == 0 || end == e.len() || e.contains("\0") { return false }
+    let name = e[0..end].clone()
     let first = true
-    for b in std.bytes.of_str(e) {
-        if b == '=' { return !first }
-        if !(b == '_' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || !first && b >= '0' && b <= '9') { return false }
+    for b in std.bytes.of_str(name) {
+        if !(b == '_' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || !first && b >= '0' && b <= '9') {
+            // The old machine-name check allowed leading digits and internal dashes.
+            return bleet.config.is_name(name.replace("_", "-"))
+        }
         first = false
     }
-    false
+    true
 }
 
 /// The command and environment passed to the job's helper.
@@ -208,16 +212,22 @@ priv fn job_start(spec: bleet.keeper.Spec) -> bleet.hands.Start {
     bleet.hands.Start { cwd: spec.cwd.clone(), stdin: spec.stdin, argv: spec.argv.clone(), env }
 }
 
-test "portable environment names reach the helper without machine name limits" {
+test "portable and legacy environment names reach the helper" {
     let spec = bleet.keeper.Spec {
         id: "123456789a", from: "caller", argv: ["noop"], cwd: "", group: "", cores: 1, memory_mb: 1,
         what: "", line: "", place: "", work: "", boot: "", user: "",
-        env: ["_LOCAL=one", "BUILD_SETTING_WITH_MORE_THAN_THIRTY_TWO_CHARS=two=parts", "mixed_9="],
+        env: [
+            "_LOCAL=one", "BUILD_SETTING_WITH_MORE_THAN_THIRTY_TWO_CHARS=two=parts", "mixed_9=",
+            "9FIRST=x", "A-B=x", "A_B-C=x", "A-123456789012345678901234567890=x",
+        ],
     }
     let got = bleet.json.decode<bleet.hands.Start>(bleet.json.encode(job_start(spec)))?
-    assert got.env.len() == 4 && got.env[0] == "BLEET_JOB=${spec.id}"
+    assert got.env.len() == spec.env.len() + 1 && got.env[0] == "BLEET_JOB=${spec.id}"
     for e in spec.env { assert got.env.contains(e) }
-    spec.env = ["=bad", "NO_EQUALS", "9FIRST=x", "A-B=x", "BAD NAME=x", "A\0B=x", "A=x\0y"]
+    spec.env = [
+        "=bad", "NO_EQUALS", "BAD NAME=x", "A\0B=x", "A=x\0y", "A.B=x", "-BAD=x", "_A-B=x",
+        "A-1234567890123456789012345678901=x", "912345678901234567890123456789012=x",
+    ]
     let invalid = job_start(spec)
     assert invalid.env.len() == 1 && invalid.env[0] == "BLEET_JOB=${spec.id}"
 }

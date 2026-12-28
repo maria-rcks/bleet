@@ -17,7 +17,7 @@ A caller from before 4b25ae2 could hear "0 files came back" and lose its results
 
 An interrupted run used to suggest `bleet back <id>` even when it could not save the note that command needs. An empty `XDG_CACHE_HOME` now uses `~/.cache`. If either part of the note cannot be written, the run still tries to bring the results home. Unless you used `--quiet`, it warns you to keep it open. The test is in `src/run.blood`.
 
-`--env` used to drop names starting with `_` or longer than 32 characters. The worker now accepts names starting with an ASCII letter or `_`, followed by ASCII letters, digits or `_`. The test in `src/jobs.blood` checks what reaches the helper.
+`--env` accepts names starting with an ASCII letter or `_`, followed by ASCII letters, digits or `_`, without the old 32-byte limit. The worker also keeps the older rule for names like `9FIRST` and `A_B-C`. These can have up to 32 ASCII letters, digits, underscores or dashes and must start with a letter or digit. The test in `src/jobs.blood` checks what reaches the helper.
 
 Somebody else went through dfa4894 and made twenty faults happen on machines of their own. What each was, and what is done about it:
 
