@@ -91,12 +91,13 @@ fn take(mut d: Day, text: str, now_ms: i64) -> bool {
         d.top = std.num.max(d.top, r.n)
         let id = short(r.id)
         told.insert(id.clone())
-        if r.status == "queued" { d.queued += 1; if is_plain(r.id) { d.open.push(r.id.clone()) }; continue }
+        let queued = r.status == "queued"
+        if queued { d.queued += 1 }
         let live = is_open(r.status)
-        if live && is_plain(r.id) { d.open.push(r.id.clone()) }
+        if (queued || live) && is_plain(r.id) { d.open.push(r.id.clone()) }
         let known = at.get_cloned(id)
-        // A final row can omit the start. A cancellation alone does not prove the run began.
-        let a = if r.a is .Some(start) { start }
+        // A queued retry has no new start. Keep tracking its id and close the previous attempt.
+        let a = if !queued && r.a is .Some(start) { start }
             else if !live && known is .Some(i) { d.all[i].from }
             else { continue }
         let run = Run {
@@ -104,8 +105,8 @@ fn take(mut d: Day, text: str, now_ms: i64) -> bool {
             from: std.num.min(a, now_ms), to: if live { 0 } else { std.num.max(r.b ?? a, a) }, ok: live || r.status == "completed",
         }
         if known is .Some(i) {
-            // Without either timestamp, close a live run as missing and keep any recorded end.
-            if r.a is .None && r.b is .None {
+            // Without a new interval, close a live run as missing and keep any recorded end.
+            if queued || (r.a is .None && r.b is .None) {
                 let old = d.all[i]
                 run.to = if old.to == 0 { now_ms } else { old.to }
                 run.ok = old.to != 0 && old.ok
@@ -244,6 +245,24 @@ test "a day is read once, and then only what is new or still open" {
     assert take(mut d, ROWS, 2_000_000)
     assert d.top == 8 && d.queued == 1 && d.open == ["run:1", "run:3"] && d.all.len() == 2
     assert d.all[0].to == 0 && d.all[0].project == "shop" && d.all[1].to == 900000 && !bleet.json.encode(d.all).contains("example")
+    // A retry keeps the same id and row number, even while it waits for a new start.
+    let retry = d.clone()
+    let queued = "[{\"n\":5,\"id\":\"run:1\",\"thread\":\"t9\",\"status\":\"queued\",\"project\":\"\",\"model\":null}]"
+    assert take(mut retry, queued, 2_100_000)
+    assert retry.queued == 1 && retry.open == ["run:1"] && retry.all.len() == 2
+    assert retry.all[0].to == 2_100_000 && !retry.all[0].ok && retry.all[0].from == 1_000_000
+    assert retry.all[0].thread == short("t9") && retry.all[0].project.is_empty() && retry.all[0].model.is_empty()
+    let again = bleet.json.decode<Day>(bleet.json.encode(retry))?
+    assert take(mut again, queued, 2_200_000) && again.queued == 1 && again.all[0].to == 2_100_000
+    let cancelled = again.clone()
+    assert take(mut cancelled, "[{\"n\":5,\"id\":\"run:1\",\"thread\":\"t9\",\"status\":\"cancelled\"}]", 2_300_000)
+    assert cancelled.queued == 0 && cancelled.open.is_empty() && cancelled.all[0].to == 2_100_000 && !cancelled.all[0].ok
+    assert take(mut retry, "", 2_300_000) && retry.queued == 0 && retry.open.is_empty() && retry.all[0].to == 2_100_000
+    assert take(mut again, "[{\"n\":5,\"id\":\"run:1\",\"thread\":\"t9\",\"status\":\"running\",\"a\":2300000}]", 2_400_000)
+    assert again.queued == 0 && again.open == ["run:1"] && again.all.len() == 2
+    assert again.all[0].from == 2_300_000 && again.all[0].to == 0 && again.all[0].ok
+    assert take(mut again, "[{\"n\":5,\"id\":\"run:1\",\"thread\":\"t9\",\"status\":\"completed\",\"b\":2500000}]", 2_600_000)
+    assert again.open.is_empty() && again.all[0].to == 2_500_000 && again.all[0].ok
     // A later payload may omit the start that was saved while the run was active.
     let cached = bleet.json.decode<Day>(bleet.json.encode(d))?
     assert take(mut cached, "[{\"n\":5,\"id\":\"run:1\",\"thread\":\"t1\",\"status\":\"waiting\"}]", 2_000_001)
