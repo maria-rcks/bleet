@@ -8,7 +8,7 @@ Found at f4567d5 on December 24, and not repaired yet:
 
 - **Files that need more than about 20 seconds to send do not arrive.** 100 MB at 3 MB/s are enough. bleet tries again from the beginning, up to five times, and then ends with 125 and "no machine could take the job". It says so and nothing runs, but on a slow line a large folder can't be sent for the first time. Results and output that come home are not affected.
 - **`--env` leaves out some names without a word:** those with more than 32 characters and those that start with `_`.
-- **`--with ./.env` still leaves the file out.** In a subfolder, `--with .env` sends the `.env` of the top folder. For folders, `--with dist/` and `--with ./dist` now work like `--with dist`.
+- **`--with` still counts paths from the top of the checkout.** In a subfolder, both `--with .env` and `--with ./.env` send the top folder's `.env`. To select a file in `sub`, use `--with sub/ignored.txt`.
 - **A cloud machine can be left running.** If `boat new` fails after it made the machine, and `boat list` fails too, bleet calls the machine gone. It runs on until its hour ends.
 - **A login script that prints something** costs each job the first variable of its environment.
 - **The cost of cloud machines can be old or 0** when `boat billing` fails, and still have a fresh time.

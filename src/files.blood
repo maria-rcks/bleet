@@ -156,6 +156,7 @@ pub fn list_as(root: str, with: Vec<str>, mut memory: Memory, read: bool) -> Lis
     let asked = all.len()
     let found: Vec<(str, std.sys.Stat)> = []
     let plain = Plain { seen: Map.new() }
+    let named_files: Set<str> = Set.new()
     for w in with {
         let name = w.trim()
         // Strip a trailing slash before lstat so a link to a folder stays a link.
@@ -166,7 +167,7 @@ pub fn list_as(root: str, with: Vec<str>, mut memory: Memory, read: bool) -> Lis
             for p in walked("$root/$rel", true) { all.push("$rel/$p") }
         } else {
             if name.ends_with("/") || name.ends_with("/.") { fail bleet.sys.Trouble { why: "--with $name is not a folder" } }
-            all.push(name.clone())
+            if named_files.insert(rel.clone()) { all.push(rel) }
         }
     }
     // Behind a link lies something else, so what was seen there does not count. That is asked below.
@@ -180,7 +181,7 @@ pub fn list_as(root: str, with: Vec<str>, mut memory: Memory, read: bool) -> Lis
         // Results of another job that are just coming home.
         if path.starts_with(".bleet-") { continue }
         if !named && (if known { ahead[i].secret } else { is_secret(path) }) {
-            if bleet.sys.look("$root/$path") is .Some(_) && !with.contains(path) { out.secrets.push(path.clone()) }
+            if !named_files.contains(path) && bleet.sys.look("$root/$path") is .Some(_) { out.secrets.push(path.clone()) }
             continue
         }
         if !seen.insert(path.clone()) { continue }
@@ -1017,15 +1018,19 @@ test "a list survives its trip, and no cut or changed one stops the reader" {
     }
 }
 
-test "with names the same ignored folder with a leading dot or trailing slash" {
+test "with names the same ignored files and folders with a leading dot or extra slashes" {
     provide { std.sys.Host, bleet.sys.C, std.tasks.Tasks = std.tasks.PoolTasks } {
         let t = std.r#test.TempDir.with_prefix("bleet")?
         defer std.r#test.TempDir.close(move t)?
         let root = t.join("project")?
         std.sys.Fs.make_dir_all("$root/dist/sub")?
-        std.sys.write_text("$root/.gitignore", "dist/\nother.txt\n")?
+        std.sys.write_text("$root/.gitignore", "dist/\nother.txt\nignored.txt\nlink\n")?
         std.sys.write_text("$root/dist/sub/out.txt", "made")?
         std.sys.write_text("$root/other.txt", "ignored")?
+        std.sys.Fs.make_dir_all("$root/sub")?
+        std.sys.write_text("$root/ignored.txt", "top")?
+        std.sys.write_text("$root/sub/ignored.txt", "nested")?
+        std.sys.write_text("$root/.env", "dummy")?
         let memory = Memory.new()
         let before = list(root, [], mut memory)?
         assert before.items.len() == 1 && before.items[0].path == ".gitignore"
@@ -1034,14 +1039,21 @@ test "with names the same ignored folder with a leading dot or trailing slash" {
                 let got = list_as(root, [name.clone()], mut memory, read)?
                 assert got.odd == 0 && got.items.len() == 2 && got.items.any({ it => it.path == "dist/sub/out.txt" })
             }
+            let files = list_as(root, ["./ignored.txt", "./sub//ignored.txt"], mut memory, read)?
+            assert files.odd == 0 && files.items.len() == 3 && files.secrets == [".env"]
+            assert files.items.any({ it => it.path == "ignored.txt" }) && files.items.any({ it => it.path == "sub/ignored.txt" })
+            let one = list_as(root, ["./sub//ignored.txt", "sub/ignored.txt"], mut memory, read)?
+            assert one.odd == 0 && one.items.len() == 2 && one.items.any({ it => it.path == "sub/ignored.txt" })
         }
+        let explicit = list(root, ["./.env"], mut memory)?
+        assert explicit.secrets.is_empty() && explicit.items.len() == 2 && explicit.items.any({ it => it.path == ".env" })
         let outside = t.join("outside")?
         std.sys.Fs.make_dir_all("$outside/sub")?
         std.sys.write_text("$outside/sub/other.txt", "outside")?
         assert bleet.sys.C.symlink(bleet.sys.cpath(outside), bleet.sys.cpath("$root/link")) == 0
-        let linked = list(root, ["link"], mut memory)?
+        let linked = list(root, ["./link"], mut memory)?
         assert linked.items.len() == 2 && linked.items.any({ it => it.path == "link" && it.kind == .Link })
-        for name in ["./", "../outside/", "/dist/", "./.git/", "./link/", "link/sub/", "other.txt/"] {
+        for name in ["./", "../outside/", "/dist/", "./.git/", "./link/", "link/sub/", "other.txt/", "./sub/../ignored.txt", "./link/sub/other.txt"] {
             assert (try list(root, [name.clone()], mut memory)) is .Err(_)
         }
     }
