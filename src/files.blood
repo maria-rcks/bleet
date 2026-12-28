@@ -157,8 +157,8 @@ pub fn list_as(root: str, with: Vec<str>, mut memory: Memory, read: bool) -> Lis
     let found: Vec<(str, std.sys.Stat)> = []
     let plain = Plain { seen: Map.new() }
     let named_files: Set<str> = Set.new()
-    for w in with {
-        let name = w.trim()
+    // These names come from argv. Spaces at either end belong to the name.
+    for name in with {
         // Strip a trailing slash before lstat so a link to a folder stays a link.
         let rel = plain_path(name) ?? fail bleet.sys.Trouble { why: "--with $name is not a path inside this folder" }
         if rel == "." || !is_reached_plainly(root, rel) { fail bleet.sys.Trouble { why: "--with $name must be inside this folder without going through a link" } }

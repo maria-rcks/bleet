@@ -97,3 +97,29 @@ test "options are read, and mistakes are named" {
     assert o.cores == 4 && o.memory_mb == 8192 && o.back == ["dist"] && o.argv == ["make", "--cores", "9"]
     for bad in ["--cores x -- a", "make", "--cores", "--nope 1 -- a", "--"] { assert (try options(bad.split(" "))) is .Err(_) }
 }
+
+test "with keeps spaces at the edges of file and folder arguments" {
+    provide { std.sys.Host, bleet.sys.C, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("bleet")?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.join("project")?
+        std.sys.Fs.make_dir_all("$root/dist")?
+        std.sys.Fs.make_dir_all("$root/dist ")?
+        std.sys.write_text("$root/.gitignore", "*sample*\ndist*/\n")?
+        std.sys.write_text("$root/sample.txt", "other")?
+        std.sys.write_text("$root/ sample.txt", "selected")?
+        std.sys.write_text("$root/dist/other", "other")?
+        std.sys.write_text("$root/dist /out", "selected")?
+        let o = options(["--with", " sample.txt", "--with=dist ", "--", "noop"])?
+        assert o.with == [" sample.txt", "dist "]
+        let memory = bleet.files.Memory.new()
+        let before = bleet.files.list(root, [], mut memory)?
+        assert before.items.len() == 1 && before.items[0].path == ".gitignore"
+        for read in [true, false] {
+            let got = bleet.files.list_as(root, o.with, mut memory, read)?
+            assert got.odd == 0 && got.items.len() == 3
+            assert got.items.any({ it => it.path == " sample.txt" }) && got.items.any({ it => it.path == "dist /out" })
+        }
+        assert (try bleet.files.list(root, ["sample.txt "], mut memory)) is .Err(_)
+    }
+}
