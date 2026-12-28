@@ -671,6 +671,8 @@ fn Serve.measure(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native,
     s.state.threads = s.reader.measure(s.now, s.state.wall_s, m.t3, "${s.cfg.dir}/threads.json", s.self_path)
     let me = s.me
     s.runs_reader.measure_runs(s.now, s.wall / 1_000_000, m.t3, "${s.cfg.dir}/runs.json", s.self_path, mut s.peers[me].runs, mut s.runs_n)
+    // Quiet peers may have nothing to send for the whole day.
+    for p in mut s.peers { p.runs.expire(s.wall / 1_000_000 + p.clock_off_s * 1000) }
     s.measure_accounts()
     s.measure_fills()
     s.measure_logins()
@@ -867,6 +869,7 @@ priv fn Serve.tell_runs(mut s: Serve, i: u64, p: u64) needs { std.sys.Host, blee
     if s.conns[i].role == .Called && s.peers[p].conn != NONE && s.conns[s.peers[p].conn].w.is_open() { return }
     let told = s.conns[i].runs_told
     if told >= s.runs_n { return }
+    s.peers[s.me].runs.expire(s.wall / 1_000_000)
     let mine = s.peers[s.me].runs
     let news = [r.clone() for r in mine.all if r.n > told]
     s.conns[i].runs_told = s.runs_n

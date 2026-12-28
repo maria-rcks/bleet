@@ -117,10 +117,25 @@ pub fn ask(db: str, path: str) -> u8 needs { std.sys.Host, bleet.sys.C } {
 pub fn load(path: str) -> Day needs { std.sys.Fs } { bleet.json.decode<Day>(bleet.sys.text(path)) catch { _ => Day {} } }
 
 /// One machine's runs, as they are held by an agent.
-pub struct Held { pub state: str, pub queued: u64, pub all: Vec<Run>, at: u64 = 0, pub cleared: u64 = 0 }
+pub struct Held {
+    pub state: str, pub queued: u64, pub all: Vec<Run>, at: u64 = 0, pub cleared: u64 = 0,
+    first_end: i64 = std.i64.MIN,
+}
 
 /// Whether its state or its queue changed after `n`.
 pub fn Held.fresh(h: Held, n: u64) -> bool { h.at > n }
+
+/// Age out finished runs on their machine's clock. Every reader does this without needing news.
+pub fn Held.expire(mut h: Held, now_ms: i64) {
+    let cutoff = now_ms - DAY_MS
+    if h.first_end > cutoff { return }
+    let first = std.i64.MAX
+    h.all.retain({ r =>
+        if r.to > cutoff && r.to != 0 { first = std.num.min(first, r.to) }
+        r.to == 0 || r.to > cutoff
+    })
+    h.first_end = first
+}
 
 /// Takes in a whole reading or a piece of news. `n` counts on for each run that is new or changed.
 pub fn Held.merge(mut h: Held, state: str, queued: u64, runs: Vec<Run>, now_ms: i64, mut n: u64) {
@@ -133,12 +148,15 @@ pub fn Held.merge(mut h: Held, state: str, queued: u64, runs: Vec<Run>, now_ms: 
         return
     }
     if h.state != state || h.queued != queued { h.state = state.clone(); h.queued = queued; n += 1; h.at = n }
+    h.expire(now_ms)
     if runs.is_empty() { return }
     let at: Map<str, u64> = Map.new()
     for i in 0..h.all.len() { at.insert(h.all[i].id.clone(), i) }
     let news = false
     for r in runs {
         let known = at.get_cloned(r.id)
+        let expired = r.to != 0 && r.to <= now_ms - DAY_MS
+        if expired && known is .None { continue }
         if known is .Some(i) {
             // Compare the whole run except for the change number, which belongs to its sender.
             let old = h.all[i]
@@ -146,6 +164,9 @@ pub fn Held.merge(mut h: Held, state: str, queued: u64, runs: Vec<Run>, now_ms: 
         }
         n += 1
         news = true
+        // A late end can retire a run that the page still knows as live.
+        if expired { h.cleared = n }
+        if r.to != 0 { h.first_end = std.num.min(h.first_end, r.to) }
         let mine = Run { n, ..r.clone() }
         if known is .Some(i) { h.all[i] = mine } else { at.insert(r.id.clone(), h.all.len()); h.all.push(mine) }
     }
@@ -192,6 +213,30 @@ test "only what changed gets a new number" {
     assert n == 105 && h.fresh(104) && h.all.is_empty() && h.queued == 0
     h.merge("absent", 0, [], 2_000_003, mut n)
     assert n == 105
+}
+
+test "quiet days expire finished runs without announcing new ones" {
+    let active = Run { id: short("active"), thread: short("a"), from: 1 }
+    let done = Run { id: short("done"), thread: short("b"), from: 2, to: 100 }
+    for empty in [true, false] {
+        let h = Held { state: "known", queued: 1, all: [] }
+        let n: u64 = 0
+        let rows: Vec<Run> = [done.clone(), active.clone()]
+        h.merge("known", 1, rows, 101, mut n)
+        h.merge("known", 1, [], DAY_MS + 99, mut n)
+        assert h.all.len() == 2 && n == 2
+        h.merge("known", 1, if empty { [] } else { rows.clone() }, DAY_MS + 100, mut n)
+        assert h.all.len() == 1 && h.all[0].id == active.id && h.all[0].n == 2
+        h.merge("known", 1, rows, DAY_MS + 101, mut n)
+        assert n == 2 && !h.fresh(2) && h.cleared == 0 && h.all.len() == 1
+        h.merge("known", 2, [], DAY_MS + 102, mut n)
+        assert n == 3 && h.fresh(2) && h.queued == 2 && h.all[0].n == 2
+        let late = Run { to: 100, ..active.clone() }
+        h.merge("known", 2, [late.clone(), late.clone()], DAY_MS + 103, mut n)
+        assert h.all.is_empty() && h.cleared == 4 && n == 4
+        h.merge("known", 2, [late], DAY_MS + 104, mut n)
+        assert n == 4 && h.all.is_empty()
+    }
 }
 
 test "metadata changes advance a run once and a peer's number never does" {

@@ -245,6 +245,7 @@ pub fn answer(mut s: bleet.serve.Serve, web: bleet.web.Web, q: bleet.web.Query) 
         return refuse(404, "That job is gone.")
     }
     if q.path == "/api/runs" {
+        for p in mut s.peers { p.runs.expire(s.wall / 1_000_000 + p.clock_off_s * 1000) }
         // A number from before our own start is from another count.
         let since = std.num.parse_u64(q.param("since")) ?? 0
         return json(200, runs(s.peers, if since > s.runs_n { 0 } else { since }, s.runs_n))
@@ -310,6 +311,19 @@ test "nothing personal passes, whatever a machine says" {
     assert runs(one, 10, n) == "{\"n\":11,\"runs\":[[1,\"0123456789\",\"fedcba9876\",\"\",\"\",3000,0,1]]}"
     one[1].runs.merge("known", 0, [edit], 8000, mut n)
     assert runs(one, 11, n) == "{\"n\":11,\"runs\":[]}"
+    let finished = bleet.runs.Run { id: "0000000001", from: 3000, to: 4000, ..run.clone() }
+    one[1].runs.merge("known", 0, [finished], 5000, mut n)
+    assert runs(one, 0, n).contains("0000000001")
+    one[1].runs.merge("known", 0, [], bleet.runs.DAY_MS + 4000, mut n)
+    let current = runs(one, 0, n)
+    assert !current.contains("0000000001") && current.contains("0123456789")
+    let later = bleet.runs.Run { id: "0000000002", from: 3000, to: 6000, ..run.clone() }
+    one[1].runs.merge("known", 0, [later], bleet.runs.DAY_MS + 4000, mut n)
+    assert runs(one, 0, n).contains("0000000002")
+    let wall = bleet.runs.DAY_MS + 4000
+    for p in mut one { p.runs.expire(wall + p.clock_off_s * 1000) }
+    let quiet = runs(one, 0, n)
+    assert !quiet.contains("0000000002") && quiet.contains("0123456789")
 }
 
 test "a page token opens until it expires, and only for its key" {
