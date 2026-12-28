@@ -245,20 +245,72 @@ priv fn Serve.dial_boat(mut s: Serve, b: u64) -> Option<bleet.wire.Wire> needs {
     .Some(w)
 }
 
+priv fn bill_due(mut pid: i32, billed: u64, now: u64) -> bool needs { std.sys.ProcSys } {
+    if pid > 0 {
+        let status = std.sys.SpawnStatus { value: 0 }
+        // An interrupted poll leaves the child ours. ECHILD means it was already collected.
+        let ended = std.sys.ProcSys.wait(pid, mut status, std.sys.WNOHANG) catch {
+            std.os.Errno { code } => if code == std.os.ECHILD { pid } else { 0 }
+        }
+        if ended != pid { return false }
+        pid = 0
+    }
+    billed == 0 || now - billed > BILL_MS
+}
+
+test "a slow bill is reaped before a retry even after its interval" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host, bleet.sys.C, std.sys.ProcSys } {
+        let billed: u64 = 100
+        let due = billed + BILL_MS + 1
+        let pid: i32 = 0
+        assert bill_due(mut pid, 0, billed)
+        // The child stays on its input until we close our end. Only the timer advances.
+        let .Some(child) = bleet.sys.start_talking(["/bin/cat"]) else { assert false; return }
+        pid = child.0
+        let overlap = bill_due(mut pid, billed, due)
+        let _ = bleet.sys.C.close(child.1)
+        let _ = bleet.sys.C.close(child.2)
+        let status: i32 = 0
+        if overlap { let _ = bleet.sys.C.waitpid(child.0, mut status, 0) }
+        assert !overlap && pid == child.0
+        for _ in 0..1000 {
+            if bill_due(mut pid, billed, due) { break }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        assert pid == 0 && bleet.sys.C.waitpid(child.0, mut status, 1) < 0
+        // An already collected child and a failed launch both leave the timer in charge.
+        pid = child.0
+        assert bill_due(mut pid, billed, due) && pid == 0
+        pid = start_alone(std.sys.command("/dev/null/no-such-program"))
+        assert pid == 0 && !bill_due(mut pid, billed, billed + BILL_MS)
+        assert bill_due(mut pid, billed, due)
+        pid = start_alone(std.sys.command("/bin/false"))
+        assert pid > 0
+        for _ in 0..1000 {
+            assert !bill_due(mut pid, billed, billed + 1)
+            if pid == 0 { break }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        assert pid == 0 && bill_due(mut pid, billed, due)
+    }
+}
+
 /// Looks after all cloud machines, every two seconds.
 fn Serve.measure_boats(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
     let idle_ms: u64 = if s.mine().boat is .Some(c) { c.idle_min * 60_000 } else { 0 }
     for b in 0..s.vessels.len() { if !s.vessels[b].gone { s.measure_boat(b, idle_ms) } }
+    // Collect the last child even if this machine stopped using cloud machines.
+    let due = bill_due(mut s.bill_pid, s.billed, s.now)
     if s.mine().boat is .None && !s.vessels.any({ v => !v.gone }) { s.state.boats = []; s.state.boat_known = false; return }
     let file = "${s.cfg.dir}/bill.json"
-    if s.billed == 0 || s.now - s.billed > BILL_MS {
+    if due {
         s.billed = s.now
         let cmd = std.sys.command(s.self_path)
         std.sys.arg(mut cmd, "__bill")
         std.sys.arg(mut cmd, file)
         s.bill_pid = start_alone(cmd)
     }
-    if s.bill_pid > 0 { let status: i32 = 0; if bleet.sys.C.waitpid(s.bill_pid, mut status, 1) != 0 { s.bill_pid = 0 } }
     let bill = bleet.json.decode<bleet.boat.Bill>(bleet.sys.text(file)) catch { _ => bleet.boat.Bill {} }
     let wall = s.wall / 1_000_000_000
     s.state.boat_known = bill.at_s > 0 && wall - bill.at_s < 600
