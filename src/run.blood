@@ -615,9 +615,11 @@ priv fn Run.follow(mut r: Run, move w: bleet.wire.Wire, i: u64, id: str, signals
             // Whatever it says about the job, it has it.
             if m.kind == bleet.talk.LOG || m.kind == bleet.talk.INPUT_AT { r.unsure = false }
             if m.kind == bleet.talk.LOG {
+                let part = v.take(m.body)
                 // Something is missing before this piece: ask from there again.
-                if v.is_ahead(m.body) { w.send_json(bleet.talk.ATTACH, bleet.talk.Attach { id: id.clone(), at: v.at }); break }
-                if !v.take(m.body) {
+                if part is .Gap { w.send_json(bleet.talk.ATTACH, bleet.talk.Attach { id: id.clone(), at: v.at }); break }
+                if part is .Invalid { w.close(); v.drop(); fail bleet.sys.Trouble { why: "$name sent output without a log offset" } }
+                if part is .Closed {
                     if v.spool >= 0 {
                         last_word(mut w, r.cfg, bleet.talk.STOP, id, 9)
                         fail bleet.sys.Trouble { why: "there is no room here for the output that --again keeps, so the job was stopped" }
@@ -876,20 +878,19 @@ pub fn View.release(mut v: View) -> bool needs { bleet.sys.C } {
     ok && rest.is_empty() && v.held.is_empty()
 }
 
-pub fn View.is_ahead(v: View, body: [u8]) -> bool {
-    let r = std.bytes.Reader.new(body)
-    (r.u64_le() ?? 0) > v.at
-}
+pub enum LogPiece { Taken, Gap, Invalid, Closed }
 
-/// Takes a piece of the log. False when our output is closed.
-pub fn View.take(mut v: View, body: [u8]) -> bool needs { bleet.sys.C } {
+/// A gap leaves the offset and any unfinished record intact for a new ATTACH.
+pub fn View.take(mut v: View, body: [u8]) -> LogPiece needs { bleet.sys.C } {
     let r = std.bytes.Reader.new(body)
-    let from = r.u64_le() ?? return true
+    let from = r.u64_le() ?? return .Invalid
+    if from > v.at { return .Gap }
     // After a reconnection the machine may repeat what we have.
-    if from != v.at { return true }
-    v.held.push_bytes(body[8..body.len])
-    v.at += body.len - 8
-    print_records(mut v.held, v.spool)
+    let skip = v.at - from
+    if skip >= body.len - 8 { return .Taken }
+    v.held.push_bytes(body[8 + skip..body.len])
+    v.at += body.len - 8 - skip
+    if print_records(mut v.held, v.spool) { .Taken } else { .Closed }
 }
 
 /// Writes out every whole record, to where it belongs or as it is into `spool`.
@@ -1181,15 +1182,22 @@ priv fn piece(from: u64) -> std.bytes.Bytes {
 }
 
 test "a repeated piece of the log is dropped, and a missing one is noticed" {
-    let v = View.new(1)
-    assert !v.is_ahead(piece(0)) && !v.is_ahead(piece(1)) && v.is_ahead(piece(2)) && !v.is_ahead("")
     provide { std.sys.Host, bleet.sys.C } {
         let record = piece(0)
         record.push_u32_le(3)
         record.push_str("ok\n")
+        let later = piece(16)
+        later.push_u32_le(3)
+        later.push_str("ok\n")
+        let v = View.new(0)
+        assert v.take("") is .Invalid && v.take(record.view_of()[0..7]) is .Invalid
+        assert v.take(later) is .Gap && v.at == 0 && v.held.is_empty()
+        assert v.take(record) is .Taken && v.at == 8 && v.held.is_empty()
+        assert v.take(later) is .Gap && v.at == 8 && v.held.is_empty()
+        assert v.take(record) is .Taken && v.at == 8
         // Keep the real spool open but force fstat to fail during release.
         let spooled = View.new(0)
-        assert spooled.hold() && spooled.take(record)
+        assert spooled.hold() && spooled.take(record) is .Taken
         assert spooled.at == 8 && spooled.held.is_empty() && bleet.sys.size_of(spooled.spool) == 8
         let real = spooled.spool
         defer { let _ = bleet.sys.C.close(real) }
@@ -1205,14 +1213,15 @@ test "a repeated piece of the log is dropped, and a missing one is noticed" {
             assert empty.release()
             let cut = View.new(0)
             if again { assert cut.hold() }
-            assert cut.take(record.view_of()[0..15]) && cut.at == 7
+            assert cut.take(record.view_of()[0..15]) is .Taken && cut.at == 7
             assert !cut.release() && cut.spool == -1
             // A split record can still finish after a reconnect and a repeated piece.
             let split = View.new(0)
             if again { assert split.hold() }
-            assert split.take(record.view_of()[0..15]) && split.at == 7
-            assert split.take(record.view_of()[0..15]) && split.at == 7
-            assert split.take(tail) && split.at == 8 && split.release()
+            assert split.take(record.view_of()[0..15]) is .Taken && split.at == 7
+            assert split.take(later) is .Gap && split.at == 7
+            assert split.take(record.view_of()[0..15]) is .Taken && split.at == 7
+            assert split.take(tail) is .Taken && split.at == 8 && split.release()
         }
     }
 }

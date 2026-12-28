@@ -112,10 +112,17 @@ pub fn logs(id: str) -> u8 needs { std.sys.Host, bleet.sys.C, mutual.Native } fa
         let got: Vec<bleet.wire.Message> = []
         w.pump(now(), cfg, mut got)
         for m in got {
-            if m.kind == bleet.talk.LOG && !v.take(m.body) { w.close(); return 0 }
+            if m.kind == bleet.talk.LOG {
+                match v.take(m.body) {
+                    .Taken => {},
+                    .Closed => { w.close(); return 0 },
+                    .Gap | .Invalid => { w.close(); fail bleet.sys.Trouble { why: "$id: the job's output is incomplete at byte ${v.at}" } },
+                }
+            }
             if m.kind == bleet.talk.END {
                 w.close()
-                if (try bleet.json.decode_bytes<bleet.talk.End>(m.body)) is .Ok(e) && e.lost && !e.why.is_empty() { fail bleet.sys.Trouble { why: "$id: ${e.why}" } }
+                let .Ok(e) = try bleet.json.decode_bytes<bleet.talk.End>(m.body) else { fail bleet.sys.Trouble { why: "$id: invalid job result" } }
+                if e.lost { fail bleet.sys.Trouble { why: "$id: ${if e.why.is_empty() { "the job was lost" } else { e.why }}" } }
                 if !v.release() { fail bleet.sys.Trouble { why: "$id: the job's output is incomplete" } }
                 return 0
             }
