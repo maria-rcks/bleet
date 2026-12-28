@@ -33,7 +33,7 @@ pub const MOST: u64 = 5_000
 const OLD_S: i64 = 300
 
 fn query(top: i64, open: Vec<str>, since: str) -> str {
-    let again = std.text.join(["'$id'" for id in open], ",")
+    let again = std.text.join(["'$id'" for id in open if is_plain(id)], ",")
     """
 select r.rowid as n, r.run_id as id, r.thread_id as thread, p.title as project, json_extract(r.payload_json, '$$.modelSelection.model') as model, r.status as status,
   cast((julianday(json_extract(r.payload_json, '$$.startedAt')) - 2440587.5) * 86400000 as integer) as a, cast((julianday(r.completed_at) - 2440587.5) * 86400000 as integer) as b
@@ -51,7 +51,19 @@ order by r.rowid;
 fn is_open(status: str) -> bool { status == "running" || status == "starting" || status == "preparing" || status == "waiting" }
 
 /// Only what an id is made of goes into a question to the database.
-fn is_plain(id: str) -> bool { !id.is_empty() && id.len() <= 80 && std.bytes.of_str(id).view_of().all({ b => b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '-' || b == '_' || b == ':' }) }
+fn is_plain(id: str) -> bool {
+    if id.is_empty() || id.len() > 256 { return false }
+    let digits: u64 = 0
+    for b in std.bytes.of_str(id) {
+        // Keep percent escapes exactly as T3 wrote them. Never decode them into SQL.
+        if digits > 0 {
+            if std.enc.hex_nibble(b) is .None { return false }
+            digits -= 1
+        } else if b == '%' { digits = 2 }
+        else if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '-' || b == '_' || b == ':') { return false }
+    }
+    digits == 0
+}
 
 pub fn short(id: str) -> str { std.enc.hex_str(std.hash.blake3(id)[0..5]) }
 
@@ -61,7 +73,7 @@ fn take(mut d: Day, text: str, now_ms: i64) -> bool {
     let rows = if text.trim().is_empty() { let none: Vec<Row> = []; none } else { bleet.json.decode<Vec<Row>>(text) catch { _ => return false } }
     let at: Map<str, u64> = Map.new()
     for i in 0..d.all.len() { at.insert(d.all[i].id.clone(), i) }
-    let was = std.mem.replace(mut d.open, [])
+    d.open = []
     let told: Set<str> = Set.new()
     d.queued = 0
     for r in rows {
@@ -79,8 +91,8 @@ fn take(mut d: Day, text: str, now_ms: i64) -> bool {
         }
         if at.get_cloned(id) is .Some(i) { d.all[i] = run } else { at.insert(id, d.all.len()); d.all.push(run) }
     }
-    // One that is not in the table any more is over.
-    for id in was { let s = short(id); if !told.contains(s) && at.get_cloned(s) is .Some(i) && d.all[i].to == 0 { d.all[i].to = now_ms; d.all[i].ok = false } }
+    // The query includes every live row, even when an older day omitted its id from open.
+    for r in mut d.all { if r.to == 0 && !told.contains(r.id) { r.to = now_ms; r.ok = false } }
     d.all = recent(d.all, now_ms)
     true
 }
@@ -194,6 +206,29 @@ test "a day is read once, and then only what is new or still open" {
     assert !take(mut d, "Error: no such column", 1) && !take(mut d, "[{\"x\":1}]", 1)
     assert is_plain("run:0a-B_1") && !is_plain("x') or 1=1 --") && !is_plain("")
     assert query(7, ["run:1", "run:3"], "2026-01-01T00:00:00").contains("in ('run:1','run:3')") && query(0, [], "x").contains("in ()")
+
+    // Neither a completed row with the same rowid nor a deletion is a new or live row.
+    let prefix = "run:thread:mcp%3Alaunch%3A${"0123456789abcdef".repeat(4)}:ordinal:"
+    let done = "${prefix}123"
+    let gone = "${prefix}124"
+    let day = Day {}
+    assert take(mut day, "[{\"n\":10,\"id\":\"$done\",\"thread\":\"sample\",\"status\":\"running\",\"a\":100},{\"n\":11,\"id\":\"$gone\",\"thread\":\"sample\",\"status\":\"waiting\",\"a\":110}]", 150)
+    let saved = bleet.json.decode<Day>(bleet.json.encode(day))?
+    let sql = query(saved.top, saved.open, "2026-01-01T00:00:00")
+    let answer = if sql.contains("'$done'") { "[{\"n\":10,\"id\":\"$done\",\"thread\":\"sample\",\"status\":\"completed\",\"a\":100,\"b\":180}]" } else { "" }
+    assert take(mut saved, answer, 200)
+    assert [saved.all[0].to, saved.all[1].to] == [180, 200]
+    assert saved.all[0].ok && !saved.all[1].ok && saved.open.is_empty() && saved.top == 11
+    assert day.open == [done.clone(), gone.clone()] && sql.contains("run_id in ('$done','$gone')")
+    let old = day.clone()
+    old.open = []
+    assert take(mut old, "", 200) && old.all[1].to == 200 && !old.all[1].ok
+    assert !bleet.json.encode(News { state: "known", queued: 0, runs: saved.all }).contains(prefix)
+    assert is_plain("run:a%3ab") && is_plain("a".repeat(256))
+    for bad in ["%", "run:%3", "run:%xy", "run:'", "run:\n", "run: x", "a".repeat(257)] {
+        assert !is_plain(bad)
+        assert query(11, [done.clone(), bad.clone()], "x").contains("run_id in ('$done')")
+    }
 }
 
 test "only what changed gets a new number" {
