@@ -28,7 +28,7 @@ pub struct News { pub state: str, pub queued: u64, pub runs: Vec<Run> }
 priv struct Row { n: i64, id: str, thread: str, project: Option<str> = .None, model: Option<str> = .None, status: str, a: Option<i64> = .None, b: Option<i64> = .None }
 
 pub const DAY_MS: i64 = 86_400_000
-/// The most that are kept, the newest ones.
+/// Keep active runs first, then the newest history up to this limit.
 pub const MOST: u64 = 5_000
 const OLD_S: i64 = 300
 
@@ -102,7 +102,13 @@ pub fn recent(all: Vec<Run>, now_ms: i64) -> Vec<Run> {
     let out = [r.clone() for r in all if r.to == 0 || r.to > now_ms - DAY_MS]
     if out.len() <= MOST { return out }
     out.sort_by { a, b => a.from.cmp(b.from) }
-    out.slice(out.len() - MOST, out.len())
+    // Drop the oldest finished runs without changing the order of the rest.
+    let excess = out.len() - MOST
+    out.retain({ r =>
+        if excess > 0 && r.to != 0 { excess -= 1; false } else { true }
+    })
+    // Only active runs can still exceed the limit.
+    if excess > 0 { out.slice(excess, out.len()) } else { out }
 }
 
 /// `bleet __runs <database> <file>`: asks once and writes the day down, for the owner alone.
@@ -162,6 +168,15 @@ pub fn Held.merge(mut h: Held, state: str, queued: u64, runs: Vec<Run>, now_ms: 
     if h.state != state || h.queued != queued { h.state = state.clone(); h.queued = queued; n += 1; h.at = n }
     h.expire(now_ms)
     if runs.is_empty() { return }
+    // Only a whole local reading can fill the limit. Peer updates come in smaller pieces.
+    // A long run may finish and fall outside the history in the same reading.
+    if state == "known" && runs.len() == MOST {
+        let present: Set<str> = Set.new()
+        for r in runs { present.insert(r.id.clone()) }
+        let before = h.all.len()
+        h.all.retain({ r => r.to != 0 || present.contains(r.id) })
+        if h.all.len() != before { n += 1; h.cleared = n }
+    }
     let at: Map<str, u64> = Map.new()
     for i in 0..h.all.len() { at.insert(h.all[i].id.clone(), i) }
     let news = false
@@ -272,6 +287,29 @@ test "quiet days expire finished runs without announcing new ones" {
         h.merge("known", 2, [late], DAY_MS + 104, mut n)
         assert n == 4 && h.all.is_empty()
     }
+
+    // A busy day can fill the history while two older runs are still going.
+    let day: Vec<Run> = []
+    for i in 0..MOST { day.push(Run { id: "$i", thread: "t", from: i.to_i64() + 10, to: 10_000 }) }
+    day.push(Run { id: "second", thread: "t", from: 2 })
+    day.push(active.clone())
+    let busy = recent(day, 10_000)
+    assert busy.len() == MOST && busy[0].id == active.id && busy[1].id == "second"
+    assert busy[2].from == 12 && busy[MOST - 1].from == MOST.to_i64() + 9
+    day[MOST].to = 10_001
+    let ended = recent(day, 10_001)
+    assert ended.len() == MOST && ended[0].id == active.id && ended[1].from == 11
+    let cache = Held { state: "known", queued: 0, all: busy.clone() }
+    let cursor: u64 = 1
+    cache.merge("known", 0, [ended[1].clone()], 10_001, mut cursor)
+    assert cache.all[1].id == "second" && cache.cleared == 0
+    cache.merge("known", 0, ended, 10_001, mut cursor)
+    assert cache.cleared > 1 && cache.all.len() == MOST && !cache.all.any({ r => r.id == "second" })
+    let tomorrow = recent(day, DAY_MS + 10_001)
+    assert tomorrow.len() == 1 && tomorrow[0].id == active.id
+    for r in mut day { r.to = 0 }
+    let live = recent(day, 10_001)
+    assert live.len() == MOST && live[0].from == 10 && live[MOST - 1].from == MOST.to_i64() + 9
 }
 
 test "metadata changes advance a run once and a peer's number never does" {
