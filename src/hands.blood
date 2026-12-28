@@ -283,6 +283,8 @@ priv fn Hands.results(mut h: Hands, body: [u8]) -> bool needs { std.sys.Host, bl
     let .Ok(b) = try bleet.json.decode_bytes<bleet.talk.Back>(body) else { return false }
     if h.at.is_empty() { h.refuse("it knows no such folder"); return false }
     if !bleet.talk.is_job(b.id) { h.refuse("a broken request"); return false }
+    // Older callers name the files in BACK only. Sealing an empty list now would hide them on every fetch.
+    if b.paths.is_empty() { h.refuse("no result paths were given"); return false }
     if h.sealed == b.id { return true }
     let root = "${h.at}/files"
     let at = "${h.at}/results-${b.id}"
@@ -312,6 +314,33 @@ priv fn Hands.results(mut h: Hands, body: [u8]) -> bool needs { std.sys.Host, bl
     h.back = items
     h.sealed = b.id.clone()
     true
+}
+
+test "an older caller names its results only when it comes back for them" {
+    provide { std.sys.Host, bleet.sys.C, std.Unsafe } { provide { mutual.Native } {
+        let t = std.r#test.TempDir.with_prefix("bleet")?
+        defer std.r#test.TempDir.close(move t)?
+        let at = t.join("job")?
+        std.sys.Fs.make_dir_all("$at/files")?
+        std.sys.write_text("$at/files/out", "made")?
+        std.sys.write_text("$at/files/other", "left here")?
+        let take = bleet.json.decode<bleet.talk.Take>("{\"argv\":[\"build\"],\"back\":true}")?
+        let id = "123456789a"
+        for first in [true, false] {
+            let h = Hands {
+                w: bleet.wire.plain(-1, "agent", 0), base: "", at: at.clone(), new: false, survey: .None, settled: false,
+                lock: -1, memory: bleet.files.Memory.new(), recv: .None, send: .None, back: [], sealed: "", mute: true,
+            }
+            if first {
+                let _ = h.results(bleet.json.encode(bleet.talk.Back { id: id.clone(), paths: take.paths.clone(), fresh: true }))
+                // Without a list from this boot, a power cut must still rule out a fetch.
+                assert !h.results(bleet.json.encode(bleet.talk.Back { id: id.clone(), paths: ["out"], fresh: false }))
+            }
+            // The first fetch stores the list. A new helper can read it even after a reboot.
+            assert h.results(bleet.json.encode(bleet.talk.Back { id: id.clone(), paths: ["out"], fresh: first }))
+            assert h.back.len() == 1 && h.back[0].path == "out" && h.back[0].hash == std.hash.blake3("made")
+        }
+    } }
 }
 
 /// The files below these paths that are not what was sent.
