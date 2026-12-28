@@ -98,7 +98,7 @@ fn take(mut d: Day, text: str, now_ms: i64) -> bool {
         let known = at.get_cloned(id)
         // A queued retry has no new start. Keep tracking its id and close the previous attempt.
         let a = if !queued && r.a is .Some(start) { start }
-            else if !live && known is .Some(i) { d.all[i].from }
+            else if known is .Some(i) && (!live || d.all[i].to == 0) { d.all[i].from }
             else { continue }
         let run = Run {
             id: id.clone(), thread: short(r.thread), project: bleet.talk.plain_words(r.project ?? ""), model: if r.model is .Some(name) && !name.is_empty() { bleet.talk.plain_name(name) } else { "" },
@@ -106,7 +106,7 @@ fn take(mut d: Day, text: str, now_ms: i64) -> bool {
         }
         if known is .Some(i) {
             // Without a new interval, close a live run as missing and keep any recorded end.
-            if queued || (r.a is .None && r.b is .None) {
+            if queued || (!live && r.a is .None && r.b is .None) {
                 let old = d.all[i]
                 run.to = if old.to == 0 { now_ms } else { old.to }
                 run.ok = old.to != 0 && old.ok
@@ -263,6 +263,17 @@ test "a day is read once, and then only what is new or still open" {
     assert again.all[0].from == 2_300_000 && again.all[0].to == 0 && again.all[0].ok
     assert take(mut again, "[{\"n\":5,\"id\":\"run:1\",\"thread\":\"t9\",\"status\":\"completed\",\"b\":2500000}]", 2_600_000)
     assert again.open.is_empty() && again.all[0].to == 2_500_000 && again.all[0].ok
+    // A live update can redact labels without repeating the start.
+    for phase in ["preparing", "waiting"] {
+        let prior = bleet.json.decode<Day>(bleet.json.encode(d))?
+        let update = "[{\"n\":5,\"id\":\"run:1\",\"thread\":\"t9\",\"project\":null,\"model\":\"\",\"status\":\"$phase\"},{\"n\":7,\"id\":\"run:3\",\"thread\":\"t2\",\"status\":\"$phase\"}]"
+        assert take(mut prior, update, 2_000_001)
+        let after = bleet.json.decode<Day>(bleet.json.encode(prior))?
+        assert after.all[0].project.is_empty() && after.all[0].model.is_empty() && after.all[0].thread == short("t9")
+        assert after.all[0].from == 1_000_000 && after.all[0].to == 0 && after.all[0].ok
+        assert after.queued == 0 && after.open == ["run:1", "run:3"] && after.all.len() == 2
+        assert take(mut after, update, 2_000_002) && bleet.json.encode(after) == bleet.json.encode(prior)
+    }
     // A later payload may omit the start that was saved while the run was active.
     let cached = bleet.json.decode<Day>(bleet.json.encode(d))?
     assert take(mut cached, "[{\"n\":5,\"id\":\"run:1\",\"thread\":\"t1\",\"status\":\"waiting\"}]", 2_000_001)
