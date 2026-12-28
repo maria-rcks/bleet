@@ -619,7 +619,7 @@ priv fn Run.follow(mut r: Run, move w: bleet.wire.Wire, i: u64, id: str, signals
                 // Something is missing before this piece: ask from there again.
                 if part is .Gap { w.send_json(bleet.talk.ATTACH, bleet.talk.Attach { id: id.clone(), at: v.at }); break }
                 if part is .Invalid { w.close(); v.drop(); fail bleet.sys.Trouble { why: "$name sent output without a log offset" } }
-                if part is .Closed {
+                if part is .WriteFailed { .. } {
                     if v.spool >= 0 {
                         last_word(mut w, r.cfg, bleet.talk.STOP, id, 9)
                         fail bleet.sys.Trouble { why: "there is no room here for the output that --again keeps, so the job was stopped" }
@@ -872,13 +872,13 @@ pub fn View.release(mut v: View) -> bool needs { bleet.sys.C } {
         if n <= 0 { ok = false; break }
         at += n.to_u64()
         rest.push_bytes(b.view_of()[0..n.to_u64()])
-        ok = print_records(mut rest, -1)
+        ok = print_records(mut rest, -1) is .Taken
     }
     v.drop()
     ok && rest.is_empty() && v.held.is_empty()
 }
 
-pub enum LogPiece { Taken, Gap, Invalid, Closed }
+pub enum LogPiece { Taken, Gap, Invalid, WriteFailed { error: std.os.Errno } }
 
 /// A gap leaves the offset and any unfinished record intact for a new ATTACH.
 pub fn View.take(mut v: View, body: [u8]) -> LogPiece needs { bleet.sys.C } {
@@ -890,13 +890,13 @@ pub fn View.take(mut v: View, body: [u8]) -> LogPiece needs { bleet.sys.C } {
     if skip >= body.len - 8 { return .Taken }
     v.held.push_bytes(body[8 + skip..body.len])
     v.at += body.len - 8 - skip
-    if print_records(mut v.held, v.spool) { .Taken } else { .Closed }
+    print_records(mut v.held, v.spool)
 }
 
 /// Writes out every whole record, to where it belongs or as it is into `spool`.
-priv fn print_records(mut held: std.bytes.Bytes, spool: i32) -> bool needs { bleet.sys.C } {
+priv fn print_records(mut held: std.bytes.Bytes, spool: i32) -> LogPiece needs { bleet.sys.C } {
     let at: u64 = 0
-    let ok = true
+    let result: LogPiece = .Taken
     loop {
         let d = held.view_of()
         if d.len - at < bleet.keeper.HEAD { break }
@@ -905,11 +905,11 @@ priv fn print_records(mut held: std.bytes.Bytes, spool: i32) -> bool needs { ble
         if d.len - at - bleet.keeper.HEAD < n { break }
         let from = at + bleet.keeper.HEAD
         let wrote = if spool >= 0 { try bleet.sys.write_all(spool, d[at..from + n]) } else { try bleet.sys.write_all(if d[at] == 2 { 2 } else { 1 }, d[from..from + n]) }
-        if wrote is .Err(_) { ok = false; break }
+        if wrote is .Err(error) { result = .WriteFailed { error }; break }
         at = from + n
     }
     held.consume(at)
-    ok
+    result
 }
 
 /// Brings results home. Never over a file that changed here meanwhile, and never through a link.
@@ -1195,6 +1195,14 @@ test "a repeated piece of the log is dropped, and a missing one is noticed" {
         assert v.take(record) is .Taken && v.at == 8 && v.held.is_empty()
         assert v.take(later) is .Gap && v.at == 8 && v.held.is_empty()
         assert v.take(record) is .Taken && v.at == 8
+        // A failed write must carry the real cause back to the viewer.
+        if std.os.linux() {
+            let full = bleet.sys.C.open(bleet.sys.cpath("/dev/full"), std.os.O_WRONLY | std.os.O_CLOEXEC, 0)?
+            defer { let _ = bleet.sys.C.close(full) }
+            let blocked = View.new(0)
+            blocked.spool = full
+            assert blocked.take(record) is .WriteFailed { error } && error.code == std.os.ENOSPC
+        }
         // Keep the real spool open but force fstat to fail during release.
         let spooled = View.new(0)
         assert spooled.hold() && spooled.take(record) is .Taken
