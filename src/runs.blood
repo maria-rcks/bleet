@@ -42,7 +42,9 @@ fn query(db: str, top: i64, open: Vec<str>, since: str) -> (std.sys.Command, str
     // A Julian day is a float. Round to the nearest millisecond before the integer cast.
     let sql = """
 select r.rowid as n, r.run_id as id, r.thread_id as thread, p.title as project,
-  case when json_valid(r.payload_json) then json_extract(r.payload_json, '$$.modelSelection.model') end as model, r.status as status,
+  case when not json_valid(r.payload_json) then null
+       when json_type(r.payload_json, '$$.modelSelection.model') = 'text' then json_extract(r.payload_json, '$$.modelSelection.model')
+  end as model, r.status as status,
   case when json_valid(r.payload_json) then cast(round((julianday(json_extract(r.payload_json, '$$.startedAt')) - 2440587.5) * 86400000) as integer) end as a,
   cast(round((julianday(r.completed_at) - 2440587.5) * 86400000) as integer) as b
 from (
@@ -292,7 +294,7 @@ test "a day is read once, and then only what is new or still open" {
     assert input.contains("'${prefix}0'") && input.contains("'${prefix}1499'") && input.ends_with("\n")
 }
 
-test "the sqlite query preserves milliseconds and isolates truncated payloads" {
+test "the sqlite query preserves milliseconds and isolates bad payloads and model types" {
     provide { std.sys.Host } {
         if std.sys.which("sqlite3", .BinaryOnly) is .None { return }
         let (cmd, sql) = query(":memory:", 0, [], "1960-01-01")
@@ -320,7 +322,8 @@ $sql
         // The middle payload is truncated while a neighbor finishes and another starts.
         let day = Day {}
         assert take(mut day, "[{\"n\":1,\"id\":\"one\",\"thread\":\"t\",\"status\":\"running\",\"a\":1000},{\"n\":2,\"id\":\"two\",\"thread\":\"t\",\"status\":\"running\",\"a\":2000}]", 3000)
-        for repaired in [false, true] {
+        for model in ["42", "0.5", "false", "true", "{}", "[]", "null", "\"restored\""] {
+            let repaired = model == "\"restored\""
             let (poll, statement) = query(":memory:", day.top, day.open, "1960-01-01")
             poll.args.insert(0, "/dev/null")?
             poll.args.insert(0, "-init")?
@@ -331,7 +334,7 @@ $sql
 with orchestration_v2_projection_runs(rowid, run_id, thread_id, status, requested_at, payload_json, completed_at) as (values
   (1, 'one', 't', 'completed', '1970-01-01', '{"startedAt":"1970-01-01T00:00:01Z"}', '1970-01-01T00:00:04Z'),
   (2, 'two', 't', '$status', '1970-01-01', '$payload', $finish),
-  (3, 'three', 't', 'running', '1970-01-01', '{"startedAt":"1970-01-01T00:00:05Z"}', null)),
+  (3, 'three', 't', 'running', '1970-01-01', '{"startedAt":"1970-01-01T00:00:05Z","modelSelection":{"model":$model}}', null)),
 orchestration_v2_projection_threads(thread_id, project_id) as (values ('t', 'p')),
 projection_projects(project_id, title) as (values ('p', 'sample'))
 $statement
@@ -341,12 +344,14 @@ $statement
             let answer = std.text.from_utf8_lossy(result.stdout)
             assert take(mut day, answer, 7000)
             assert day.top == 3 && day.all.len() == 3 && day.all[0].to == 4000 && day.all[2].from == 5000
+            assert day.all[2].model == (if repaired { "restored" } else { "" })
             assert day.all[1].from == 2000 && day.all[1].ok
             if repaired { assert day.all[1].to == 6000 && day.all[1].model == "fixed" && day.open == ["three"] }
             else {
                 assert day.all[1].to == 0 && day.open == ["two", "three"]
                 let fresh = Day {}
-                assert take(mut fresh, answer, 7000) && fresh.all.len() == 2 && fresh.open == day.open
+                assert take(mut fresh, answer, 7000) && fresh.open == day.open
+                assert !fresh.all.any({ r => r.id == short("two") })
             }
         }
     }
