@@ -7,7 +7,6 @@ December 23, 2026. The agent, `run`, `ps`, `logs`, `stop`, the page with outages
 Found at f4567d5 on December 24, and not repaired yet:
 
 - **Files that need more than about 20 seconds to send do not arrive.** 100 MB at 3 MB/s are enough. bleet tries again from the beginning, up to five times, and then ends with 125 and "no machine could take the job". It says so and nothing runs, but on a slow line a large folder can't be sent for the first time. Results and output that come home are not affected.
-- **`--env` leaves out some names without a word:** those with more than 32 characters and those that start with `_`.
 - **`--with` still counts paths from the top of the checkout.** In a subfolder, both `--with .env` and `--with ./.env` send the top folder's `.env`. To select a file in `sub`, use `--with sub/ignored.txt`.
 - **A cloud machine can be left running.** If `boat new` fails after it made the machine, and `boat list` fails too, bleet calls the machine gone. It runs on until its hour ends.
 - **A login script that prints something** costs each job the first variable of its environment.
@@ -17,6 +16,8 @@ Found at f4567d5 on December 24, and not repaired yet:
 A caller from before 4b25ae2 could hear "0 files came back" and lose its results. This was fixed after f4567d5. The machine now waits for the caller to name the files before it stores the list. If it loses power before then, it refuses the fetch. The test is in `src/hands.blood`.
 
 An interrupted run used to suggest `bleet back <id>` even when it could not save the note that command needs. An empty `XDG_CACHE_HOME` now uses `~/.cache`. If either part of the note cannot be written, the run still tries to bring the results home. Unless you used `--quiet`, it warns you to keep it open. The test is in `src/run.blood`.
+
+`--env` used to drop names starting with `_` or longer than 32 characters. The worker now accepts names starting with an ASCII letter or `_`, followed by ASCII letters, digits or `_`. The test in `src/jobs.blood` checks what reaches the helper.
 
 Somebody else went through dfa4894 and made twenty faults happen on machines of their own. What each was, and what is done about it:
 
