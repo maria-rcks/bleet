@@ -74,7 +74,7 @@ fn take(mut d: Day, text: str, now_ms: i64) -> bool {
         let live = is_open(r.status)
         if live && is_plain(r.id) { d.open.push(r.id.clone()) }
         let run = Run {
-            id: id.clone(), thread: short(r.thread), project: bleet.talk.plain_words(r.project ?? ""), model: bleet.talk.plain_name(r.model ?? ""),
+            id: id.clone(), thread: short(r.thread), project: bleet.talk.plain_words(r.project ?? ""), model: if r.model is .Some(name) && !name.is_empty() { bleet.talk.plain_name(name) } else { "" },
             from: std.num.min(a, now_ms), to: if live { 0 } else { std.num.max(r.b ?? a, a) }, ok: live || r.status == "completed",
         }
         if at.get_cloned(id) is .Some(i) { d.all[i] = run } else { at.insert(id, d.all.len()); d.all.push(run) }
@@ -139,7 +139,11 @@ pub fn Held.merge(mut h: Held, state: str, queued: u64, runs: Vec<Run>, now_ms: 
     let news = false
     for r in runs {
         let known = at.get_cloned(r.id)
-        if known is .Some(i) && h.all[i].to == r.to && h.all[i].from == r.from && h.all[i].ok == r.ok { continue }
+        if known is .Some(i) {
+            // Compare the whole run except for the change number, which belongs to its sender.
+            let old = h.all[i]
+            if old.from == r.from && old.to == r.to && old.ok == r.ok && old.thread == r.thread && old.project == r.project && old.model == r.model { continue }
+        }
         n += 1
         news = true
         let mine = Run { n, ..r.clone() }
@@ -155,6 +159,11 @@ test "a day is read once, and then only what is new or still open" {
     assert take(mut d, ROWS, 2_000_000)
     assert d.top == 8 && d.queued == 1 && d.open == ["run:1", "run:3"] && d.all.len() == 2
     assert d.all[0].to == 0 && d.all[0].project == "shop" && d.all[1].to == 900000 && !bleet.json.encode(d.all).contains("example")
+    // An open run can be corrected and then redacted without changing its start or row number.
+    assert take(mut d, "[{\"n\":5,\"id\":\"run:1\",\"thread\":\"t9\",\"project\":\"new a@example.test\",\"model\":\"/hidden/model-2\",\"status\":\"running\",\"a\":1000000}]", 2_000_001)
+    assert d.all.len() == 2 && d.all[0].thread == short("t9") && d.all[0].project == "new" && d.all[0].model == "model-2"
+    assert take(mut d, "[{\"n\":5,\"id\":\"run:1\",\"thread\":\"t9\",\"project\":\"\",\"model\":null,\"status\":\"running\",\"a\":1000000}]", 2_000_002)
+    assert d.all[0].project.is_empty() && d.all[0].model.is_empty()
     // The open one ended, the queued one began.
     assert take(mut d, "[{\"n\":5,\"id\":\"run:1\",\"thread\":\"t1\",\"status\":\"failed\",\"a\":1000000,\"b\":2100000},{\"n\":7,\"id\":\"run:3\",\"thread\":\"t2\",\"status\":\"running\",\"a\":2100000,\"b\":null}]", 2_200_000)
     assert d.all.len() == 3 && d.all[0].to == 2100000 && !d.all[0].ok && d.all[2].to == 0 && d.queued == 0 && d.open == ["run:3"]
@@ -183,4 +192,24 @@ test "only what changed gets a new number" {
     assert n == 105 && h.fresh(104) && h.all.is_empty() && h.queued == 0
     h.merge("absent", 0, [], 2_000_003, mut n)
     assert n == 105
+}
+
+test "metadata changes advance a run once and a peer's number never does" {
+    let h = Held { state: "known", queued: 0, all: [] }
+    let n: u64 = 0
+    let r = Run { id: short("run"), thread: short("thread"), project: "shop", model: "one", from: 100, to: 200 }
+    h.merge("known", 0, [r.clone()], 300, mut n)
+    for i in 0..5 {
+        if i == 0 { r.thread = short("corrected") }
+        if i == 1 { r.project = "store" }
+        if i == 2 { r.model = "two" }
+        if i == 3 { r.project = "" }
+        if i == 4 { r.model = "" }
+        h.merge("known", 0, [r.clone()], 300, mut n)
+        assert n == i + 2 && h.all.len() == 1 && h.all[0].n == n
+        assert h.all[0].thread == r.thread && h.all[0].project == r.project && h.all[0].model == r.model
+        r.n += 100
+        h.merge("known", 0, [r.clone()], 300, mut n)
+        assert n == i + 2 && h.all[0].n == n
+    }
 }

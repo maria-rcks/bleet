@@ -145,7 +145,7 @@ fn runs(peers: Vec<bleet.serve.Peer>, since: u64, n: u64) -> str {
             if r.n <= since || !is_id(r.id) || !is_id(r.thread) { continue }
             if !first { out.push(",") }
             first = false
-            out.push("[$i,\"${r.id}\",\"${r.thread}\",${bleet.json.encode(bleet.talk.plain_words(r.project))},${bleet.json.encode(bleet.talk.plain_name(r.model))},${r.from - off},${if r.to == 0 { r.to } else { r.to - off }},${if r.ok { "1" } else { "0" }}]")
+            out.push("[$i,\"${r.id}\",\"${r.thread}\",${bleet.json.encode(bleet.talk.plain_words(r.project))},${bleet.json.encode(if r.model.is_empty() { "" } else { bleet.talk.plain_name(r.model) })},${r.from - off},${if r.to == 0 { r.to } else { r.to - off }},${if r.ok { "1" } else { "0" }}]")
         }
     }
     out.push("]}")
@@ -301,6 +301,15 @@ test "nothing personal passes, whatever a machine says" {
     assert runs(one, n, n) == "{\"n\":9,\"runs\":[]}"
     one.push(other)
     assert runs(one, 7, n) == runs(one, 0, 0) && runs(one, 7, n).contains("0123456789")
+    let edit = bleet.runs.Run { thread: "fedcba9876", project: "new a@example.test", model: "/hidden/model-2", ..run.clone() }
+    one[1].runs.merge("known", 0, [edit.clone()], 8000, mut n)
+    assert runs(one, 9, n) == "{\"n\":10,\"runs\":[[1,\"0123456789\",\"fedcba9876\",\"new\",\"model-2\",3000,0,1]]}"
+    edit.project = ""
+    edit.model = ""
+    one[1].runs.merge("known", 0, [edit.clone()], 8000, mut n)
+    assert runs(one, 10, n) == "{\"n\":11,\"runs\":[[1,\"0123456789\",\"fedcba9876\",\"\",\"\",3000,0,1]]}"
+    one[1].runs.merge("known", 0, [edit], 8000, mut n)
+    assert runs(one, 11, n) == "{\"n\":11,\"runs\":[]}"
 }
 
 test "a page token opens until it expires, and only for its key" {
