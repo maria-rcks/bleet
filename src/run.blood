@@ -106,6 +106,8 @@ priv struct Run {
     unsure: bool = false, never: bool = false,
     /// It runs on a cloud machine, which does not live long.
     cloud: bool = false,
+    /// Both parts of this job's note are here for a later `bleet back`.
+    noted: bool = false,
 }
 
 pub fn run(move o: Options) -> u8 needs { std.tasks.Tasks, std.sys.Host, bleet.sys.C, mutual.Native } fails { bleet.sys.Trouble } {
@@ -200,8 +202,12 @@ pub fn run(move o: Options) -> u8 needs { std.tasks.Tasks, std.sys.Host, bleet.s
             .Missed => { w.close(); continue },
             .Started | .Unsure => {
                 r.cloud = !offer.boat.is_empty()
-                if !r.o.quiet && !r.o.back.is_empty() { say("job ${offer.id}") }
-                r.note_down(cache, r.cfg.machines[i].name, offer.id)
+                if !r.o.back.is_empty() {
+                    let note = Receipt { on: r.cfg.machines[i].name.clone(), root: r.root.clone(), at: r.at.clone(), back: r.o.back.clone(), began: r.began, secrets: r.list.secrets.clone() }
+                    r.noted = note.save(cache, offer.id, r.list.items)
+                    if !r.o.quiet { say("job ${offer.id}") }
+                    if !r.noted && !r.o.quiet { say("cannot save the note for ${offer.id} in $cache. Keep this command running until the results arrive") }
+                }
                 if r.follow(move w, i, offer.id, signals)? is .Some(code) { return code }
                 if r.never {
                     // It says so itself, so it can be asked again.
@@ -599,7 +605,8 @@ priv fn Run.follow(mut r: Run, move w: bleet.wire.Wire, i: u64, id: str, signals
             if lost_at == 0 { lost_at = std.num.max(w.heard, 1) }
             w.close()
             if t - lost_at > PATIENCE_MS {
-                say("$name is down, and the job with it. Nobody knows how far it got${if r.o.back.is_empty() { "" } else { ". If it is there again, this brings the results home: bleet back $id" }}")
+                let later = if r.o.back.is_empty() { "" } else { ". ${recovery(id, r.noted)}" }
+                say("$name is down, and the job with it. Nobody knows how far it got$later")
                 return .None
             }
             if !told && t - lost_at > 2_000 { told = true; say("lost $name, trying again") }
@@ -856,13 +863,57 @@ priv struct Receipt {
 /// Where the results are, seen from the top of the folder.
 priv fn Run.wanted(r: Run) -> Vec<str> { [if p == "." || r.at.is_empty() { p.clone() } else { "${r.at}/$p" } for p in r.o.back] }
 
-priv fn cache_folder() -> str needs { std.sys.Env } { "${std.sys.Env.var("XDG_CACHE_HOME") ?? "${bleet.config.home()}/.cache"}/bleet" }
+priv fn cache_folder() -> str needs { std.sys.Env } {
+    let base = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    if base.is_empty() { "${bleet.config.home()}/.cache/bleet" } else { "$base/bleet" }
+}
 
-priv fn Run.note_down(r: Run, cache: str, on: str, id: str) needs { std.sys.Fs, bleet.sys.C } {
-    if r.o.back.is_empty() { return }
-    let _ = try std.sys.Fs.make_dir_all(cache)
-    let _ = try std.sys.Fs.write("$cache/back-$id.list", bleet.files.pack(r.list.items).into_vec())
-    let _ = bleet.sys.replace_private("$cache/back-$id.json", bleet.json.encode(Receipt { on: on.clone(), root: r.root.clone(), at: r.at.clone(), back: r.o.back.clone(), began: r.began, secrets: r.list.secrets.clone() }))
+/// The JSON makes a job visible to `bleet back`. Publish it only after the list of sent files.
+priv fn Receipt.save(c: Receipt, cache: str, id: str, items: Vec<bleet.files.Item>) -> bool needs { std.sys.Fs, bleet.sys.C } {
+    if (try std.sys.Fs.make_dir_all(cache)) is .Err(_) { return false }
+    let path = "$cache/back-$id"
+    if !bleet.sys.replace_bytes("$path.list", bleet.files.pack(items)) {
+        let _ = try std.sys.Fs.remove("$path.list.new")
+        return false
+    }
+    if !bleet.sys.replace_private("$path.json", bleet.json.encode(c)) {
+        let _ = try std.sys.Fs.remove("$path.json.new")
+        let _ = try std.sys.Fs.remove("$path.list")
+        return false
+    }
+    true
+}
+
+priv fn recovery(id: str, noted: bool) -> str {
+    if noted { "If the results are still there, try bleet back $id" }
+    else { "The note for $id could not be saved here, so the results cannot be fetched later" }
+}
+
+test "a later fetch needs both parts of the note, even for an empty folder" {
+    provide { std.sys.Host, bleet.sys.C } {
+        let t = std.r#test.TempDir.with_prefix("bleet")?
+        defer std.r#test.TempDir.close(move t)?
+        let cache = t.join("cache")?
+        let id = "123456789a"
+        let path = "$cache/back-$id"
+        let c = bleet.json.decode<Receipt>("{\"on\":\"worker\",\"root\":\"/project\",\"at\":\"\",\"back\":[\"out\"]}")?
+        assert c.began == 0 && c.secrets.is_empty()
+        // Either part can fail while the folder itself is writable.
+        for end in ["list", "json"] {
+            std.sys.Fs.make_dir_all("$path.$end")?
+            let saved = c.save(cache, id, [])
+            assert !saved && !recovery(id, saved).contains("bleet back")
+            std.sys.Fs.remove_tree("$path.$end")?
+            let left = std.sys.Fs.list(cache)?
+            assert left.is_empty()
+        }
+        let saved = c.save(cache, id, [])
+        assert saved && recovery(id, saved).contains("bleet back $id")
+        let items = bleet.files.unpack(std.sys.Fs.read("$path.list")?)
+        assert items is .Some(sent) && sent.is_empty()
+        let got = bleet.json.decode<Receipt>(std.sys.Fs.read_text("$path.json")?)?
+        assert got.back == ["out"]
+    }
 }
 
 /// `bleet back`: the jobs whose results wait for this machine. A caller that was killed told nobody the number.
@@ -887,7 +938,8 @@ pub fn back(id: str) -> u8 needs { std.tasks.Tasks, std.sys.Host, bleet.sys.C, m
     let cache = cache_folder()
     if !bleet.talk.is_job(id) { fail bleet.sys.Trouble { why: "$id is not a job" } }
     let c = bleet.json.decode<Receipt>(bleet.sys.text("$cache/back-$id.json")) catch { _ => fail bleet.sys.Trouble { why: "no results of $id are waiting for this machine" } }
-    let items = bleet.files.unpack(std.sys.Fs.read("$cache/back-$id.list") ?? []) ?? fail bleet.sys.Trouble { why: "the note about $id is damaged" }
+    let list = std.sys.Fs.read("$cache/back-$id.list") catch { _ => fail bleet.sys.Trouble { why: "the note about $id is damaged" } }
+    let items = bleet.files.unpack(list) ?? fail bleet.sys.Trouble { why: "the note about $id is damaged" }
     let ways = bleet.door.ways()?
     let cfg = ways.cfg.clone()
     std.sys.Process.ignore_sigpipe()
@@ -895,7 +947,7 @@ pub fn back(id: str) -> u8 needs { std.tasks.Tasks, std.sys.Host, bleet.sys.C, m
     defer { let _ = try signals.close() }
     let watcher_fd = if std.sys.Signals.poll_fd(signals) is .Some(fd) { fd.raw_fd() } else { -1 }
     let o = Options { cores: 1, memory_mb: 1, on: c.on.clone(), name: "", with: [], back: c.back.clone(), env: [], stdin: false, again: false, quiet: false, argv: [] }
-    let r = Run { ways, cfg, o, root: c.root.clone(), at: c.at.clone(), folder: "", list: bleet.files.Listing { items, secrets: c.secrets.clone(), odd: 0, bytes: 0 }, net: Net.open()?, watcher_fd, struck: 0, last_signal: 0, refused: [], early: [], began: c.began, typing: Typing.new(false) }
+    let r = Run { ways, cfg, o, root: c.root.clone(), at: c.at.clone(), folder: "", list: bleet.files.Listing { items, secrets: c.secrets.clone(), odd: 0, bytes: 0 }, net: Net.open()?, watcher_fd, struck: 0, last_signal: 0, refused: [], early: [], began: c.began, typing: Typing.new(false), noted: true }
     let i = r.cfg.at(c.on) ?? fail bleet.sys.Trouble { why: "${c.on} is not in the list of machines any more" }
     let w = r.ways.dial(i, now())?
     r.fetch(move w, c.on, id, signals)?
@@ -914,7 +966,7 @@ priv fn Run.fetch(mut r: Run, move w: bleet.wire.Wire, name: str, id: str, signa
     let recv: Option<bleet.files.Receiver> = .None
     let wanted: Vec<bleet.files.Item> = []
     let kept: Vec<str> = []
-    let later = "They stay ${if r.cloud { "on the cloud machine for about ten minutes" } else { "on $name for a day" }}. This brings them home: bleet back $id"
+    let later = "They stay ${if r.cloud { "on the cloud machine for about ten minutes" } else { "on $name for a day" }}. ${recovery(id, r.noted)}"
     let asked = false
     let asked_at: u64 = 0
     let listed = false
