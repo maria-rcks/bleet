@@ -32,9 +32,13 @@ pub const DAY_MS: i64 = 86_400_000
 pub const MOST: u64 = 5_000
 const OLD_S: i64 = 300
 
-fn query(top: i64, open: Vec<str>, since: str) -> str {
+fn query(db: str, top: i64, open: Vec<str>, since: str) -> (std.sys.Command, str) {
+    let cmd = std.sys.command("sqlite3")
+    for a in ["-readonly", "-json", "-cmd", ".timeout 2000", db.clone()] { std.sys.arg(mut cmd, a) }
+    cmd.timeout_ns = if top == 0 { 120_000_000_000 } else { 15_000_000_000 }
+    cmd.stderr = .Null
     let again = std.text.join(["'$id'" for id in open if is_plain(id)], ",")
-    """
+    let sql = """
 select r.rowid as n, r.run_id as id, r.thread_id as thread, p.title as project, json_extract(r.payload_json, '$$.modelSelection.model') as model, r.status as status,
   cast((julianday(json_extract(r.payload_json, '$$.startedAt')) - 2440587.5) * 86400000 as integer) as a, cast((julianday(r.completed_at) - 2440587.5) * 86400000 as integer) as b
 from (
@@ -46,6 +50,7 @@ left join orchestration_v2_projection_threads t on t.thread_id = r.thread_id
 left join projection_projects p on p.project_id = t.project_id
 order by r.rowid;
 """
+    (cmd, "$sql\n")
 }
 
 fn is_open(status: str) -> bool { status == "running" || status == "starting" || status == "preparing" || status == "waiting" }
@@ -121,12 +126,27 @@ pub fn ask(db: str, path: str) -> u8 needs { std.sys.Host, bleet.sys.C } {
         bleet.sys.rest_disk()
         // After a long time off, or with another database in its place, the day is read again.
         if d.state != "known" || now / 1000 - d.at_s > 3_600 || d.at_s > now / 1000 + 60 { d = Day {} }
-        let first = d.top == 0
         let day = std.time.format_rfc3339(std.time.Timestamp { ns: (now - DAY_MS) * 1_000_000 })
-        let cmd = std.sys.command("sqlite3")
-        for a in ["-readonly", "-json", "-cmd", ".timeout 2000", db.clone(), query(d.top, d.open, day[0..19].clone())] { std.sys.arg(mut cmd, a) }
-        cmd.timeout_ns = if first { 120_000_000_000 } else { 15_000_000_000 }
-        let good = if (try std.sys.run_bytes(cmd, 16 << 20)) is .Ok(got) && got.status is .Code(0) { take(mut d, std.text.from_utf8_lossy(got.stdout), now) } else { false }
+        // A day's open ids can exceed the kernel's limit for a single argument.
+        let (cmd, sql) = query(db, d.top, d.open, day[0..19].clone())
+        std.sys.Process.ignore_sigpipe()
+        let good = match move (try std.sys.spawn_stdin(cmd)) {
+            .Err(_) => false,
+            .Ok(child) => {
+                let out = std.bytes.Bytes.new()
+                let complete = false
+                if (try child.write_all(sql)) is .Ok(_) {
+                    child.close_stdin()
+                    while out.len() <= (16 << 20) {
+                        let .Ok(n) = try child.read_some(mut out) else { break }
+                        if n == 0 { complete = true; break }
+                    }
+                }
+                if complete {
+                    (try std.sys.PipeChild.close_exit(move child)) is .Ok(.Code(0)) && take(mut d, std.bytes.Bytes.into_str_lossy(move out), now)
+                } else { std.sys.PipeChild.abort(move child); false }
+            },
+        }
         if good { d.state = "known"; d.at_s = now / 1000 } else if now / 1000 - d.at_s > OLD_S { d = Day { state: "unknown", at_s: now / 1000 } }
     } else { d = Day { at_s: now / 1000 } }
     if bleet.sys.replace_private(path, bleet.json.encode(d)) { 0 } else { 1 }
@@ -220,7 +240,9 @@ test "a day is read once, and then only what is new or still open" {
     assert take(mut d, "", 2_300_000 + DAY_MS) && d.all.is_empty()
     assert !take(mut d, "Error: no such column", 1) && !take(mut d, "[{\"x\":1}]", 1)
     assert is_plain("run:0a-B_1") && !is_plain("x') or 1=1 --") && !is_plain("")
-    assert query(7, ["run:1", "run:3"], "2026-01-01T00:00:00").contains("in ('run:1','run:3')") && query(0, [], "x").contains("in ()")
+    let (first, empty) = query("sample", 0, [], "x")
+    assert first.timeout_ns == 120_000_000_000 && empty.contains("in ()")
+    assert query("sample", 7, ["run:1", "run:3"], "2026-01-01T00:00:00").1.contains("in ('run:1','run:3')")
 
     // Neither a completed row with the same rowid nor a deletion is a new or live row.
     let prefix = "run:thread:mcp%3Alaunch%3A${"0123456789abcdef".repeat(4)}:ordinal:"
@@ -229,7 +251,8 @@ test "a day is read once, and then only what is new or still open" {
     let day = Day {}
     assert take(mut day, "[{\"n\":10,\"id\":\"$done\",\"thread\":\"sample\",\"status\":\"running\",\"a\":100},{\"n\":11,\"id\":\"$gone\",\"thread\":\"sample\",\"status\":\"waiting\",\"a\":110}]", 150)
     let saved = bleet.json.decode<Day>(bleet.json.encode(day))?
-    let sql = query(saved.top, saved.open, "2026-01-01T00:00:00")
+    let (cmd, sql) = query("sample", saved.top, saved.open, "2026-01-01T00:00:00")
+    assert cmd.timeout_ns == 15_000_000_000 && cmd.args == ["-readonly", "-json", "-cmd", ".timeout 2000", "sample"]
     let answer = if sql.contains("'$done'") { "[{\"n\":10,\"id\":\"$done\",\"thread\":\"sample\",\"status\":\"completed\",\"a\":100,\"b\":180}]" } else { "" }
     assert take(mut saved, answer, 200)
     assert [saved.all[0].to, saved.all[1].to] == [180, 200]
@@ -242,8 +265,12 @@ test "a day is read once, and then only what is new or still open" {
     assert is_plain("run:a%3ab") && is_plain("a".repeat(256))
     for bad in ["%", "run:%3", "run:%xy", "run:'", "run:\n", "run: x", "a".repeat(257)] {
         assert !is_plain(bad)
-        assert query(11, [done.clone(), bad.clone()], "x").contains("run_id in ('$done')")
+        assert query("sample", 11, [done.clone(), bad.clone()], "x").1.contains("run_id in ('$done')")
     }
+    let many = ["$prefix$i" for i in 0..1500]
+    let (busy, input) = query("sample", 11, many, "x")
+    assert busy.args == cmd.args && input.len() > 128 * 1024
+    assert input.contains("'${prefix}0'") && input.contains("'${prefix}1499'") && input.ends_with("\n")
 }
 
 test "only what changed gets a new number" {
