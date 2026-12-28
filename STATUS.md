@@ -11,13 +11,14 @@ Found at f4567d5 on December 24, and not repaired yet:
 - **A cloud machine can be left running.** If `boat new` fails after it made the machine, and `boat list` fails too, bleet calls the machine gone. It runs on until its hour ends.
 - **A login script that prints something** costs each job the first variable of its environment.
 - **The cost of cloud machines can be old or 0** when `boat billing` fails, and still have a fresh time.
-- **An error is printed like a line of the agent's log** when one of the command's words is `serve`, as in `bleet run -- npm run serve`.
 
 A caller from before 4b25ae2 could hear "0 files came back" and lose its results. This was fixed after f4567d5. The machine now waits for the caller to name the files before it stores the list. If it loses power before then, it refuses the fetch. The test is in `src/hands.blood`.
 
 An interrupted run used to suggest `bleet back <id>` even when it could not save the note that command needs. An empty `XDG_CACHE_HOME` now uses `~/.cache`. If either part of the note cannot be written, the run still tries to bring the results home. Unless you used `--quiet`, it warns you to keep it open. The test is in `src/run.blood`.
 
 `--env` accepts names starting with an ASCII letter or `_`, followed by ASCII letters, digits or `_`, without the old 32-byte limit. The worker also keeps the older rule for names like `9FIRST` and `A_B-C`. These can have up to 32 ASCII letters, digits, underscores or dashes and must start with a letter or digit. The test in `src/jobs.blood` checks what reaches the helper.
+
+Only `bleet serve` uses the agent's log format for errors. A command such as `bleet run -- npm run serve` now prints an ordinary command-line error.
 
 Somebody else went through dfa4894 and made twenty faults happen on machines of their own. What each was, and what is done about it:
 
