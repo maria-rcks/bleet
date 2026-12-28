@@ -97,13 +97,21 @@ fn take(mut d: Day, text: str, now_ms: i64) -> bool {
         let known = at.get_cloned(id)
         // A final row can omit the start. A cancellation alone does not prove the run began.
         let a = if r.a is .Some(start) { start }
-            else if !live && r.b is .Some(_) && known is .Some(i) { d.all[i].from }
+            else if !live && known is .Some(i) { d.all[i].from }
             else { continue }
         let run = Run {
             id: id.clone(), thread: short(r.thread), project: bleet.talk.plain_words(r.project ?? ""), model: if r.model is .Some(name) && !name.is_empty() { bleet.talk.plain_name(name) } else { "" },
             from: std.num.min(a, now_ms), to: if live { 0 } else { std.num.max(r.b ?? a, a) }, ok: live || r.status == "completed",
         }
-        if known is .Some(i) { d.all[i] = run } else { at.insert(id, d.all.len()); d.all.push(run) }
+        if known is .Some(i) {
+            // Without either timestamp, close a live run as missing and keep any recorded end.
+            if r.a is .None && r.b is .None {
+                let old = d.all[i]
+                run.to = if old.to == 0 { now_ms } else { old.to }
+                run.ok = old.to != 0 && old.ok
+            }
+            d.all[i] = run
+        } else { at.insert(id, d.all.len()); d.all.push(run) }
     }
     // The query includes every live row, even when an older day omitted its id from open.
     for r in mut d.all { if r.to == 0 && !told.contains(r.id) { r.to = now_ms; r.ok = false } }
@@ -247,6 +255,17 @@ test "a day is read once, and then only what is new or still open" {
         let end = reading.all[0].to
         assert take(mut reading, "", 2_300_000)
         assert end == 2_100_000 && reading.all[0].to == end && reading.all[0].ok == (status == "completed")
+
+        let untimed = "[{\"n\":5,\"id\":\"run:1\",\"thread\":\"t9\",\"status\":\"$status\",\"project\":\"\",\"model\":null},{\"n\":8,\"id\":\"run:4\",\"thread\":\"t2\",\"status\":\"cancelled\"}]"
+        let pending = cached.clone()
+        assert take(mut pending, untimed, 2_200_000) && pending.open.is_empty()
+        let restored = bleet.json.decode<Day>(bleet.json.encode(pending))?
+        assert restored.all.len() == 2 && restored.all[0].from == 1_000_000
+        assert restored.all[0].to == 2_200_000 && !restored.all[0].ok
+        assert restored.all[0].thread == short("t9") && restored.all[0].project.is_empty() && restored.all[0].model.is_empty()
+        assert take(mut restored, untimed, 2_300_000) && take(mut restored, "", 2_400_000)
+        assert restored.all[0].to == 2_200_000 && !restored.all[0].ok
+        assert take(mut reading, untimed, 2_400_000) && reading.all[0].to == end && reading.all[0].ok == (status == "completed")
     }
     // An open run can be corrected and then redacted without changing its start or row number.
     assert take(mut d, "[{\"n\":5,\"id\":\"run:1\",\"thread\":\"t9\",\"project\":\"new a@example.test\",\"model\":\"/hidden/model-2\",\"status\":\"running\",\"a\":1000000}]", 2_000_001)
