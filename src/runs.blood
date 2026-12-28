@@ -38,9 +38,11 @@ fn query(db: str, top: i64, open: Vec<str>, since: str) -> (std.sys.Command, str
     cmd.timeout_ns = if top == 0 { 120_000_000_000 } else { 15_000_000_000 }
     cmd.stderr = .Null
     let again = std.text.join(["'$id'" for id in open if is_plain(id)], ",")
+    // A Julian day is a float. Round to the nearest millisecond before the integer cast.
     let sql = """
 select r.rowid as n, r.run_id as id, r.thread_id as thread, p.title as project, json_extract(r.payload_json, '$$.modelSelection.model') as model, r.status as status,
-  cast((julianday(json_extract(r.payload_json, '$$.startedAt')) - 2440587.5) * 86400000 as integer) as a, cast((julianday(r.completed_at) - 2440587.5) * 86400000 as integer) as b
+  cast(round((julianday(json_extract(r.payload_json, '$$.startedAt')) - 2440587.5) * 86400000) as integer) as a,
+  cast(round((julianday(r.completed_at) - 2440587.5) * 86400000) as integer) as b
 from (
   select rowid as k from orchestration_v2_projection_runs where rowid > $top and rowid > (select max(rowid) from orchestration_v2_projection_runs) - 20000 and requested_at > '$since'
   union select rowid from orchestration_v2_projection_runs where status in ('queued', 'preparing', 'starting', 'running', 'waiting')
@@ -286,6 +288,33 @@ test "a day is read once, and then only what is new or still open" {
     let (busy, input) = query("sample", 11, many, "x")
     assert busy.args == cmd.args && input.len() > 128 * 1024
     assert input.contains("'${prefix}0'") && input.contains("'${prefix}1499'") && input.ends_with("\n")
+}
+
+test "the sqlite query keeps runs a millisecond apart" {
+    provide { std.sys.Host } {
+        if std.sys.which("sqlite3", .BinaryOnly) is .None { return }
+        let (cmd, sql) = query(":memory:", 0, [], "1960-01-01")
+        cmd.args.insert(0, "/dev/null")?
+        cmd.args.insert(0, "-init")?
+        std.sys.arg(mut cmd, """
+with orchestration_v2_projection_runs(rowid, run_id, thread_id, status, requested_at, payload_json, completed_at) as (values
+  (1, 'one', 't', 'completed', '2026-12-28', '{"startedAt":"2026-12-28T08:00:00.001Z"}', '2026-12-28T08:00:00.002Z'),
+  (2, 'two', 't', 'running', '2026-12-28', '{"startedAt":"2026-12-28T09:00:00.002+01:00"}', null),
+  (3, 'old', 't', 'completed', '1969-12-31', '{"startedAt":"1969-12-31T23:59:59.999Z"}', '1970-01-01T00:00:01Z'),
+  (4, 'queued', 't', 'queued', '2026-12-28', '{}', null)),
+orchestration_v2_projection_threads(thread_id, project_id) as (values ('t', 'p')),
+projection_projects(project_id, title) as (values ('p', 'sample'))
+$sql
+""")
+        let got = std.sys.run_bytes(cmd, 4096)?
+        assert got.status is .Code(0)
+        let rows = bleet.json.decode<Vec<Row>>(std.text.from_utf8_lossy(got.stdout))?
+        assert rows.len() == 4
+        assert (rows[0].a ?? 0) == 1798444800001 && (rows[0].b ?? 0) == 1798444800002
+        assert (rows[1].a ?? 0) == 1798444800002 && rows[1].b is .None
+        assert (rows[2].a ?? 0) == -1 && (rows[2].b ?? 0) == 1000
+        assert rows[3].a is .None && rows[3].b is .None
+    }
 }
 
 test "only what changed gets a new number" {
