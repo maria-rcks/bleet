@@ -164,7 +164,10 @@ pub fn list_as(root: str, with: Vec<str>, mut memory: Memory, read: bool) -> Lis
         if rel == "." || !is_reached_plainly(root, rel) { fail bleet.sys.Trouble { why: "--with $name must be inside this folder without going through a link" } }
         let .Some(st) = bleet.sys.look("$root/$rel") else { fail bleet.sys.Trouble { why: "--with $name: there is no such file" } }
         if st.kind == .Dir {
-            for p in walked("$root/$rel", true) { all.push("$rel/$p") }
+            for p in walked("$root/$rel", true) {
+                let path = "$rel/$p"
+                if named_files.insert(path.clone()) { all.push(path) }
+            }
         } else {
             if name.ends_with("/") || name.ends_with("/.") { fail bleet.sys.Trouble { why: "--with $name is not a folder" } }
             if named_files.insert(rel.clone()) { all.push(rel) }
@@ -1047,6 +1050,19 @@ test "with names the same ignored files and folders with a leading dot or extra 
         }
         let explicit = list(root, ["./.env"], mut memory)?
         assert explicit.secrets.is_empty() && explicit.items.len() == 2 && explicit.items.any({ it => it.path == ".env" })
+        std.sys.Fs.make_dir_all("$root/sub/deep")?
+        std.sys.write_text("$root/sub/deep/.env", "dummy")?
+        for read in [true, false] {
+            let kept = list_as(root, [], mut memory, read)?
+            assert kept.secrets.contains("sub/deep/.env") && kept.items.len() == 1
+            let cases: Vec<Vec<str>> = [["sub"], ["./sub/", "sub/deep"], ["sub/deep/.env", "sub"]]
+            for names in cases {
+                let got = list_as(root, names, mut memory, read)?
+                let selected = [it.path.clone() for it in got.items if it.path == "sub/deep/.env"]
+                assert selected.len() == 1 && got.secrets == [".env"]
+                assert !got.items.any({ it => it.path == ".env" })
+            }
+        }
         let outside = t.join("outside")?
         std.sys.Fs.make_dir_all("$outside/sub")?
         std.sys.write_text("$outside/sub/other.txt", "outside")?
