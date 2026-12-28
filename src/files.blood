@@ -157,9 +157,17 @@ pub fn list_as(root: str, with: Vec<str>, mut memory: Memory, read: bool) -> Lis
     let found: Vec<(str, std.sys.Stat)> = []
     let plain = Plain { seen: Map.new() }
     for w in with {
-        let rel = w.trim()
-        let .Some(st) = bleet.sys.look("$root/$rel") else { fail bleet.sys.Trouble { why: "--with $rel: there is no such file" } }
-        if st.kind == .Dir { for p in walked("$root/$rel", true) { all.push("$rel/$p") } } else { all.push(rel.clone()) }
+        let name = w.trim()
+        // Strip a trailing slash before lstat so a link to a folder stays a link.
+        let rel = plain_path(name) ?? fail bleet.sys.Trouble { why: "--with $name is not a path inside this folder" }
+        if rel == "." || !is_reached_plainly(root, rel) { fail bleet.sys.Trouble { why: "--with $name must be inside this folder without going through a link" } }
+        let .Some(st) = bleet.sys.look("$root/$rel") else { fail bleet.sys.Trouble { why: "--with $name: there is no such file" } }
+        if st.kind == .Dir {
+            for p in walked("$root/$rel", true) { all.push("$rel/$p") }
+        } else {
+            if name.ends_with("/") || name.ends_with("/.") { fail bleet.sys.Trouble { why: "--with $name is not a folder" } }
+            all.push(name.clone())
+        }
     }
     // Behind a link lies something else, so what was seen there does not count. That is asked below.
     let ahead = looks(root, all)
@@ -1005,6 +1013,36 @@ test "a list survives its trip, and no cut or changed one stops the reader" {
             c.push_byte(v)
             c.push_bytes(b.view_of()[i + 1..b.len()])
             if unpack(c) is .Some(got) { for it in got { assert is_inside(it.path) } }
+        }
+    }
+}
+
+test "with names the same ignored folder with a leading dot or trailing slash" {
+    provide { std.sys.Host, bleet.sys.C, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("bleet")?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.join("project")?
+        std.sys.Fs.make_dir_all("$root/dist/sub")?
+        std.sys.write_text("$root/.gitignore", "dist/\nother.txt\n")?
+        std.sys.write_text("$root/dist/sub/out.txt", "made")?
+        std.sys.write_text("$root/other.txt", "ignored")?
+        let memory = Memory.new()
+        let before = list(root, [], mut memory)?
+        assert before.items.len() == 1 && before.items[0].path == ".gitignore"
+        for read in [true, false] {
+            for name in ["dist", "dist/", "./dist", "./dist//", "./dist/./sub/"] {
+                let got = list_as(root, [name.clone()], mut memory, read)?
+                assert got.odd == 0 && got.items.len() == 2 && got.items.any({ it => it.path == "dist/sub/out.txt" })
+            }
+        }
+        let outside = t.join("outside")?
+        std.sys.Fs.make_dir_all("$outside/sub")?
+        std.sys.write_text("$outside/sub/other.txt", "outside")?
+        assert bleet.sys.C.symlink(bleet.sys.cpath(outside), bleet.sys.cpath("$root/link")) == 0
+        let linked = list(root, ["link"], mut memory)?
+        assert linked.items.len() == 2 && linked.items.any({ it => it.path == "link" && it.kind == .Link })
+        for name in ["./", "../outside/", "/dist/", "./.git/", "./link/", "link/sub/", "other.txt/"] {
+            assert (try list(root, [name.clone()], mut memory)) is .Err(_)
         }
     }
 }
