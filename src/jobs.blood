@@ -739,36 +739,87 @@ priv fn Serve.never_began(mut s: Serve, j: u64) needs { std.sys.Host, bleet.sys.
     s.changed = true
 }
 
+priv enum LogReply { Data { bytes: std.bytes.Bytes }, End { result: bleet.talk.End }, Wait }
+
+/// Read only the bytes seen at the start of this turn. More may arrive while the job runs.
+priv fn log_reply(fd: i32, size: u64, from: u64, end: Option<bleet.talk.End>, looks: bool) -> LogReply needs { bleet.sys.C } {
+    if size > from {
+        let most = 8 + std.num.min(size - from, 262144)
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_u64_le(from)
+        bytes.resize(most, 0)
+        let at: u64 = 8
+        while at < most {
+            let n = bleet.sys.C.pread(fd, mut bytes.slice_mut(at, most), (from + (at - 8)).to_i64()) ?? 0
+            if n <= 0 {
+                let .Some(saved) = end else { return .Wait }
+                // A viewer needs a lost-log error. Marking the job lost would let --again run it twice.
+                return .End { result: bleet.talk.End { code: 125, signal: 0, lost: looks || saved.lost, why: "ended, but some of its output could not be read", ..saved.clone() } }
+            }
+            at += n.to_u64()
+        }
+        return .Data { bytes }
+    }
+    if end is .Some(result) { .End { result: result.clone() } } else { .Wait }
+}
+
 /// Passes on what the job has printed since, and then how it ended. True when there can be more at once.
 fn Serve.follow_log(mut s: Serve, i: u64) -> bool needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
     if !s.conns[i].attached || s.conns[i].ended || s.conns[i].w.waiting() > BLOCK { return false }
     let .Some(j) = s.find(s.conns[i].job) else { return false }
-    let done = s.jobs[j].stage == .Done
+    let end: Option<bleet.talk.End> = if s.jobs[j].stage == .Done { .Some(s.jobs[j].end.clone() ?? bleet.talk.End { code: 125, lost: true }) } else { .None }
     let from = s.conns[i].log_at
     let fd = bleet.sys.C.open(bleet.sys.cpath("${s.job_dir(j)}/log"), std.os.O_RDONLY | std.os.O_CLOEXEC, 0) ?? -1
-    if fd >= 0 {
-        let b = std.bytes.Bytes.new()
-        let n = 0i64
-        let size = bleet.sys.size_of(fd)
-        if size > from {
-            // What comes in meanwhile is for the next look.
-            let most = 8 + std.num.min(size - from, 262144)
-            b.push_u64_le(from)
-            b.resize(most, 0)
-            n = bleet.sys.C.pread(fd, mut b.slice_mut(8, most), from.to_i64()) ?? 0
-        }
-        let _ = bleet.sys.C.close(fd)
-        if n > 0 {
-            s.conns[i].w.send(bleet.talk.LOG, b.view_of()[0..8 + n.to_u64()])
-            s.conns[i].log_at = from + n.to_u64()
+    let size = if fd >= 0 { bleet.sys.size_of(fd) } else { 0 }
+    let reply = log_reply(fd, size, from, end, s.conns[i].looks)
+    if fd >= 0 { let _ = bleet.sys.C.close(fd) }
+    match reply {
+        .Data { bytes } => {
+            s.conns[i].w.send(bleet.talk.LOG, bytes)
+            s.conns[i].log_at = from + (bytes.len() - 8)
             return true
-        }
+        },
+        .End { result } => { s.conns[i].w.send_json(bleet.talk.END, result); s.conns[i].ended = true },
+        .Wait => if s.now - s.conns[i].w.sent > 5_000 { s.conns[i].w.send(bleet.talk.PING, "") },
     }
-    if done {
-        s.conns[i].w.send_json(bleet.talk.END, s.jobs[j].end ?? bleet.talk.End { code: 125, lost: true })
-        s.conns[i].ended = true
-    } else if s.now - s.conns[i].w.sent > 5_000 { s.conns[i].w.send(bleet.talk.PING, "") }
     false
+}
+
+test "a finished log cannot end successfully with unread bytes" {
+    provide { std.sys.Host, bleet.sys.C } {
+        let t = std.r#test.TempDir.with_prefix("bleet")?
+        defer std.r#test.TempDir.close(move t)?
+        let path = t.join("log")?
+        std.sys.write_text(path, "abcdef")?
+        let saved: Option<bleet.talk.End> = .Some(bleet.talk.End { code: 0, ran_ms: 42 })
+        // A write-only descriptor has the right size but pread fails.
+        let bad = bleet.sys.C.open(bleet.sys.cpath(path), std.os.O_WRONLY | std.os.O_CLOEXEC, 0)?
+        defer { let _ = bleet.sys.C.close(bad) }
+        let size = bleet.sys.size_of(bad)
+        assert size == 6
+        let .End { result: failed } = log_reply(bad, size, 2, saved, false) else { assert false; return }
+        assert failed.code == 125 && !failed.lost && !failed.why.is_empty() && failed.ran_ms == 42
+        assert log_reply(bad, size, 2, .None, false) is .Wait
+        let .End { result: viewer } = log_reply(bad, size, 2, saved, true) else { assert false; return }
+        assert viewer.lost && !viewer.why.is_empty()
+        let fd = bleet.sys.C.open(bleet.sys.cpath(path), std.os.O_RDONLY | std.os.O_CLOEXEC, 0)?
+        defer { let _ = bleet.sys.C.close(fd) }
+        let .Data { bytes } = log_reply(fd, size, 2, saved, false) else { assert false; return }
+        let offset = std.bytes.Reader.new(bytes)
+        assert offset.u64_le() == .Some(2) && bytes.to_str_range(8, bytes.len())? == "cdef"
+        let .End { result: done } = log_reply(fd, size, size, saved, false) else { assert false; return }
+        assert done.code == 0
+        // A positive short read followed by EOF must not count as the whole block either.
+        let .End { result: partial } = log_reply(fd, size + 1, 2, saved, false) else { assert false; return }
+        assert partial.code == 125 && !partial.lost
+        // Truncate the same inode after measuring it, so pread reaches EOF too early.
+        let truncate = bleet.sys.C.open(bleet.sys.cpath(path), std.os.O_WRONLY | std.os.O_TRUNC | std.os.O_CLOEXEC, 0)?
+        let _ = bleet.sys.C.close(truncate)
+        let .End { result: short } = log_reply(fd, size, 2, saved, false) else { assert false; return }
+        assert short.code == 125 && !short.lost
+        let .End { result: empty } = log_reply(fd, bleet.sys.size_of(fd), 0, saved, false) else { assert false; return }
+        assert empty.code == 0
+    }
 }
 
 /// After a restart: jobs that went on without the agent, and the ones the machine took with it.
