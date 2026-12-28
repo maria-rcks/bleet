@@ -117,13 +117,21 @@ pub fn ask(db: str, path: str) -> u8 needs { std.sys.Host, bleet.sys.C } {
 pub fn load(path: str) -> Day needs { std.sys.Fs } { bleet.json.decode<Day>(bleet.sys.text(path)) catch { _ => Day {} } }
 
 /// One machine's runs, as they are held by an agent.
-pub struct Held { pub state: str, pub queued: u64, pub all: Vec<Run>, at: u64 = 0 }
+pub struct Held { pub state: str, pub queued: u64, pub all: Vec<Run>, at: u64 = 0, pub cleared: u64 = 0 }
 
 /// Whether its state or its queue changed after `n`.
 pub fn Held.fresh(h: Held, n: u64) -> bool { h.at > n }
 
 /// Takes in a whole reading or a piece of news. `n` counts on for each run that is new or changed.
 pub fn Held.merge(mut h: Held, state: str, queued: u64, runs: Vec<Run>, now_ms: i64, mut n: u64) {
+    // An absent source invalidates the whole day, even when a peer sends no rows.
+    if state == "absent" {
+        if h.state != "absent" || h.queued != 0 || !h.all.is_empty() {
+            n += 1
+            h = Held { state: "absent", queued: 0, all: [], at: n, cleared: if h.all.is_empty() { h.cleared } else { n } }
+        }
+        return
+    }
     if h.state != state || h.queued != queued { h.state = state.clone(); h.queued = queued; n += 1; h.at = n }
     if runs.is_empty() { return }
     let at: Map<str, u64> = Map.new()
@@ -171,4 +179,8 @@ test "only what changed gets a new number" {
     ended[0].to = 2_000_000
     h.merge("known", 1, ended, 2_000_001, mut n)
     assert n == 104 && h.all.len() == 2 && h.all[0].n == 104 && h.all[1].n == 103
+    h.merge("absent", 0, [], 2_000_002, mut n)
+    assert n == 105 && h.fresh(104) && h.all.is_empty() && h.queued == 0
+    h.merge("absent", 0, [], 2_000_003, mut n)
+    assert n == 105
 }

@@ -135,6 +135,8 @@ fn accounts(all: Vec<bleet.talk.Seen>) -> Option<Accounts> {
 /// Runs that changed after `since`: machine, run, thread, project, model, start, end or 0, and whether it
 /// ended by itself. A whole day of them would be too much for every two seconds.
 fn runs(peers: Vec<bleet.serve.Peer>, since: u64, n: u64) -> str {
+    // A lower cursor tells an open page to replace its copy. Include the other machines too.
+    if since > 0 && peers.any({ p => p.runs.cleared > since }) { return runs(peers, 0, 0) }
     let out = "{\"n\":$n,\"runs\":["
     let first = true
     for i in 0..peers.len() {
@@ -288,6 +290,17 @@ test "nothing personal passes, whatever a machine says" {
     let text = runs(one, 6, 7)
     assert text == "{\"n\":7,\"runs\":[[0,\"0123456789\",\"abcdefabcd\",\"a \\\"b\\\"\",\"${bleet.talk.plain_name(bad)}\",3000,0,1]]}" && !text.contains("example")
     assert runs(one, 7, 7) == "{\"n\":7,\"runs\":[]}"
+    // A page can miss the absent state entirely. Its old copy must still be replaced.
+    let other = one[0].clone()
+    let n: u64 = 7
+    one[0].runs.merge("absent", 0, [], 6000, mut n)
+    one[0].runs.merge("known", 0, [], 7000, mut n)
+    let reset = runs(one, 7, n)
+    assert reset == "{\"n\":0,\"runs\":[]}"
+    assert runs(one, 0, n) == "{\"n\":9,\"runs\":[]}"
+    assert runs(one, n, n) == "{\"n\":9,\"runs\":[]}"
+    one.push(other)
+    assert runs(one, 7, n) == runs(one, 0, 0) && runs(one, 7, n).contains("0123456789")
 }
 
 test "a page token opens until it expires, and only for its key" {
