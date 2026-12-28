@@ -110,6 +110,20 @@ priv struct Run {
     noted: bool = false,
 }
 
+/// The command and its extra inputs are relative to the same folder. All scans use checkout paths.
+priv fn project_paths(root: str, cwd: str, mut with: Vec<str>) -> str fails { bleet.sys.Trouble } {
+    if cwd == root { return "" }
+    let at = cwd[root.len() + 1..cwd.len()].clone()
+    for i in 0..with.len() {
+        let name = with[i].clone()
+        // A prefix would turn an absolute or empty path into a selection inside the checkout.
+        if (bleet.files.plain_path(name) ?? ".") == "." { fail bleet.sys.Trouble { why: "--with $name is not a path inside this folder" } }
+        // Keep a trailing slash so the scan can still require a directory.
+        with[i] = "$at/$name"
+    }
+    at
+}
+
 pub fn run(move o: Options) -> u8 needs { std.tasks.Tasks, std.sys.Host, bleet.sys.C, mutual.Native } fails { bleet.sys.Trouble } {
     let began = std.sys.Clock.wall().ns
     let ways = bleet.door.ways()?
@@ -118,6 +132,7 @@ pub fn run(move o: Options) -> u8 needs { std.tasks.Tasks, std.sys.Host, bleet.s
     let cwd = std.sys.Fs.resolve(".") catch { _ => fail bleet.sys.Trouble { why: "this folder is gone" } }
     let root = bleet.files.root_of(cwd)
     if root == bleet.config.home() || root == "/" { fail bleet.sys.Trouble { why: "this would send your whole home folder. Run it inside a project" } }
+    let at = project_paths(root, cwd, mut o.with)?
     let folder = std.enc.hex_str(std.hash.blake3(root)[0..8])
     let cache = cache_folder()
     // A folder that was sent before is in both places. Then both sides look at theirs at the same time.
@@ -136,7 +151,7 @@ pub fn run(move o: Options) -> u8 needs { std.tasks.Tasks, std.sys.Host, bleet.s
     let watcher_fd = if std.sys.Signals.poll_fd(signals) is .Some(fd) { fd.raw_fd() } else { -1 }
     let typing = Typing.new(o.stdin)
     if o.stdin && o.again { typing.spool = nameless() catch { _ => fail bleet.sys.Trouble { why: "--again keeps the input for a second run, and there is no room for it here" } } }
-    let r = Run { ways, cfg, o, root: root.clone(), at: if cwd == root { "" } else { cwd[root.len() + 1..cwd.len()].clone() }, folder: folder.clone(), list, net: Net.open()?, watcher_fd, struck: 0, last_signal: 0, refused: [], early: [], began, typing, memo: "$cache/$folder" }
+    let r = Run { ways, cfg, o, root: root.clone(), at, folder: folder.clone(), list, net: Net.open()?, watcher_fd, struck: 0, last_signal: 0, refused: [], early: [], began, typing, memo: "$cache/$folder" }
     let first: Option<Try> = .None
     if early {
         let done = std.sync.WaitFlag.new()
@@ -257,6 +272,47 @@ priv fn scan(root: str, with: Vec<str>, cache: str, folder: str) -> Scanned need
     let list = bleet.files.list(root, with, mut memory) catch { bleet.sys.Trouble { why } => return Scanned { list: bleet.files.Listing { items: [], secrets: [], odd: 0, bytes: 0 }, why } }
     if memory.changed { let _ = try std.sys.Fs.make_dir_all(cache); memory.save("$cache/$folder") }
     Scanned { list, why: "" }
+}
+
+test "with selects files from the invoking folder on first and cached scans" {
+    provide { std.sys.Host, bleet.sys.C, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("bleet")?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.join("project")?
+        let sub = "$root/app/src"
+        let cache = t.join("cache")?
+        std.sys.Fs.make_dir_all(cache)?
+        for dir in [root.clone(), sub.clone()] {
+            std.sys.Fs.make_dir_all("$dir/dist")?
+            std.sys.write_text("$dir/marker.txt", if dir == root { "top" } else { "local" })?
+            std.sys.write_text("$dir/dist/out", if dir == root { "top" } else { "local" })?
+        }
+        std.sys.write_text("$root/.gitignore", "marker.txt\ndist/\nonly.txt\nlink\n")?
+        std.sys.write_text("$root/only.txt", "top")?
+        let memory = bleet.files.Memory.new()
+        let .Some(st) = bleet.sys.look("$root/marker.txt") else { assert false; return }
+        memory.note("marker.txt", st, std.hash.blake3("top"))
+        memory.save("$cache/project")
+        assert bleet.files.Memory.load("$cache/project").bytes() > 0
+        for dir in [root.clone(), sub.clone()] {
+            let with: Vec<str> = ["marker.txt", "./marker.txt", "./dist/"]
+            let at = project_paths(root, dir, mut with)?
+            let prefix = if dir == root { "" } else { "app/src/" }
+            let cold = bleet.files.list_as(root, with, mut memory, false)?
+            let cached = scan(root, with, cache, "project").open()?
+            assert at == if dir == root { "" } else { "app/src" }
+            for got in [cold, cached] {
+                assert got.items.len() == 3 && got.items.any({ it => it.path == "${prefix}marker.txt" }) && got.items.any({ it => it.path == "${prefix}dist/out" })
+            }
+        }
+        assert bleet.sys.C.symlink(bleet.sys.cpath(root), bleet.sys.cpath("$sub/link")) == 0
+        for name in ["only.txt", "./", "", "/marker.txt", "../marker.txt", "./link/", "link/marker.txt", "marker.txt/"] {
+            let with: Vec<str> = [name.clone()]
+            if (try project_paths(root, sub, mut with)) is .Err(_) { continue }
+            assert (try bleet.files.list_as(root, with, mut memory, false)) is .Err(_)
+            assert (try scan(root, with, cache, "project").open()) is .Err(_)
+        }
+    }
 }
 
 priv fn scan_and_tell(root: str, with: Vec<str>, cache: str, folder: str, done: std.sync.WaitFlag) -> Scanned needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.sys.Clock, bleet.sys.C } {

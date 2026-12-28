@@ -7,7 +7,6 @@ December 23, 2026. The agent, `run`, `ps`, `logs`, `stop`, the page with outages
 Found at f4567d5 on December 24, and not repaired yet:
 
 - **Files that need more than about 20 seconds to send do not arrive.** 100 MB at 3 MB/s are enough. bleet tries again from the beginning, up to five times, and then ends with 125 and "no machine could take the job". It says so and nothing runs, but on a slow line a large folder can't be sent for the first time. Results and output that come home are not affected.
-- **`--with` still counts paths from the top of the checkout.** In a subfolder, both `--with .env` and `--with ./.env` send the top folder's `.env`. To select a file in `sub`, use `--with sub/ignored.txt`.
 - **A cloud machine can be left running.** If `boat new` fails after it made the machine, and `boat list` fails too, bleet calls the machine gone. It runs on until its hour ends.
 - **A login script that prints something** costs each job the first variable of its environment.
 - **The cost of cloud machines can be old or 0** when `boat billing` fails, and still have a fresh time.
@@ -19,6 +18,8 @@ An interrupted run used to suggest `bleet back <id>` even when it could not save
 `--env` accepts names starting with an ASCII letter or `_`, followed by ASCII letters, digits or `_`, without the old 32-byte limit. The worker also keeps the older rule for names like `9FIRST` and `A_B-C`. These can have up to 32 ASCII letters, digits, underscores or dashes and must start with a letter or digit. The test in `src/jobs.blood` checks what reaches the helper.
 
 Only `bleet serve` uses the agent's log format for errors. A command such as `bleet run -- npm run serve` now prints an ordinary command-line error.
+
+From `sub`, both `--with .env` and `--with ./.env` now select `sub/.env`. If it is missing, the command fails even if the checkout has a top-level `.env`. The test in `src/run.blood` checks the first scan and a scan with a saved cache.
 
 Somebody else went through dfa4894 and made twenty faults happen on machines of their own. What each was, and what is done about it:
 
