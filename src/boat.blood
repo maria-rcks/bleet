@@ -194,7 +194,7 @@ pub struct Bill { pub day: i64 = 0, pub base_s: u64 = 0, pub since: i64 = 0, pub
 pub struct Vm { pub id: str, pub name: str, pub size: str, pub state: str, pub cores: u64, pub born_s: i64 }
 
 @derive(bleet.json.Json)
-priv struct Limits { creditUsedSeconds: u64 = 0, creditSecondsPerDollar: u64 = 0 }
+priv struct Limits { creditUsedSeconds: u64, creditSecondsPerDollar: u64 }
 @derive(bleet.json.Json)
 priv struct Billing { limits: Limits }
 
@@ -205,17 +205,46 @@ pub fn bill(path: str) -> u8 needs { std.sys.Host } {
     let zone = std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0
     let .Some(all) = listed() else { return 1 }
     let r = boat(["billing", "--json"], 30)
-    let day = (wall + zone) / 86_400
+    was.refresh(all, r, wall, (wall + zone) / 86_400)
+    if (try bleet.sys.replace(path, bleet.json.encode(was))) is .Ok(_) { 0 } else { 1 }
+}
+
+priv fn Bill.refresh(mut was: Bill, all: Vec<Listed>, r: Ran, wall: i64, day: i64) {
+    // A successful list tells us nothing about when the cost was last measured.
+    was.boats = [Vm { id: x.id.clone(), name: bleet.talk.plain_title(x.name), size: bleet.talk.plain_name(x.r#type), state: bleet.talk.plain_name(x.state), cores: x.vcpu, born_s: if (try std.time.parse_rfc3339(x.createdAt)) is .Ok(t) { t.ns / 1_000_000_000 } else { wall } } for x in all]
+    if !r.ok { return }
     for line in r.out.lines() {
         let b = bleet.json.decode<Billing>(line) catch { _ => continue }
         if b.limits.creditSecondsPerDollar == 0 { continue }
         // Only the total is told, so today is what came on top of its first reading of the day.
         if was.day != day { was.day = day; was.base_s = b.limits.creditUsedSeconds; was.since = wall }
         was.cents = b.limits.creditUsedSeconds.saturating_sub(was.base_s) * 100 / b.limits.creditSecondsPerDollar
+        was.at_s = wall
     }
-    was.at_s = wall
-    was.boats = [Vm { id: x.id.clone(), name: bleet.talk.plain_title(x.name), size: bleet.talk.plain_name(x.r#type), state: bleet.talk.plain_name(x.state), cores: x.vcpu, born_s: if (try std.time.parse_rfc3339(x.createdAt)) is .Ok(t) { t.ns / 1_000_000_000 } else { wall } } for x in all]
-    if (try bleet.sys.replace(path, bleet.json.encode(was))) is .Ok(_) { 0 } else { 1 }
+}
+
+test "a fresh machine list does not make a failed billing reading fresh" {
+    let list = bleet.json.decode<List>("{\"sandboxes\":[{\"id\":\"bx_test\",\"name\":\"test\",\"vcpu\":4}]}")?
+    let old = "{\"day\":1,\"base_s\":100,\"since\":87000,\"cents\":35,\"at_s\":90000,\"boats\":[]}"
+    let good = "{\"limits\":{\"creditUsedSeconds\":200,\"creditSecondsPerDollar\":100}}"
+    for bad in [Ran { ok: true, out: "" }, Ran { ok: true, out: "broken" },
+        Ran { ok: true, out: "{\"limits\":{\"creditUsedSeconds\":200,\"creditSecondsPerDollar\":0}}" },
+        Ran { ok: true, out: "{\"limits\":{\"creditSecondsPerDollar\":100}}" }, Ran { ok: false, out: good.clone() }] {
+        let bill = bleet.json.decode<Bill>(old)?
+        bill.refresh(list.sandboxes, bad, 173000, 2)
+        let saved = bleet.json.decode<Bill>(bleet.json.encode(bill))?
+        assert saved.boats.len() == 1 && saved.boats[0].id == "bx_test" && saved.boats[0].cores == 4
+        assert saved.at_s == 90000 && saved.cents == 35
+        assert saved.day == 1 && saved.base_s == 100 && saved.since == 87000
+        saved.refresh([], Ran { ok: true, out: good.clone() }, 173100, 2)
+        assert saved.boats.is_empty() && saved.at_s == 173100 && saved.cents == 0
+        assert saved.day == 2 && saved.base_s == 200 && saved.since == 173100
+        saved.refresh([], Ran { ok: true, out: "{\"limits\":{\"creditUsedSeconds\":250,\"creditSecondsPerDollar\":100}}" }, 173200, 2)
+        assert saved.at_s == 173200 && saved.cents == 50 && saved.since == 173100 && saved.base_s == 200
+    }
+    let first = Bill {}
+    first.refresh(list.sandboxes, Ran { ok: false, out: good }, 173000, 2)
+    assert first.at_s == 0 && first.since == 0 && first.boats.len() == 1
 }
 
 test "a cloud machine is as big as the job needs, and an id is only an id" {
