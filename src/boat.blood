@@ -189,7 +189,10 @@ priv fn Skipper.finish(mut s: Skipper) needs { std.sys.Host, bleet.sys.C } {
 
 /// What the account has and has used, for the page. No name of an account or a person is in it.
 @derive(bleet.json.Json)
-pub struct Bill { pub day: i64 = 0, pub base_s: u64 = 0, pub since: i64 = 0, pub cents: u64 = 0, pub at_s: i64 = 0, pub boats: Vec<Vm> = [] }
+pub struct Bill {
+    pub day: i64 = 0, pub base_s: u64 = 0, pub since: i64 = 0, pub cents: u64 = 0, pub at_s: i64 = 0, pub boats: Vec<Vm> = [],
+    pub last_s: Option<u64> = .None, pub used_s: u64 = 0,
+}
 @derive(bleet.json.Json)
 pub struct Vm { pub id: str, pub name: str, pub size: str, pub state: str, pub cores: u64, pub born_s: i64 }
 
@@ -212,15 +215,28 @@ pub fn bill(path: str) -> u8 needs { std.sys.Host } {
 priv fn Bill.refresh(mut was: Bill, all: Vec<Listed>, r: Ran, wall: i64, day: i64) {
     // A successful list tells us nothing about when the cost was last measured.
     was.boats = [Vm { id: x.id.clone(), name: bleet.talk.plain_title(x.name), size: bleet.talk.plain_name(x.r#type), state: bleet.talk.plain_name(x.state), cores: x.vcpu, born_s: if (try std.time.parse_rfc3339(x.createdAt)) is .Ok(t) { t.ns / 1_000_000_000 } else { wall } } for x in all]
-    if !r.ok { return }
+    if !r.ok || wall <= was.at_s { return }
+    let latest: Option<Limits> = .None
     for line in r.out.lines() {
         let b = bleet.json.decode<Billing>(line) catch { _ => continue }
-        if b.limits.creditSecondsPerDollar == 0 { continue }
-        // Only the total is told, so today is what came on top of its first reading of the day.
-        if was.day != day { was.day = day; was.base_s = b.limits.creditUsedSeconds; was.since = wall }
-        was.cents = b.limits.creditUsedSeconds.saturating_sub(was.base_s) * 100 / b.limits.creditSecondsPerDollar
-        was.at_s = wall
+        if b.limits.creditSecondsPerDollar > 0 { latest = .Some(b.limits) }
     }
+    let .Some(limits) = latest else { return }
+    let total = limits.creditUsedSeconds
+    let rate = limits.creditSecondsPerDollar
+    if was.day != day || was.at_s == 0 {
+        was.day = day; was.base_s = total; was.since = wall; was.used_s = 0
+    } else if was.last_s is .Some(previous) {
+        // A lower total starts a new count. Keep even fractions of a cent from before the reset.
+        was.used_s = was.used_s.saturating_add(total.saturating_sub(previous))
+    } else {
+        // Older bills saved only the first total and whole cents. Recover at least those cents.
+        let minimum = was.cents.saturating_mul(rate).saturating_add(99) / 100
+        was.used_s = std.num.max(minimum, total.saturating_sub(was.base_s))
+    }
+    was.last_s = .Some(total)
+    was.cents = was.used_s.saturating_mul(100) / rate
+    was.at_s = wall
 }
 
 test "a fresh machine list does not make a failed billing reading fresh" {
@@ -245,6 +261,45 @@ test "a fresh machine list does not make a failed billing reading fresh" {
     let first = Bill {}
     first.refresh(list.sandboxes, Ran { ok: false, out: good }, 173000, 2)
     assert first.at_s == 0 && first.since == 0 && first.boats.len() == 1
+}
+
+test "a counter reset keeps the day's measured usage across restarts and retries" {
+    let bill = Bill {}
+    let costs: Vec<u64> = []
+    let readings: Vec<u64> = [100, 135, 3, 13]
+    for i in 0..readings.len() {
+        let sample = Ran { ok: true, out: "{\"limits\":{\"creditUsedSeconds\":${readings[i]},\"creditSecondsPerDollar\":100}}" }
+        let wall = 87000 + i.to_i64() * 10
+        bill.refresh([], sample, wall, 1)
+        bill = bleet.json.decode<Bill>(bleet.json.encode(bill))?
+        bill.refresh([], sample, wall + 1, 1)
+        costs.push(bill.cents)
+    }
+    assert costs == [0, 35, 35, 45] && bill.since == 87000
+    let low = Ran { ok: true, out: "{\"limits\":{\"creditUsedSeconds\":3,\"creditSecondsPerDollar\":100}}" }
+    bill.refresh([], low, 87020, 1)
+    assert bill.at_s == 87031 && bill.cents == 45
+    let retry = Ran { ok: true, out: "${low.out}\n{\"limits\":{\"creditUsedSeconds\":13,\"creditSecondsPerDollar\":100}}" }
+    bill.refresh([], retry, 87040, 1)
+    assert bill.at_s == 87040 && bill.cents == 45
+    bill.refresh([], low, 173000, 2)
+    assert bill.cents == 0 && bill.since == 173000 && bill.base_s == 3
+
+    let old = bleet.json.decode<Bill>("{\"day\":1,\"base_s\":100,\"since\":87000,\"cents\":35,\"at_s\":90000,\"boats\":[]}")?
+    old.refresh([], low, 90010, 1)
+    assert old.cents == 35 && old.since == 87000
+    old.refresh([], retry, 90020, 1)
+    assert old.cents == 45
+
+    // Two half cents on either side of a reset still make a cent.
+    let partial = Bill {}
+    let totals: Vec<u64> = [100, 105, 0, 5]
+    for i in 0..totals.len() {
+        let sample = Ran { ok: true, out: "{\"limits\":{\"creditUsedSeconds\":${totals[i]},\"creditSecondsPerDollar\":1000}}" }
+        partial.refresh([], sample, 87000 + i.to_i64(), 1)
+        partial = bleet.json.decode<Bill>(bleet.json.encode(partial))?
+    }
+    assert partial.cents == 1
 }
 
 test "a cloud machine is as big as the job needs, and an id is only an id" {

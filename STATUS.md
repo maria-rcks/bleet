@@ -139,7 +139,7 @@ Not in a test here, only tried by hand: a power loss in the middle of a job, a d
 - Stopping an agent for a minute or more looks like an outage of its machine.
 - Jobs don't see the owner's tools in `~`, such as nvm or cargo. What they need has to be installed for everybody, or for `bleet-jobs`.
 - A cloud machine is a plain boat VM. A job there installs what it needs, or it has to come from a snapshot, which is not built.
-- The bill counts the whole account, from the agent's first reading of the day. boat tells no more than a total.
+- The bill counts increases in the whole account's usage from the agent's first reading of the day. If the total drops, bleet keeps the usage it already measured and counts from the lower reading. It cannot tell how much was used between the reset and that reading.
 - Short-lived programs, such as a compiler's, use more than the list of programs shows, because it looks every ten seconds. The machine's and each job's own numbers are exact.
 - Jobs wait in the order they asked, per machine. A big one that waits holds back smaller ones behind it on that machine.
 - A job goes on when its caller is killed, unless it still waits for typed input. `bleet stop` ends it.
