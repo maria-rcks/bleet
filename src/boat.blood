@@ -240,6 +240,12 @@ pub struct Bill {
     pub day: i64 = 0, pub base_s: u64 = 0, pub since: i64 = 0, pub cents: u64 = 0, pub at_s: i64 = 0, pub boats: Vec<Vm> = [],
     pub last_s: Option<u64> = .None, pub used_s: u64 = 0,
 }
+
+/// After a clock rollback the saved cost is unknown until the clock catches up.
+pub fn Bill.cost_known(b: Bill, wall: i64) -> bool {
+    b.at_s > 0 && b.at_s <= wall && wall - b.at_s < 600
+}
+
 @derive(bleet.json.Json)
 pub struct Vm { pub id: str, pub name: str, pub size: str, pub state: str, pub cores: u64, pub born_s: i64 }
 
@@ -369,6 +375,7 @@ test "a fresh machine list does not make a failed billing reading fresh" {
 
 test "a counter reset keeps the day's measured usage across restarts and retries" {
     let bill = Bill {}
+    assert !bill.cost_known(0) && !bill.cost_known(1)
     let costs: Vec<u64> = []
     let readings: Vec<u64> = [100, 135, 3, 13]
     for i in 0..readings.len() {
@@ -383,9 +390,16 @@ test "a counter reset keeps the day's measured usage across restarts and retries
     let low = Ran { ok: true, out: "{\"limits\":{\"creditUsedSeconds\":3,\"creditSecondsPerDollar\":100}}" }
     bill.refresh([], low, 87020, 1)
     assert bill.at_s == 87031 && bill.cents == 45
+    // Neither a rollback across midnight nor a retry at the saved time resets usage.
+    let saved = bleet.json.encode(bill)
+    bill.refresh([], low, 79831, 0)
+    assert !bill.cost_known(79831) && !bill.cost_known(87030) && bleet.json.encode(bill) == saved
+    bill.refresh([], low, 87031, 1)
+    assert bill.cost_known(87031) && bleet.json.encode(bill) == saved
+    assert bill.cost_known(87630) && !bill.cost_known(87631)
     let retry = Ran { ok: true, out: "${low.out}\n{\"limits\":{\"creditUsedSeconds\":13,\"creditSecondsPerDollar\":100}}" }
     bill.refresh([], retry, 87040, 1)
-    assert bill.at_s == 87040 && bill.cents == 45
+    assert bill.at_s == 87040 && bill.cents == 45 && bill.cost_known(87040)
     bill.refresh([], low, 173000, 2)
     assert bill.cents == 0 && bill.since == 173000 && bill.base_s == 3
 

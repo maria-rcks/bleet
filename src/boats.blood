@@ -449,7 +449,7 @@ fn Serve.measure_boats(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.N
     let bill = read_bill(bleet.sys.text(file), pending, mut s.former_boats)
     if disabled { return }
     let wall = s.wall / 1_000_000_000
-    s.state.boat_known = bill.at_s > 0 && wall - bill.at_s < 600
+    s.state.boat_known = bill.cost_known(wall)
     s.state.boat_cents = bill.cents
     s.state.boat_since = bill.since
     let out: Vec<bleet.talk.Boat> = []
