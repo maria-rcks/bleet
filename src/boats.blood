@@ -328,6 +328,22 @@ priv fn retire_boats(mut vessels: Vec<Vessel>, mut passages: Vec<Passage>, mut c
     }
 }
 
+/// Only a complete list can show that a retired machine has left the bill.
+priv fn read_bill(raw: str, pending: bool, mut former: Vec<FormerBoat>) -> bleet.boat.Bill {
+    let bill = bleet.json.decode<bleet.boat.Bill>(raw) catch { _ => return bleet.boat.Bill {} }
+    if pending || former.is_empty() { return bill }
+    if bill.boats.is_empty() {
+        // Bill gives an omitted list the same default as an explicit empty one.
+        let fields = std.json.Cursor.new(std.bytes.of_str(raw))
+        while (fields.next_field() ?? .None) is .Some(f) {
+            if std.json.key_eq(f.key_raw, "boats") { former = []; break }
+        }
+    } else {
+        former.retain({ old => bill.boats.any({ x => x.id == old.id }) })
+    }
+    bill
+}
+
 test "gone machines leave only billing totals and keep every live route in order" {
     provide { std.Unsafe } { provide { mutual.Native } {
         let vessels: Vec<Vessel> = []
@@ -371,6 +387,21 @@ test "gone machines leave only billing totals and keep every live route in order
         assert vessels.len() == 2 && vessels[0].st.state == "failed" && vessels[1].st.id == "bx_7"
         assert passages[0].b == NONE && passages[1].b == 1
         assert conns[2].role == .Boat(1) && conns[3].role == .Through(1)
+
+        // Bills from before the usage counters still identify our machines.
+        let listed = "{\"day\":1,\"base_s\":100,\"since\":90,\"cents\":71,\"at_s\":100,\"boats\":[{\"id\":\"bx_3\",\"name\":\"boat-3\",\"size\":\"small\",\"state\":\"ready\",\"cores\":2,\"born_s\":1}]}"
+        let old = read_bill(listed, false, mut former)
+        assert old.cents == 71 && former.len() == 1 && former[0].id == "bx_3"
+        for gap in ["", "{", "{}", "{\"other\":{\"boats\":[]}}", "{\"boats\":null}", "{\"boats\":[{}]}", "{\"boats\":[]}x"] {
+            let missing = read_bill(gap, false, mut former)
+            assert missing.boats.is_empty() && missing.at_s == 0 && former.len() == 1
+        }
+        let empty = bleet.json.encode(bleet.boat.Bill {})
+        let _ = read_bill(empty, true, mut former)
+        let back = read_bill(listed, false, mut former)
+        assert former.len() == 1 && former[0].id == back.boats[0].id && former[0].cpu == 13 && former[0].jobs == 2
+        let _ = read_bill(empty, false, mut former)
+        assert former.is_empty()
     } }
 }
 
@@ -415,8 +446,7 @@ fn Serve.measure_boats(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.N
         std.sys.arg(mut cmd, file)
         s.bill_pid = start_alone(cmd)
     }
-    let bill = bleet.json.decode<bleet.boat.Bill>(bleet.sys.text(file)) catch { _ => bleet.boat.Bill {} }
-    if !pending { s.former_boats.retain({ old => bill.boats.any({ x => x.id == old.id }) }) }
+    let bill = read_bill(bleet.sys.text(file), pending, mut s.former_boats)
     if disabled { return }
     let wall = s.wall / 1_000_000_000
     s.state.boat_known = bill.at_s > 0 && wall - bill.at_s < 600
