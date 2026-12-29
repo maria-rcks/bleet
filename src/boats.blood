@@ -5,6 +5,7 @@ namespace bleet.serve
 pub struct Vessel {
     dir: str, plan: bleet.boat.Plan, st: bleet.boat.Status, state: Option<bleet.talk.State>, heard: u64, conn: u64, dial_at: u64,
     fleet: bleet.config.Config, circle: Option<mutual.Circle>, busy_at: u64, touched: u64, pid: i32, since: u64, ending: bool, gone: bool, folders: Vec<str>,
+    initial_bill: Option<(u64, i64)> = .None,
 }
 
 /// A job on its way through this agent to a cloud machine.
@@ -29,6 +30,8 @@ fn Serve.adopt_boats(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Nat
 }
 
 priv fn Serve.launch(mut s: Serve, dir: str, plan: bleet.boat.Plan) -> u64 needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+    // The list is replaced atomically, even when the cost reading fails or the clock rolls back.
+    let initial_bill: Option<(u64, i64)> = if bleet.sys.look("${s.cfg.dir}/bill.json") is .Some(f) { .Some((f.inode, f.modified.ns)) } else { .None }
     let _ = try std.sys.write_text("$dir/alive", "")
     let cmd = std.sys.command(s.self_path)
     std.sys.arg(mut cmd, "__boat")
@@ -37,7 +40,7 @@ priv fn Serve.launch(mut s: Serve, dir: str, plan: bleet.boat.Plan) -> u64 needs
     let st = bleet.boat.read_status(dir)
     let ending = st.state == "ending" || bleet.sys.look("$dir/stop") is .Some(_)
     s.vessels.push(Vessel {
-        dir: dir.clone(), plan: plan.clone(), st, state: .None, heard: 0, conn: NONE, dial_at: 0,
+        dir: dir.clone(), plan: plan.clone(), st, state: .None, heard: 0, conn: NONE, dial_at: 0, initial_bill,
         fleet: bleet.config.Config { machines: [] }, circle: .None, busy_at: s.now, touched: s.now, pid, since: s.now, ending, gone: false, folders: [],
     })
     s.vessels.len() - 1
@@ -299,14 +302,15 @@ test "a slow bill is reaped before a retry even after its interval" {
 }
 
 /// What the last bill can still show after the machine and its connections are gone.
-struct FormerBoat { id: str, cpu: u64, jobs: u64 }
+struct FormerBoat { id: str, cpu: u64, jobs: u64, initial_bill: Option<(u64, i64)> = .None }
 
 // Small bills are cheaper to scan directly. Index only when both lists are large.
 const INDEX_BOATS: u64 = 32
 
 /// Passages and open connections refer to positions in this list. Keep their targets
 /// and adjust later positions when a completed machine leaves. Keep offer order too.
-priv fn retire_boats(mut vessels: Vec<Vessel>, mut passages: Vec<Passage>, mut conns: Vec<Conn>, mut former: Vec<FormerBoat>) needs { mutual.Native } {
+priv fn retire_boats(mut vessels: Vec<Vessel>, mut passages: Vec<Passage>, mut conns: Vec<Conn>, mut former: Vec<FormerBoat>) -> bool needs { mutual.Native } {
+    let previous = former.len()
     let b = vessels.len()
     while b > 0 {
         b -= 1
@@ -316,7 +320,10 @@ priv fn retire_boats(mut vessels: Vec<Vessel>, mut passages: Vec<Passage>, mut c
         let old = vessels.remove(b) ?? continue
         if old.circle is .Some(circle) { circle.close() }
         if !old.st.id.is_empty() {
-            former.push(FormerBoat { id: old.st.id.clone(), cpu: if old.state is .Some(st) { st.cpu } else { 0 }, jobs: if old.state is .Some(st) { running(st) } else { 0 } })
+            former.push(FormerBoat {
+                id: old.st.id.clone(), initial_bill: old.initial_bill,
+                cpu: if old.state is .Some(st) { st.cpu } else { 0 }, jobs: if old.state is .Some(st) { running(st) } else { 0 },
+            })
         }
         if b == vessels.len() { continue }
         for p in mut passages { if p.b != NONE && p.b > b { p.b -= 1 } }
@@ -329,24 +336,44 @@ priv fn retire_boats(mut vessels: Vec<Vessel>, mut passages: Vec<Passage>, mut c
             }
         }
     }
+    if previous == former.len() { return false }
+    // A stalled refresh needs just the last reading for each distinct id.
+    // Keep the same last-match precedence as the bill display.
+    if former.len() > 1 {
+        let seen: Set<str> = Set.new()
+        former.reverse()
+        former.retain({ old => seen.insert(old.id.clone()) })
+        former.reverse()
+    }
+    true
 }
 
 /// Only a complete list can show that a retired machine has left the bill.
-priv fn read_bill(raw: str, pending: bool, mut former: Vec<FormerBoat>) -> bleet.boat.Bill {
+priv fn read_bill(raw: str, pending: bool, version: Option<(u64, i64)>, mut former: Vec<FormerBoat>) -> bleet.boat.Bill {
     let bill = bleet.json.decode<bleet.boat.Bill>(raw) catch { _ => return bleet.boat.Bill {} }
     if pending || former.is_empty() { return bill }
     if bill.boats.is_empty() {
         // Bill gives an omitted list the same default as an explicit empty one.
         let fields = std.json.Cursor.new(std.bytes.of_str(raw))
+        let complete = false
         while (fields.next_field() ?? .None) is .Some(f) {
-            if std.json.key_eq(f.key_raw, "boats") { former = []; break }
+            if std.json.key_eq(f.key_raw, "boats") { complete = true; break }
         }
-    } else if former.len() >= INDEX_BOATS && bill.boats.len() >= INDEX_BOATS {
+        if !complete { return bill }
+    }
+    // A machine can start and finish between two lists. Only a different list
+    // can confirm its absence, regardless of elapsed time or later retirements.
+    if version is .Some(_) {
+        for old in mut former {
+            if old.initial_bill != version { old.initial_bill = .None }
+        }
+    }
+    if former.len() >= INDEX_BOATS && bill.boats.len() >= INDEX_BOATS {
         let listed: Set<str> = Set.new()
         for x in bill.boats { listed.insert(x.id.clone()) }
-        former.retain({ old => listed.contains(old.id) })
+        former.retain({ old => old.initial_bill is .Some(_) || listed.contains(old.id) })
     } else {
-        former.retain({ old => bill.boats.any({ x => x.id == old.id }) })
+        former.retain({ old => old.initial_bill is .Some(_) || bill.boats.any({ x => x.id == old.id }) })
     }
     bill
 }
@@ -397,27 +424,62 @@ test "gone machines leave only billing totals and keep every live route in order
 
         // Bills from before the usage counters still identify our machines.
         let listed = "{\"day\":1,\"base_s\":100,\"since\":90,\"cents\":71,\"at_s\":100,\"boats\":[{\"id\":\"bx_3\",\"name\":\"boat-3\",\"size\":\"small\",\"state\":\"ready\",\"cores\":2,\"born_s\":1}]}"
-        let old = read_bill(listed, false, mut former)
+        let old = read_bill(listed, false, .None, mut former)
         assert old.cents == 71 && former.len() == 1 && former[0].id == "bx_3"
         for gap in ["", "{", "{}", "{\"other\":{\"boats\":[]}}", "{\"boats\":null}", "{\"boats\":[{}]}", "{\"boats\":[]}x"] {
-            let missing = read_bill(gap, false, mut former)
+            let missing = read_bill(gap, false, .None, mut former)
             assert missing.boats.is_empty() && missing.at_s == 0 && former.len() == 1
         }
         let empty = bleet.json.encode(bleet.boat.Bill {})
-        let _ = read_bill(empty, true, mut former)
-        let back = read_bill(listed, false, mut former)
+        let _ = read_bill(empty, true, .None, mut former)
+        let back = read_bill(listed, false, .None, mut former)
         assert former.len() == 1 && former[0].id == back.boats[0].id && former[0].cpu == 13 && former[0].jobs == 2
-        let _ = read_bill(empty, false, mut former)
+        let _ = read_bill(empty, false, .None, mut former)
+        assert former.is_empty()
+
+        // The same empty or unrelated bill can outlive a short-lived machine.
+        // A replacement can have the same cost and even an earlier timestamp.
+        let before: Option<(u64, i64)> = .Some((4, 100))
+        let after: Option<(u64, i64)> = .Some((5, 90))
+        for stale in [empty.clone(), listed.replace("bx_3", "other")] {
+            former = [FormerBoat { id: "bx_3", cpu: 13, jobs: 2, initial_bill: before }]
+            for _ in 0..3 { let _ = read_bill(stale, false, before, mut former) }
+            let _ = read_bill(empty, true, after, mut former)
+            let _ = read_bill("{}", false, after, mut former)
+            let next = read_bill(listed, false, after, mut former)
+            assert former.len() == 1 && former[0].id == next.boats[0].id && former[0].cpu == 13 && former[0].jobs == 2
+            let _ = read_bill(empty, false, after, mut former)
+            assert former.is_empty()
+        }
+        // The first machine in a burst can be the only one listed later.
+        former = [FormerBoat { id: "bx_${i + 3}", cpu: 13 + i, jobs: 2, initial_bill: before } for i in 0..1025]
+        for _ in 0..10 { let _ = read_bill(empty, false, before, mut former) }
+        assert former.len() == 1025
+        let later: Vec<Vessel> = []
+        for _ in 0..2 {
+            let v = vessels[1].clone()
+            v.st.id = "later"
+            v.initial_bill = before
+            v.gone = true
+            later.push(v)
+            assert retire_boats(mut later, mut passages, mut conns, mut former)
+            let _ = read_bill(empty, false, before, mut former)
+            let _ = read_bill("{", false, after, mut former)
+            assert former.len() == 1026
+        }
+        let late = read_bill(listed, false, after, mut former)
+        assert former.len() == 1 && former[0].id == late.boats[0].id && former[0].cpu == 13 && former[0].jobs == 2
+        let _ = read_bill(empty, false, after, mut former)
         assert former.is_empty()
 
         // A large bill can overlap only part of our list and arrive in a different order.
         former = [FormerBoat { id: "bx_$i", cpu: i, jobs: 1 } for i in 0..32]
         let many = bleet.boat.Bill { boats: [bleet.boat.Vm { id: "bx_${39 - i}", name: "boat-$i", size: "small", state: "ready", cores: 2, born_s: 1 } for i in 0..32] }
         let raw = bleet.json.encode(many)
-        let _ = read_bill(raw, true, mut former)
-        let _ = read_bill("{", false, mut former)
+        let _ = read_bill(raw, true, .None, mut former)
+        let _ = read_bill("{", false, .None, mut former)
         assert former.len() == 32
-        let partial = read_bill(raw, false, mut former)
+        let partial = read_bill(raw, false, .None, mut former)
         assert partial.boats[0].id == "bx_39" && partial.boats[31].id == "bx_8"
         assert former.len() == 24 && former[0].id == "bx_8" && former[23].cpu == 31
 
@@ -468,8 +530,7 @@ fn Serve.measure_boats(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.N
         if !s.vessels[b].gone { s.measure_boat(b, idle_ms) }
         if s.vessels[b].gone && s.vessels[b].pid == 0 { retired = true }
     }
-    let previous = s.former_boats.len()
-    if retired { retire_boats(mut s.vessels, mut s.passages, mut s.conns, mut s.former_boats) }
+    let new_totals = retired && retire_boats(mut s.vessels, mut s.passages, mut s.conns, mut s.former_boats)
     // Collect the last child even if this machine stopped using cloud machines.
     let checking = s.bill_pid > 0
     let due = bill_due(mut s.bill_pid, s.billed, s.now)
@@ -481,7 +542,7 @@ fn Serve.measure_boats(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.N
         s.state.boat_known = false
         // No new bills while disabled. Only check the file when we have new totals
         // to match against it, or the last outstanding bill has just finished.
-        if pending || s.former_boats.is_empty() || (!checking && s.former_boats.len() == previous) { return }
+        if pending || s.former_boats.is_empty() || (!checking && !new_totals) { return }
     }
     let file = "${s.cfg.dir}/bill.json"
     if !disabled && due {
@@ -491,7 +552,10 @@ fn Serve.measure_boats(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.N
         std.sys.arg(mut cmd, file)
         s.bill_pid = start_alone(cmd)
     }
-    let bill = read_bill(bleet.sys.text(file), pending, mut s.former_boats)
+    let version: Option<(u64, i64)> = if !pending && s.former_boats.any({ old => old.initial_bill is .Some(_) }) && bleet.sys.look(file) is .Some(f) {
+        .Some((f.inode, f.modified.ns))
+    } else { .None }
+    let bill = read_bill(bleet.sys.text(file), pending, version, mut s.former_boats)
     if disabled { return }
     let wall = s.wall / 1_000_000_000
     s.state.boat_known = bill.cost_known(wall)
@@ -506,9 +570,9 @@ fn Serve.measure_boats(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.N
     for x in bill.boats {
         let one = bleet.talk.Boat { name: x.name.clone(), size: x.size.clone(), state: x.state.clone(), age_ms: std.num.max(wall - x.born_s, 0).to_u64() * 1000, cores: x.cores }
         if former_at is .Some(at) {
-            if at.get_cloned(x.id) is .Some(i) { one.mine = true; one.cpu = s.former_boats[i].cpu; one.jobs = s.former_boats[i].jobs }
+            if at.get_cloned(x.id) is .Some(i) { one.mine = true; one.cpu = s.former_boats[i].cpu; one.jobs = s.former_boats[i].jobs; s.former_boats[i].initial_bill = .None }
         } else {
-            for old in s.former_boats { if old.id == x.id { one.mine = true; one.cpu = old.cpu; one.jobs = old.jobs } }
+            for old in mut s.former_boats { if old.id == x.id { one.mine = true; one.cpu = old.cpu; one.jobs = old.jobs; old.initial_bill = .None } }
         }
         out.push(one)
     }
