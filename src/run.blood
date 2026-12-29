@@ -804,14 +804,16 @@ priv fn Typing.hear(mut t: Typing, body: [u8], now: u64) -> bool {
     let r = std.bytes.Reader.new(body)
     let have = r.u64_le() ?? return false
     let how = r.u8() ?? return false
-    // What was confirmed once is gone here, and cannot be asked for again.
-    if have < t.base || have > t.base + t.held.len() { return false }
+    // A reconnect can ask us to resend bytes, but cannot confirm input we only buffered.
+    let end = t.base + t.held.len()
+    if have < t.base || have > t.sent || have > end { return false }
+    let complete = (how & 1) != 0
+    if complete && (!t.over || !t.told || have != end) { return false }
     if have > t.base { t.moved = now }
     t.held.consume(have - t.base)
     t.base = have
     if (how & 2) != 0 { t.ready = true; t.sent = have; t.told = false; t.moved = now }
-    if t.sent < have { t.sent = have }
-    if (how & 1) != 0 { t.stored = true; t.told = true }
+    if complete { t.stored = true; t.told = true }
     true
 }
 
@@ -828,16 +830,33 @@ priv fn at(have: u64, how: u8) -> std.bytes.Bytes {
 test "input is kept until it is stored, and goes on where the other side says" {
     let t = Typing { held: std.bytes.Bytes.new(), base: 0, sent: 0, ready: true, over: false, told: false, stored: false, moved: 0 }
     t.held.push_str("0123456789")
+    assert t.hear(at(0, 2), 0) && t.hear(at(0, 0), 0)
     t.sent = 10
     assert t.hear(at(4, 0), 1) && t.base == 4 && t.held.len() == 6 && t.sent == 10
+    assert !t.hear(at(10, 1), 2) && !t.stored && !t.told
     // A new connection: from 6 on once more.
     t.ready = false
     assert t.hear(at(6, 2), 2) && t.ready && t.sent == 6 && t.base == 6 && t.held.view_of() == std.bytes.of_str("6789").view_of()
     // Bytes that were never typed, bytes that are gone here, and half a message.
     assert !t.hear(at(11, 0), 3) && !t.hear(at(5, 2), 3) && !t.hear("", 3)
-    t.over = true
-    t.told = true
-    assert t.hear(at(10, 1), 4) && t.stored && t.held.is_empty() && !t.is_stuck(999_999)
+    // The suffix is still buffered, but has not been sent again.
+    t.ready = false
+    assert !t.hear(at(8, 0), 3) && !t.hear(at(8, 2), 3)
+    assert !t.ready && !t.told && !t.stored && t.moved == 2 && t.sent == 6 && t.base == 6
+    assert t.held.view_of() == std.bytes.of_str("6789").view_of()
+    assert t.hear(at(6, 2), 4)
+    provide { std.Unsafe } { provide { mutual.Native } {
+        let w = bleet.wire.plain(-1, "", 0)
+        t.send(mut w, 5)
+        t.over = true
+        assert t.sent == 10 && !t.told && !t.hear(at(10, 3), 6)
+        t.send(mut w, 7)
+    } }
+    assert t.told && !t.hear(at(8, 1), 8) && !t.hear(at(8, 3), 8)
+    assert !t.stored && t.is_stuck(999_999) && t.moved == 7 && t.base == 6 && t.sent == 10 && t.held.len() == 4
+    assert t.hear(at(10, 1), 9) && t.stored && t.held.is_empty() && !t.is_stuck(999_999)
+    t.ready = false
+    assert t.hear(at(10, 3), 10) && t.ready && t.told && t.stored
 }
 
 /// The log of a job on its way to our own output.
