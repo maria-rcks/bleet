@@ -301,6 +301,7 @@ test "a slow bill is reaped before a retry even after its interval" {
 /// Looks after all cloud machines, every two seconds.
 fn Serve.measure_boats(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
     let idle_ms: u64 = if s.mine().boat is .Some(c) { c.idle_min * 60_000 } else { 0 }
+    let retired = false
     for b in 0..s.vessels.len() {
         // The skipper can report "gone" before it exits. Keep polling its pid even after
         // the plan has been removed, without reading that folder again.
@@ -313,12 +314,20 @@ fn Serve.measure_boats(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.N
             if ended == pid { s.vessels[b].pid = 0 }
         }
         if !s.vessels[b].gone { s.measure_boat(b, idle_ms) }
+        if s.vessels[b].gone && s.vessels[b].pid == 0 { retired = true }
     }
     // Collect the last child even if this machine stopped using cloud machines.
     let due = bill_due(mut s.bill_pid, s.billed, s.now)
-    if s.mine().boat is .None && !s.vessels.any({ v => !v.gone }) { s.state.boats = []; s.state.boat_known = false; return }
+    // A bill already in flight may still list a machine that just went away.
+    let pending = s.bill_pid > 0
+    let disabled = s.mine().boat is .None && !s.vessels.any({ v => !v.gone })
+    if disabled {
+        s.state.boats = []
+        s.state.boat_known = false
+        if !retired || pending { return }
+    }
     let file = "${s.cfg.dir}/bill.json"
-    if due {
+    if !disabled && due {
         s.billed = s.now
         let cmd = std.sys.command(s.self_path)
         std.sys.arg(mut cmd, "__bill")
@@ -326,6 +335,32 @@ fn Serve.measure_boats(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.N
         s.bill_pid = start_alone(cmd)
     }
     let bill = bleet.json.decode<bleet.boat.Bill>(bleet.sys.text(file)) catch { _ => bleet.boat.Bill {} }
+    if retired && !pending {
+        // Passages and open connections refer to positions in this list. Keep their targets
+        // and adjust later positions when a completed machine leaves. Keep offer order too.
+        let b = s.vessels.len()
+        while b > 0 {
+            b -= 1
+            if !s.vessels[b].gone || s.vessels[b].pid > 0 { continue }
+            // A stale bill still uses the last known ownership, CPU and job count.
+            if bill.boats.any({ x => x.id == s.vessels[b].st.id }) { continue }
+            if s.passages.any({ p => p.b == b }) { continue }
+            if s.conns.any({ c => c.w.fd >= 0 && (c.role == .Boat(b) || c.role == .Through(b)) }) { continue }
+            let old = s.vessels.remove(b) ?? continue
+            if old.circle is .Some(circle) { circle.close() }
+            if b == s.vessels.len() { continue }
+            for p in mut s.passages { if p.b != NONE && p.b > b { p.b -= 1 } }
+            for c in mut s.conns {
+                if c.w.fd < 0 { continue }
+                match c.role {
+                    .Boat { b: k } => if k > b { c.role = .Boat(k - 1) },
+                    .Through { b: k } => if k > b { c.role = .Through(k - 1) },
+                    _ => {},
+                }
+            }
+        }
+    }
+    if disabled { return }
     let wall = s.wall / 1_000_000_000
     s.state.boat_known = bill.at_s > 0 && wall - bill.at_s < 600
     s.state.boat_cents = bill.cents
