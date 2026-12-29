@@ -301,6 +301,9 @@ test "a slow bill is reaped before a retry even after its interval" {
 /// What the last bill can still show after the machine and its connections are gone.
 struct FormerBoat { id: str, cpu: u64, jobs: u64 }
 
+// Small bills are cheaper to scan directly. Index only when both lists are large.
+const INDEX_BOATS: u64 = 32
+
 /// Passages and open connections refer to positions in this list. Keep their targets
 /// and adjust later positions when a completed machine leaves. Keep offer order too.
 priv fn retire_boats(mut vessels: Vec<Vessel>, mut passages: Vec<Passage>, mut conns: Vec<Conn>, mut former: Vec<FormerBoat>) needs { mutual.Native } {
@@ -338,6 +341,10 @@ priv fn read_bill(raw: str, pending: bool, mut former: Vec<FormerBoat>) -> bleet
         while (fields.next_field() ?? .None) is .Some(f) {
             if std.json.key_eq(f.key_raw, "boats") { former = []; break }
         }
+    } else if former.len() >= INDEX_BOATS && bill.boats.len() >= INDEX_BOATS {
+        let listed: Set<str> = Set.new()
+        for x in bill.boats { listed.insert(x.id.clone()) }
+        former.retain({ old => listed.contains(old.id) })
     } else {
         former.retain({ old => bill.boats.any({ x => x.id == old.id }) })
     }
@@ -402,6 +409,17 @@ test "gone machines leave only billing totals and keep every live route in order
         assert former.len() == 1 && former[0].id == back.boats[0].id && former[0].cpu == 13 && former[0].jobs == 2
         let _ = read_bill(empty, false, mut former)
         assert former.is_empty()
+
+        // A large bill can overlap only part of our list and arrive in a different order.
+        former = [FormerBoat { id: "bx_$i", cpu: i, jobs: 1 } for i in 0..32]
+        let many = bleet.boat.Bill { boats: [bleet.boat.Vm { id: "bx_${39 - i}", name: "boat-$i", size: "small", state: "ready", cores: 2, born_s: 1 } for i in 0..32] }
+        let raw = bleet.json.encode(many)
+        let _ = read_bill(raw, true, mut former)
+        let _ = read_bill("{", false, mut former)
+        assert former.len() == 32
+        let partial = read_bill(raw, false, mut former)
+        assert partial.boats[0].id == "bx_39" && partial.boats[31].id == "bx_8"
+        assert former.len() == 24 && former[0].id == "bx_8" && former[23].cpu == 31
     } }
 }
 
@@ -452,10 +470,19 @@ fn Serve.measure_boats(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.N
     s.state.boat_known = bill.cost_known(wall)
     s.state.boat_cents = bill.cents
     s.state.boat_since = bill.since
+    let former_at: Option<Map<str, u64>> = if s.former_boats.len() >= INDEX_BOATS && bill.boats.len() >= INDEX_BOATS {
+        let at: Map<str, u64> = Map.new()
+        for i in 0..s.former_boats.len() { at.insert(s.former_boats[i].id.clone(), i) }
+        .Some(at)
+    } else { .None }
     let out: Vec<bleet.talk.Boat> = []
     for x in bill.boats {
         let one = bleet.talk.Boat { name: x.name.clone(), size: x.size.clone(), state: x.state.clone(), age_ms: std.num.max(wall - x.born_s, 0).to_u64() * 1000, cores: x.cores }
-        for old in s.former_boats { if old.id == x.id { one.mine = true; one.cpu = old.cpu; one.jobs = old.jobs } }
+        if former_at is .Some(at) {
+            if at.get_cloned(x.id) is .Some(i) { one.mine = true; one.cpu = s.former_boats[i].cpu; one.jobs = s.former_boats[i].jobs }
+        } else {
+            for old in s.former_boats { if old.id == x.id { one.mine = true; one.cpu = old.cpu; one.jobs = old.jobs } }
+        }
         for v in s.vessels { if v.st.id == x.id { one.mine = true; if v.state is .Some(st) { one.cpu = st.cpu; one.jobs = running(st) } } }
         out.push(one)
     }
