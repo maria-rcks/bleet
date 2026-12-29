@@ -166,6 +166,7 @@ pub struct Serve {
     pub history: bleet.history.History, self_path: str, crowded: bool, need: (u64, u64), strays: Vec<i32>, reaped: u64, changed: bool, told_at: u64,
     teller: bleet.alert.Teller, began: bleet.alert.Began, born: u64,
     vessels: Vec<Vessel>, passages: Vec<Passage>, billed: u64, bill_pid: i32, asked: u64, ask_pid: i32, reader: T3Reader, looked_at: u64, scan_pid: i32, login_at: u64, login_pid: i32, pub runs_n: u64, runs_reader: T3Reader, ask_at: u64, bapi_pid: i32, pub book: bleet.outage.Book,
+    former_boats: Vec<FormerBoat> = [],
     /// Numbers of jobs that a caller asked for in vain. It looks elsewhere now, so they must not start here any more,
     /// although their files may still arrive over the old connection.
     vain: Vec<(str, u64)>,

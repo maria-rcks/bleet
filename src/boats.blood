@@ -298,6 +298,82 @@ test "a slow bill is reaped before a retry even after its interval" {
     }
 }
 
+/// What the last bill can still show after the machine and its connections are gone.
+struct FormerBoat { id: str, cpu: u64, jobs: u64 }
+
+/// Passages and open connections refer to positions in this list. Keep their targets
+/// and adjust later positions when a completed machine leaves. Keep offer order too.
+priv fn retire_boats(mut vessels: Vec<Vessel>, mut passages: Vec<Passage>, mut conns: Vec<Conn>, mut former: Vec<FormerBoat>) needs { mutual.Native } {
+    let b = vessels.len()
+    while b > 0 {
+        b -= 1
+        if !vessels[b].gone || vessels[b].pid > 0 { continue }
+        if passages.any({ p => p.b == b }) { continue }
+        if conns.any({ c => c.w.fd >= 0 && (c.role == .Boat(b) || c.role == .Through(b)) }) { continue }
+        let old = vessels.remove(b) ?? continue
+        if old.circle is .Some(circle) { circle.close() }
+        if !old.st.id.is_empty() {
+            former.push(FormerBoat { id: old.st.id.clone(), cpu: if old.state is .Some(st) { st.cpu } else { 0 }, jobs: if old.state is .Some(st) { running(st) } else { 0 } })
+        }
+        if b == vessels.len() { continue }
+        for p in mut passages { if p.b != NONE && p.b > b { p.b -= 1 } }
+        for c in mut conns {
+            if c.w.fd < 0 { continue }
+            match c.role {
+                .Boat { b: k } => if k > b { c.role = .Boat(k - 1) },
+                .Through { b: k } => if k > b { c.role = .Through(k - 1) },
+                _ => {},
+            }
+        }
+    }
+}
+
+test "gone machines leave only billing totals and keep every live route in order" {
+    provide { std.Unsafe } { provide { mutual.Native } {
+        let vessels: Vec<Vessel> = []
+        for k in 0..8 {
+            let plan = bleet.boat.Plan { token: "token-$k", size: "small", name: "boat-$k", keeper: "", keeper_key: "" }
+            let phase = if k == 1 { "failed" } else if k == 7 { "ready" } else { "gone" }
+            let st = bleet.boat.Status { id: "bx_$k", state: phase.clone() }
+            let state = bleet.talk.State { name: plan.name.clone(), cpu: 10 + k, jobs: [bleet.talk.Job { id: stage.clone(), state: stage.clone(), what: "work", from: "test", cores: 1, memory_mb: 1 } for stage in ["running", "sending", "done"]] }
+            vessels.push(Vessel { dir: "", plan, st, state: .Some(state), heard: 0, conn: NONE, dial_at: 0,
+                fleet: bleet.config.Config { machines: [] }, circle: .None, busy_at: 0, touched: 0, pid: if k == 4 { 123 } else { 0 }, since: 0, ending: false, gone: phase == "gone", folders: ["cache-$k"] })
+        }
+        let passages: Vec<Passage> = []
+        let targets: Vec<u64> = [2, NONE, 7]
+        for b in targets {
+            let ask = bleet.talk.Ask { cores: 1, memory_mb: 1, folder: "", what: "work" }
+            passages.push(Passage { id: "ask-$b", who: "test", b, size: "small", ask, caller: 0, caller_gen: 1, up: NONE, taken: b == 7, asked: false, passing: false, ended: false, pinged: 0, since: 0 })
+        }
+        let conns: Vec<Conn> = []
+        let roles: Vec<Role> = [.Through(5), .Boat(6), .Boat(7), .Through(7), .Through(0)]
+        for role in roles {
+            let w = bleet.wire.plain(if role == .Through(0) { -1 } else { 42 }, "", 0)
+            conns.push(Conn { w, gen: 1, watching: std.sys.Interest.empty(), role, pair: NONE, pair_gen: 0, ask: .None, asked: 0, told: false, job: "", attached: false, log_at: 0, ended: false, runs_told: 0, kept: [], aside: -1, looks: false, at_once: false, skip: false })
+        }
+        let former: Vec<FormerBoat> = []
+        retire_boats(mut vessels, mut passages, mut conns, mut former)
+        assert vessels.len() == 6 && vessels[0].st.state == "failed" && vessels[1].st.id == "bx_2"
+        assert vessels[2].pid == 123 && vessels[3].st.id == "bx_5" && vessels[4].st.id == "bx_6" && vessels[5].st.id == "bx_7"
+        assert passages[0].b == 1 && passages[1].b == NONE && passages[2].b == 5
+        assert conns[0].role == .Through(3) && conns[1].role == .Boat(4) && conns[2].role == .Boat(5) && conns[3].role == .Through(5)
+        assert former.len() == 2 && former.any({ x => x.id == "bx_3" && x.cpu == 13 && x.jobs == 2 })
+        // Repeating the check with pending references must not duplicate the totals.
+        retire_boats(mut vessels, mut passages, mut conns, mut former)
+        assert former.len() == 2 && vessels.len() == 6
+        let _ = passages.remove(0)?
+        vessels[2].pid = 0
+        vessels[2].state = .None
+        conns[0].w.fd = -1
+        conns[1].w.fd = -1
+        retire_boats(mut vessels, mut passages, mut conns, mut former)
+        assert former.len() == 6 && former.any({ x => x.id == "bx_4" && x.cpu == 0 && x.jobs == 0 })
+        assert vessels.len() == 2 && vessels[0].st.state == "failed" && vessels[1].st.id == "bx_7"
+        assert passages[0].b == NONE && passages[1].b == 1
+        assert conns[2].role == .Boat(1) && conns[3].role == .Through(1)
+    } }
+}
+
 /// Looks after all cloud machines, every two seconds.
 fn Serve.measure_boats(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
     let idle_ms: u64 = if s.mine().boat is .Some(c) { c.idle_min * 60_000 } else { 0 }
@@ -316,7 +392,10 @@ fn Serve.measure_boats(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.N
         if !s.vessels[b].gone { s.measure_boat(b, idle_ms) }
         if s.vessels[b].gone && s.vessels[b].pid == 0 { retired = true }
     }
+    let previous = s.former_boats.len()
+    if retired { retire_boats(mut s.vessels, mut s.passages, mut s.conns, mut s.former_boats) }
     // Collect the last child even if this machine stopped using cloud machines.
+    let checking = s.bill_pid > 0
     let due = bill_due(mut s.bill_pid, s.billed, s.now)
     // A bill already in flight may still list a machine that just went away.
     let pending = s.bill_pid > 0
@@ -324,7 +403,9 @@ fn Serve.measure_boats(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.N
     if disabled {
         s.state.boats = []
         s.state.boat_known = false
-        if !retired || pending { return }
+        // No new bills while disabled. Only check the file when we have new totals
+        // to match against it, or the last outstanding bill has just finished.
+        if pending || s.former_boats.is_empty() || (!checking && s.former_boats.len() == previous) { return }
     }
     let file = "${s.cfg.dir}/bill.json"
     if !disabled && due {
@@ -335,31 +416,7 @@ fn Serve.measure_boats(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.N
         s.bill_pid = start_alone(cmd)
     }
     let bill = bleet.json.decode<bleet.boat.Bill>(bleet.sys.text(file)) catch { _ => bleet.boat.Bill {} }
-    if retired && !pending {
-        // Passages and open connections refer to positions in this list. Keep their targets
-        // and adjust later positions when a completed machine leaves. Keep offer order too.
-        let b = s.vessels.len()
-        while b > 0 {
-            b -= 1
-            if !s.vessels[b].gone || s.vessels[b].pid > 0 { continue }
-            // A stale bill still uses the last known ownership, CPU and job count.
-            if bill.boats.any({ x => x.id == s.vessels[b].st.id }) { continue }
-            if s.passages.any({ p => p.b == b }) { continue }
-            if s.conns.any({ c => c.w.fd >= 0 && (c.role == .Boat(b) || c.role == .Through(b)) }) { continue }
-            let old = s.vessels.remove(b) ?? continue
-            if old.circle is .Some(circle) { circle.close() }
-            if b == s.vessels.len() { continue }
-            for p in mut s.passages { if p.b != NONE && p.b > b { p.b -= 1 } }
-            for c in mut s.conns {
-                if c.w.fd < 0 { continue }
-                match c.role {
-                    .Boat { b: k } => if k > b { c.role = .Boat(k - 1) },
-                    .Through { b: k } => if k > b { c.role = .Through(k - 1) },
-                    _ => {},
-                }
-            }
-        }
-    }
+    if !pending { s.former_boats.retain({ old => bill.boats.any({ x => x.id == old.id }) }) }
     if disabled { return }
     let wall = s.wall / 1_000_000_000
     s.state.boat_known = bill.at_s > 0 && wall - bill.at_s < 600
@@ -368,6 +425,7 @@ fn Serve.measure_boats(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.N
     let out: Vec<bleet.talk.Boat> = []
     for x in bill.boats {
         let one = bleet.talk.Boat { name: x.name.clone(), size: x.size.clone(), state: x.state.clone(), age_ms: std.num.max(wall - x.born_s, 0).to_u64() * 1000, cores: x.cores }
+        for old in s.former_boats { if old.id == x.id { one.mine = true; one.cpu = old.cpu; one.jobs = old.jobs } }
         for v in s.vessels { if v.st.id == x.id { one.mine = true; if v.state is .Some(st) { one.cpu = st.cpu; one.jobs = running(st) } } }
         out.push(one)
     }
