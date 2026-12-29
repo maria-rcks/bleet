@@ -34,9 +34,11 @@ priv fn Serve.launch(mut s: Serve, dir: str, plan: bleet.boat.Plan) -> u64 needs
     std.sys.arg(mut cmd, "__boat")
     std.sys.arg(mut cmd, dir)
     let pid = start_alone(cmd)
+    let st = bleet.boat.read_status(dir)
+    let ending = st.state == "ending" || bleet.sys.look("$dir/stop") is .Some(_)
     s.vessels.push(Vessel {
-        dir: dir.clone(), plan: plan.clone(), st: bleet.boat.read_status(dir), state: .None, heard: 0, conn: NONE, dial_at: 0,
-        fleet: bleet.config.Config { machines: [] }, circle: .None, busy_at: s.now, touched: s.now, pid, since: s.now, ending: false, gone: false, folders: [],
+        dir: dir.clone(), plan: plan.clone(), st, state: .None, heard: 0, conn: NONE, dial_at: 0,
+        fleet: bleet.config.Config { machines: [] }, circle: .None, busy_at: s.now, touched: s.now, pid, since: s.now, ending, gone: false, folders: [],
     })
     s.vessels.len() - 1
 }
@@ -341,6 +343,12 @@ priv fn Serve.measure_boat(mut s: Serve, b: u64, idle_ms: u64) needs { std.sys.H
         s.vessels[b].gone = true
         if s.vessels[b].conn != NONE { s.drop_conn(s.vessels[b].conn) }
         let _ = try std.sys.Fs.remove_tree(dir)
+        return
+    }
+    if s.vessels[b].st.state == "ending" || s.vessels[b].st.state == "failed" {
+        s.vessels[b].ending = s.vessels[b].st.state == "ending"
+        if s.vessels[b].conn != NONE { s.drop_conn(s.vessels[b].conn) }
+        s.vessels[b].state = .None
         return
     }
     if s.now - s.vessels[b].touched > 30_000 { s.vessels[b].touched = s.now; let _ = try std.sys.write_text("$dir/alive", "") }

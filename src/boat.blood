@@ -18,6 +18,8 @@ const TTL_S: u64 = 3_600
 const EXTEND_MS: u64 = 1_200_000
 /// Without a sign of the agent for this long, nobody needs the machine any more.
 const ALONE_S: i64 = 600
+/// Leave the plan for the next agent restart if we still cannot confirm removal.
+const CLEANUP_TRIES: u64 = 60
 
 pub fn cores_of(size: str) -> u64 { if size == "small" { 2 } else if size == "default" { 4 } else if size == "large" { 8 } else { 16 } }
 /// What a job may have of its memory. The system needs some too.
@@ -40,7 +42,7 @@ priv fn boat(args: Vec<str>, seconds: u64) -> Ran needs { std.sys.Process } {
     for a in args { std.sys.arg(mut cmd, a) }
     cmd.timeout_ns = seconds * 1_000_000_000
     let got = std.sys.run_bytes(cmd, 8 << 20) catch { _ => return Ran { ok: false, out: "" } }
-    Ran { ok: got.status is .Code(0), out: std.text.from_utf8_lossy(got.stdout) }
+    Ran { ok: got.status is .Code(0) && !got.truncated, out: std.text.from_utf8_lossy(got.stdout) }
 }
 
 @derive(bleet.json.Json)
@@ -52,23 +54,18 @@ priv struct List { sandboxes: Vec<Listed> }
 @derive(bleet.json.Json)
 priv struct Did { stdout: str = "", exitCode: Option<i64> = .None }
 
-priv fn listed() -> Option<Vec<Listed>> needs { std.sys.Process } {
-    let r = boat(["list", "--json"], 30)
+priv fn listed(r: Ran) -> Option<Vec<Listed>> {
     if !r.ok { return .None }
     let l = bleet.json.decode<List>(r.out) catch { _ => return .None }
     .Some(l.sandboxes)
 }
 
-fn is_id(s: str) -> bool { s.starts_with("bx_") && s.len() < 40 && std.bytes.of_str(s).view_of().all({ b => b == '_' || b >= 'a' && b <= 'z' || b >= '0' && b <= '9' }) }
+fn is_id(s: str) -> bool { s.starts_with("bx_") && s.len() > 3 && s.len() < 40 && std.bytes.of_str(s).view_of().all({ b => b == '_' || b >= 'a' && b <= 'z' || b >= '0' && b <= '9' }) }
 
 /// The id in what `boat new` prints, one JSON object per line.
 fn new_id(out: str) -> str {
     for line in out.lines() {
-        let at = std.bytes.find(line, 0, line.len(), "\"id\":\"")
-        if at >= line.len() { continue }
-        let end = std.bytes.find_byte(line, at + 6, line.len(), '"')
-        let id = line[at + 6..end].clone()
-        if is_id(id) { return id }
+        if (try bleet.json.decode<Listed>(line)) is .Ok(x) && is_id(x.id) { return x.id.clone() }
     }
     ""
 }
@@ -89,38 +86,80 @@ priv fn Skipper.is_over(s: Skipper) -> bool needs { std.sys.Clock, bleet.sys.C }
 /// `bleet __boat <folder>`
 pub fn skipper(dir: str) -> u8 needs { std.sys.Host, bleet.sys.C } {
     let plan = bleet.json.decode<Plan>(bleet.sys.text("$dir/plan.json")) catch { _ => return 1 }
+    if plan.token.is_empty() { return 1 }
     // One skipper per machine. LOCK_EX | LOCK_NB, and the lock ends with this process.
     let lock = bleet.sys.C.open(bleet.sys.cpath("$dir/lock"), std.os.O_WRONLY | std.os.O_CREAT | std.os.O_CLOEXEC, 0o600) ?? -1
     if lock < 0 || bleet.sys.C.flock(lock, 6) != 0 { return 0 }
     let s = Skipper { dir: dir.clone(), plan, st: read_status(dir), tunnel: 0, extended: now() }
     if s.st.state == "gone" { return 0 }
-    if s.st.id.is_empty() && !s.create() { s.st.state = "failed"; s.tell(); s.finish(); return 1 }
-    if s.st.key.is_empty() && !s.is_over() && !s.set_up() { s.st.state = "failed"; s.tell(); s.finish(); return 1 }
-    while !s.is_over() {
-        s.keep_tunnel()
-        if now() - s.extended > EXTEND_MS { s.extended = now(); let _ = boat(["extend", s.st.id.clone(), "--ttl", "$TTL_S", "--json"], 60) }
-        std.sys.Clock.sleep(std.time.millis(500))
+    // A restart during cleanup must not put the machine back to work.
+    let failed = false
+    if s.st.state != "failed" && s.st.state != "ending" && !s.is_over() {
+        if s.st.id.is_empty() && !s.create() { failed = true }
+        if !failed && s.st.key.is_empty() && !s.is_over() && !s.set_up() { failed = true }
+        while !failed && !s.is_over() {
+            s.keep_tunnel()
+            if now() - s.extended > EXTEND_MS { s.extended = now(); let _ = boat(["extend", s.st.id.clone(), "--ttl", "$TTL_S", "--json"], 60) }
+            std.sys.Clock.sleep(std.time.millis(500))
+        }
     }
-    s.finish()
-    0
+    if s.tunnel > 0 { let _ = bleet.sys.C.kill(-s.tunnel, 15) }
+    s.st.port = 0
+    s.st.state = if failed { "failed" } else { "ending" }
+    if !failed { s.st.why = "" }
+    s.tell()
+    bleet.sys.make_last(dir, "status.json")
+    for attempt in 0..CLEANUP_TRIES + 1 {
+        match s.finish(boat(["list", "--json"], 30), attempt) {
+            .Gone => return if failed { 1 } else { 0 },
+            .Failed => return 1,
+            .Retry { remove, delay_ms } => {
+                if !remove.is_empty() { let _ = boat(["delete", remove, "--yes", "--json"], 60) }
+                std.sys.Clock.sleep(std.time.millis(delay_ms.to_i64()))
+            },
+        }
+    }
+    1
 }
 
 priv fn Skipper.create(mut s: Skipper) -> bool needs { std.sys.Host, bleet.sys.C } {
     // An earlier skipper may have been cut off between asking and hearing back.
-    if bleet.sys.look("${s.dir}/asked") is .Some(_) { s.find() } else {
-        let _ = try std.sys.write_text("${s.dir}/asked", "")
+    if bleet.sys.look("${s.dir}/asked") is .None {
+        let flags = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC
+        let marker = bleet.sys.C.open(bleet.sys.cpath("${s.dir}/asked"), flags, 0o600) catch { _ => { s.st.why = "cannot record the request to boat"; return false } }
+        let _ = bleet.sys.C.close(marker)
+        if !bleet.sys.store(s.dir, ["plan.json", "asked"]) { s.st.why = "cannot record the request to boat"; return false }
         let r = boat(["new", "--type", s.plan.size.clone(), "--no-env", "--no-snapshots", "--ttl", "$TTL_S", "--name", s.plan.name.clone(), "--label", "bleet=${s.plan.token}", "--json"], 180)
-        s.st.id = new_id(r.out)
-        if s.st.id.is_empty() { s.find() }
+        if r.ok { s.st.id = new_id(r.out) }
+    }
+    if s.st.id.is_empty() {
+        match s.find(boat(["list", "--json"], 30)) {
+            .Ours { id } => s.st.id = id.clone(),
+            .Absent => { s.st.why = "boat did not list the requested machine"; return false },
+            .Unknown => { s.st.why = "could not confirm whether boat started a machine"; return false },
+        }
     }
     s.tell()
-    if s.st.id.is_empty() { s.st.why = "boat did not start a machine" }
-    !s.st.id.is_empty()
+    true
 }
 
-/// Finds our machine by the token that only we know.
-priv fn Skipper.find(mut s: Skipper) needs { std.sys.Process } {
-    if listed() is .Some(all) { for x in all { if x.labels.bleet == s.plan.token && is_id(x.id) { s.st.id = x.id.clone() } } }
+priv enum Presence { Unknown, Absent, Ours { id: str } }
+
+/// Only a complete list can prove absence. A saved id and the plan's label must agree.
+priv fn Skipper.find(s: Skipper, reply: Ran) -> Presence {
+    let .Some(all) = listed(reply) else { return .Unknown }
+    if s.plan.token.is_empty() { return .Unknown }
+    let id = ""
+    let seen: Set<str> = Set.new()
+    for x in all {
+        if !is_id(x.id) || seen.contains(x.id) { return .Unknown }
+        seen.insert(x.id.clone())
+        if x.labels.bleet == s.plan.token {
+            if !id.is_empty() || !s.st.id.is_empty() && s.st.id != x.id { return .Unknown }
+            id = x.id.clone()
+        } else if x.id == s.st.id { return .Unknown }
+    }
+    if id.is_empty() { .Absent } else { .Ours(id) }
 }
 
 /// Puts bleet on the new machine, with a user for jobs, and starts it. It listens on loopback only.
@@ -173,18 +212,26 @@ priv fn Skipper.keep_tunnel(mut s: Skipper) needs { std.sys.Host, bleet.sys.C } 
     if s.tunnel > 0 { s.st.port = port; s.st.state = "ready"; s.tell() }
 }
 
-/// Deletes the machine, and does not rest before boat says that it is gone. Its time runs out anyway.
-priv fn Skipper.finish(mut s: Skipper) needs { std.sys.Host, bleet.sys.C } {
-    if s.tunnel > 0 { let _ = bleet.sys.C.kill(-s.tunnel, 15) }
-    for _ in 0..60 {
-        if s.st.id.is_empty() { s.find() }
-        if s.st.id.is_empty() { break }
-        let _ = boat(["delete", s.st.id.clone(), "--yes", "--json"], 60)
-        if listed() is .Some(all) && !all.any({ x => x.id == s.st.id }) { break }
-        std.sys.Clock.sleep(std.time.millis(10_000))
+priv enum Cleanup { Gone, Failed, Retry { remove: str, delay_ms: u64 } }
+
+/// Check ownership before each deletion and require a later list to confirm it.
+priv fn Skipper.finish(mut s: Skipper, reply: Ran, attempt: u64) -> Cleanup needs { std.sys.Fs } {
+    let remove = ""
+    match s.find(reply) {
+        .Absent => { s.st.state = "gone"; s.tell(); return .Gone },
+        .Ours { id } => {
+            if s.st.id.is_empty() { s.st.id = id.clone(); s.tell() }
+            remove = id.clone()
+        },
+        .Unknown => {},
     }
-    s.st.state = "gone"
-    s.tell()
+    if attempt >= CLEANUP_TRIES {
+        s.st.state = "failed"
+        s.st.why = if remove.is_empty() { "could not confirm that the cloud machine is gone" } else { "boat still lists the cloud machine after cleanup" }
+        s.tell()
+        return .Failed
+    }
+    .Retry { remove, delay_ms: std.num.min(1000u64 << std.num.min(attempt, 4), 10_000) }
 }
 
 /// What the account has and has used, for the page. No name of an account or a person is in it.
@@ -206,7 +253,7 @@ pub fn bill(path: str) -> u8 needs { std.sys.Host } {
     let was = bleet.json.decode<Bill>(bleet.sys.text(path)) catch { _ => Bill {} }
     let wall = std.sys.Clock.wall().ns / 1_000_000_000
     let zone = std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0
-    let .Some(all) = listed() else { return 1 }
+    let .Some(all) = listed(boat(["list", "--json"], 30)) else { return 1 }
     let r = boat(["billing", "--json"], 30)
     was.refresh(all, r, wall, (wall + zone) / 86_400)
     if (try bleet.sys.replace(path, bleet.json.encode(was))) is .Ok(_) { 0 } else { 1 }
@@ -237,6 +284,63 @@ priv fn Bill.refresh(mut was: Bill, all: Vec<Listed>, r: Ran, wall: i64, day: i6
     was.last_s = .Some(total)
     was.cents = was.used_s.saturating_mul(100) / rate
     was.at_s = wall
+}
+
+test "cleanup needs a matching label to delete and a later list to confirm absence" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bleet")?
+        defer std.r#test.TempDir.close(move t)?
+        let plan = Plan { token: "ours", size: "small", name: "sample", keeper: "", keeper_key: "" }
+        let s = Skipper { dir: t.path(), plan, st: Status { state: "failed" }, tunnel: 0, extended: 0 }
+        s.tell()
+        let empty = "{\"sandboxes\":[]}"
+        let down = Ran { ok: false, out: empty.clone() }
+        let here = Ran { ok: true, out: "{\"sandboxes\":[{\"id\":\"bx_other\"},{\"id\":\"bx_ours\",\"labels\":{\"bleet\":\"ours\"}}]}" }
+        let away = Ran { ok: true, out: "{\"sandboxes\":[{\"id\":\"bx_other\",\"labels\":{\"bleet\":\"other\"}}]}" }
+        let .Retry { remove, delay_ms } = s.finish(down, 0) else { assert false; return }
+        assert remove.is_empty() && delay_ms == 1000 && read_status(t.path()).state == "failed"
+        let .Retry { remove: ours, .. } = s.finish(here, 1) else { assert false; return }
+        assert ours == "bx_ours"
+        s.st = read_status(t.path())
+        assert s.st.id == ours && s.st.state == "failed"
+        // A saved id alone never authorizes another deletion.
+        assert s.finish(down, 2) is .Retry { remove: none, .. } && none.is_empty()
+        for bad in ["{", "{}", "{\"sandboxes\":[{\"id\":\"bx_\"}]}", "{\"sandboxes\":[{\"id\":\"bx_ours\",\"labels\":{\"bleet\":\"other\"}}]}",
+                    "{\"sandboxes\":[{\"id\":\"bx_other\",\"labels\":{\"bleet\":\"ours\"}}]}", "{\"sandboxes\":[{\"id\":\"bx_ours\"},{\"id\":\"bx_ours\",\"labels\":{\"bleet\":\"ours\"}}]}"] {
+            assert s.find(Ran { ok: true, out: bad.clone() }) is .Unknown
+        }
+        assert s.finish(away, 3) is .Gone && read_status(t.path()).state == "gone"
+        s.st = Status { state: "failed" }
+        assert s.finish(Ran { ok: true, out: empty }, 0) is .Gone
+    }
+}
+
+test "outage and exhausted cleanup stay failed and recoverable after restart" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bleet")?
+        defer std.r#test.TempDir.close(move t)?
+        let plan = Plan { token: "ours", size: "small", name: "sample", keeper: "", keeper_key: "" }
+        let s = Skipper { dir: t.path(), plan, st: Status { state: "ending" }, tunnel: 0, extended: 0 }
+        let here = Ran { ok: true, out: "{\"sandboxes\":[{\"id\":\"bx_mine\",\"labels\":{\"bleet\":\"ours\"}}]}" }
+        for reply in [Ran { ok: false, out: "" }, here.clone()] {
+            s.st = Status { state: "ending" }
+            s.tell()
+            let elapsed: u64 = 0
+            for attempt in 0..CLEANUP_TRIES {
+                let .Retry { remove, delay_ms } = s.finish(reply, attempt) else { assert false; return }
+                assert remove == (if reply.ok { "bx_mine" } else { "" })
+                assert delay_ms > 0 && delay_ms <= 10_000
+                elapsed += delay_ms
+            }
+            assert elapsed == 575_000
+            assert s.finish(reply, CLEANUP_TRIES) is .Failed
+            s.st = read_status(t.path())
+            assert s.st.state == "failed" && !s.st.why.is_empty()
+            assert s.st.id == (if reply.ok { "bx_mine" } else { "" })
+            assert s.finish(here, 0) is .Retry { remove, .. } && remove == "bx_mine"
+            assert s.finish(Ran { ok: true, out: "{\"sandboxes\":[]}" }, 1) is .Gone
+        }
+    }
 }
 
 test "a fresh machine list does not make a failed billing reading fresh" {

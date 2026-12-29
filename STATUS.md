@@ -2,11 +2,9 @@
 
 December 23, 2026. The agent, `run`, `ps`, `logs`, `stop`, the page with outages, agents' runs, full disks and logins, and boat VMs work on Linux. The agent and its page run on one Mac. No machine that matters takes jobs yet.
 
-## Known faults
+## Faults and repairs
 
-Found at f4567d5 on December 24 and still open:
-
-- **A cloud machine can be left running.** If `boat new` fails after it made the machine, and `boat list` fails too, bleet calls the machine gone. It runs on until its hour ends.
+After an uncertain `boat new`, bleet used to treat a failed `boat list` as proof that the machine was gone. It now checks the plan's label before each deletion and waits for a successful list to confirm absence. If 60 retries fail, the machine may still be running. The agent keeps the failed plan and resumes cleanup on restart without requesting another machine. The tests in `src/boat.blood` use synthetic replies.
 
 The caller's agent used to cut off a first upload after 20 seconds without a reply, even while the worker was receiving files. The worker now pings back as bytes arrive. In an offline check with a controlled clock, 100 MB at 3 MB/s arrived in one attempt. The same check used to stop at 60 MB on each of five attempts.
 
