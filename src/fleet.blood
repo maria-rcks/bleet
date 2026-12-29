@@ -121,7 +121,8 @@ pub fn logs(id: str) -> u8 needs { std.sys.Host, bleet.sys.C, mutual.Native } fa
                         if error.code == std.os.EPIPE { return 0 }
                         fail bleet.sys.Trouble { why: "$id: cannot write the job's output: ${error.message()}" }
                     },
-                    .Gap | .Invalid => { w.close(); fail bleet.sys.Trouble { why: "$id: the job's output is incomplete at byte ${v.at}" } },
+                    .Gap => { w.close(); fail bleet.sys.Trouble { why: "$id: the job's output is incomplete at byte ${v.at}" } },
+                    .Invalid => { w.close(); fail bleet.sys.Trouble { why: "$id: invalid log data" } },
                 }
             }
             if m.kind == bleet.talk.END {
