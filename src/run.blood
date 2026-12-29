@@ -619,14 +619,18 @@ priv fn Run.follow(mut r: Run, move w: bleet.wire.Wire, i: u64, id: str, signals
                 // Something is missing before this piece: ask from there again.
                 if part is .Gap { w.send_json(bleet.talk.ATTACH, bleet.talk.Attach { id: id.clone(), at: v.at }); break }
                 if part is .Invalid { w.close(); v.drop(); fail bleet.sys.Trouble { why: "$name sent invalid log data" } }
-                if part is .WriteFailed { .. } {
+                if part is .WriteFailed { error } {
+                    // Only a broken pipe means the reader finished early, as with head.
+                    if v.spool < 0 && error.code == std.os.EPIPE {
+                        last_word(mut w, r.cfg, bleet.talk.SIGNAL, id, 13)
+                        return .Some(141)
+                    }
+                    last_word(mut w, r.cfg, bleet.talk.STOP, id, 9)
                     if v.spool >= 0 {
-                        last_word(mut w, r.cfg, bleet.talk.STOP, id, 9)
+                        v.drop()
                         fail bleet.sys.Trouble { why: "there is no room here for the output that --again keeps, so the job was stopped" }
                     }
-                    // Nobody reads us any more, as when `head` has seen enough.
-                    last_word(mut w, r.cfg, bleet.talk.SIGNAL, id, 13)
-                    return .Some(141)
+                    fail bleet.sys.Trouble { why: "cannot write the job's output: ${error.message()}" }
                 }
             }
             if m.kind == bleet.talk.INPUT_AT && r.o.stdin && !r.typing.hear(m.body, t) {
@@ -1212,6 +1216,9 @@ test "a repeated piece of the log is dropped, and a missing one is noticed" {
         let real = spooled.spool
         defer { let _ = bleet.sys.C.close(real) }
         spooled.spool = 2_147_483_647
+        let unwritable = View.new(0)
+        unwritable.spool = spooled.spool
+        assert unwritable.take(record) is .WriteFailed { error } && error.code == std.os.EBADF
         assert !spooled.release() && spooled.spool == -1
 
         // A damaged stream byte must also fail when reading back an otherwise valid spool.
