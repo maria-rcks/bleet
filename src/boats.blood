@@ -301,7 +301,19 @@ test "a slow bill is reaped before a retry even after its interval" {
 /// Looks after all cloud machines, every two seconds.
 fn Serve.measure_boats(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
     let idle_ms: u64 = if s.mine().boat is .Some(c) { c.idle_min * 60_000 } else { 0 }
-    for b in 0..s.vessels.len() { if !s.vessels[b].gone { s.measure_boat(b, idle_ms) } }
+    for b in 0..s.vessels.len() {
+        // The skipper can report "gone" before it exits. Keep polling its pid even after
+        // the plan has been removed, without reading that folder again.
+        let pid = s.vessels[b].pid
+        if pid > 0 {
+            let status = std.sys.SpawnStatus { value: 0 }
+            let ended = std.sys.ProcSys.wait(pid, mut status, std.sys.WNOHANG) catch {
+                std.os.Errno { code } => if code == std.os.ECHILD { pid } else { 0 }
+            }
+            if ended == pid { s.vessels[b].pid = 0 }
+        }
+        if !s.vessels[b].gone { s.measure_boat(b, idle_ms) }
+    }
     // Collect the last child even if this machine stopped using cloud machines.
     let due = bill_due(mut s.bill_pid, s.billed, s.now)
     if s.mine().boat is .None && !s.vessels.any({ v => !v.gone }) { s.state.boats = []; s.state.boat_known = false; return }
@@ -336,7 +348,6 @@ priv fn running(st: bleet.talk.State) -> u64 {
 }
 
 priv fn Serve.measure_boat(mut s: Serve, b: u64, idle_ms: u64) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
-    if s.vessels[b].pid > 0 { let status: i32 = 0; if bleet.sys.C.waitpid(s.vessels[b].pid, mut status, 1) != 0 { s.vessels[b].pid = 0 } }
     let dir = s.vessels[b].dir.clone()
     s.vessels[b].st = bleet.boat.read_status(dir)
     if s.vessels[b].st.state == "gone" {
