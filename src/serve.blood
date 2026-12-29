@@ -492,10 +492,16 @@ priv fn Serve.on_conn(mut s: Serve, t: u64) needs { std.sys.Host, bleet.sys.C, m
     if i >= s.conns.len() || (s.conns[i].gen & 0xff_ffff) != t >> 32 || s.conns[i].w.fd < 0 { return }
     let got: Vec<bleet.wire.Message> = []
     if s.is_held(i) { s.conns[i].w.flush(s.now) } else {
+        let heard = s.conns[i].w.heard
         // A cloud machine has a list of its own.
         match s.conns[i].role {
             .Boat { b } | .Through { b } => { let fleet = s.vessels[b].fleet.clone(); s.conns[i].w.pump(s.now, fleet, mut got) },
             _ => s.conns[i].w.pump(s.now, s.cfg, mut got),
+        }
+        // A caller sending continuously never needs to ping us. Its relay still needs to hear
+        // from us, even when only part of a large file message has arrived.
+        if s.conns[i].role == .Called && s.conns[i].w.heard > heard && s.now - s.conns[i].w.sent >= ALIVE_MS && s.conns[i].w.waiting() == 0 {
+            if s.find(s.conns[i].job) is .Some(j) && s.jobs[j].stage == .Sending { s.conns[i].w.send(bleet.talk.PING, "") }
         }
     }
     // Also when the other side has hung up: its last word may be to stop a job.

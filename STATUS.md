@@ -4,10 +4,11 @@ December 23, 2026. The agent, `run`, `ps`, `logs`, `stop`, the page with outages
 
 ## Known faults
 
-Found at f4567d5 on December 24, and not repaired yet:
+Found at f4567d5 on December 24 and still open:
 
-- **Files that need more than about 20 seconds to send do not arrive.** 100 MB at 3 MB/s are enough. bleet tries again from the beginning, up to five times, and then ends with 125 and "no machine could take the job". It says so and nothing runs, but on a slow line a large folder can't be sent for the first time. Results and output that come home are not affected.
 - **A cloud machine can be left running.** If `boat new` fails after it made the machine, and `boat list` fails too, bleet calls the machine gone. It runs on until its hour ends.
+
+The caller's agent used to cut off a first upload after 20 seconds without a reply, even while the worker was receiving files. The worker now pings back as bytes arrive. In an offline check with a controlled clock, 100 MB at 3 MB/s arrived in one attempt. The same check used to stop at 60 MB on each of five attempts.
 
 Jobs now keep the first environment variable even when a login script prints a banner without a newline. The helper ignores cached answers from before this fix. The test is in `src/keeper.blood`.
 
