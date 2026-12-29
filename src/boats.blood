@@ -420,6 +420,33 @@ test "gone machines leave only billing totals and keep every live route in order
         let partial = read_bill(raw, false, mut former)
         assert partial.boats[0].id == "bx_39" && partial.boats[31].id == "bx_8"
         assert former.len() == 24 && former[0].id == "bx_8" && former[23].cpu == 31
+
+        // The bill is in reverse order. A live reading takes precedence over a
+        // retired one, but a later vessel with no reading must not erase it.
+        let live: Vec<Vessel> = []
+        for i in 0..32 {
+            let v = vessels[1].clone()
+            v.st.id = "bx_$i"
+            v.plan.name = "local-$i"
+            live.push(v)
+        }
+        live[0].ending = true
+        live[1].gone = true
+        live[30].state = .None
+        live[31].st.id = "bx_8"
+        live[31].state = .None
+        let rows = [bleet.talk.Boat { name: x.name.clone(), cpu: 99, jobs: 5 } for x in partial.boats]
+        match_vessels(live, partial.boats, 1234, mut rows)
+        assert rows.len() == 39 && !rows[0].mine && !rows[8].mine
+        assert rows[9].mine && rows[9].cpu == 99 && rows[9].jobs == 5
+        assert rows[31].name == "boat-31" && rows[31].mine && rows[31].cpu == 17 && rows[31].jobs == 2
+        assert rows[32].name == "local-0" && rows[32].state == "ending" && rows[32].age_ms == 1234
+        assert rows[33].name == "local-2" && rows[38].name == "local-7"
+        partial.boats[0].id = "bx_8"
+        rows.truncate(32)
+        rows[31].jobs = 0
+        match_vessels(live, partial.boats, 1234, mut rows)
+        assert rows[0].mine && rows[0].cpu == 17 && rows[31].jobs == 2 && rows.len() == 39
     } }
 }
 
@@ -483,12 +510,44 @@ fn Serve.measure_boats(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.N
         } else {
             for old in s.former_boats { if old.id == x.id { one.mine = true; one.cpu = old.cpu; one.jobs = old.jobs } }
         }
-        for v in s.vessels { if v.st.id == x.id { one.mine = true; if v.state is .Some(st) { one.cpu = st.cpu; one.jobs = running(st) } } }
         out.push(one)
     }
-    // One that just started is not on boat's list yet.
-    for v in s.vessels { if !v.gone && !bill.boats.any({ x => x.id == v.st.id }) { out.push(bleet.talk.Boat { name: v.plan.name.clone(), size: v.plan.size.clone(), state: if v.ending { "ending" } else { v.st.state.clone() }, mine: true, age_ms: s.now - v.since, cores: bleet.boat.cores_of(v.plan.size), cpu: if v.state is .Some(st) { st.cpu } else { 0 }, jobs: if v.state is .Some(st) { running(st) } else { 0 } }) } }
+    match_vessels(s.vessels, bill.boats, s.now, mut out)
     s.state.boats = out
+}
+
+/// Apply live readings in vessel order, then leave new machines in that same
+/// order after the bill. A repeated id on the bill must update every row.
+priv fn match_vessels(vessels: Vec<Vessel>, listed: Vec<bleet.boat.Vm>, now: u64, mut out: Vec<bleet.talk.Boat>) {
+    let rows: Option<Map<str, u64>> = if vessels.len() >= INDEX_BOATS && listed.len() >= INDEX_BOATS {
+        let at: Map<str, u64> = Map.new()
+        for i in 0..listed.len() { at.insert(listed[i].id.clone(), i) }
+        if at.len() == listed.len() { .Some(at) } else { .None }
+    } else { .None }
+    for v in vessels {
+        if rows is .Some(at) {
+            if at.get_cloned(v.st.id) is .Some(i) {
+                out[i].mine = true
+                if v.state is .Some(st) { out[i].cpu = st.cpu; out[i].jobs = running(st) }
+                continue
+            }
+        } else {
+            let found = false
+            for i in 0..listed.len() {
+                if listed[i].id != v.st.id { continue }
+                found = true
+                out[i].mine = true
+                if v.state is .Some(st) { out[i].cpu = st.cpu; out[i].jobs = running(st) }
+            }
+            if found { continue }
+        }
+        if v.gone { continue }
+        out.push(bleet.talk.Boat {
+            name: v.plan.name.clone(), size: v.plan.size.clone(), state: if v.ending { "ending" } else { v.st.state.clone() },
+            mine: true, age_ms: now - v.since, cores: bleet.boat.cores_of(v.plan.size),
+            cpu: if v.state is .Some(st) { st.cpu } else { 0 }, jobs: if v.state is .Some(st) { running(st) } else { 0 },
+        })
+    }
 }
 
 priv fn running(st: bleet.talk.State) -> u64 {
