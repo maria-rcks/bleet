@@ -397,8 +397,11 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Host, bleet.sys.C, std.sys.Proc
     let env = std.sys.inherited_env()
     let named: Set<str> = Set.new()
     for e in env { named.insert(name_of(e)) }
+    let shell = std.sys.command("/bin/sh")
+    for a in ["-lc", LOGIN_ENV] { std.sys.arg(mut shell, a) }
+    shell.timeout_ns = 10_000_000_000
     // What the job brings along counts more than what a login gives.
-    for e in login() { if !named.contains(name_of(e)) { env.push(e.clone()) } }
+    for e in login(bleet.config.home(), "/etc", shell) { if !named.contains(name_of(e)) { env.push(e.clone()) } }
     let cmd = std.sys.command("/bin/sh")
     // One word with spaces is a line for the shell itself.
     if args.len() == 3 && args[2].contains(" ") { for a in ["-c", args[2].clone()] { std.sys.arg(mut cmd, a) } } else {
@@ -426,13 +429,16 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Host, bleet.sys.C, std.sys.Proc
 
 priv fn name_of(e: str) -> str { e[0..std.bytes.find_byte(e, 0, e.len(), '=')].clone() }
 
+// A banner need not end in a newline. Mark the start with a record that cannot be a name=value pair.
+const LOGIN_ENV: str = "printf '\\000bleet-login\\000' && exec env -0"
+
 /// What a login gives this user, `PATH` above all. Its scripts can be changed by any job, so they only ever run
 /// inside a job. The next jobs take the answer from a file while no script has changed, for ten minutes.
-priv fn login() -> Vec<str> needs { std.sys.Host, bleet.sys.C } {
-    let home = bleet.config.home()
-    let stamp = ""
-    let scripts: Vec<str> = ["/etc/profile", "/etc/profile.d", "/etc/bash.bashrc", "$home/.profile", "$home/.bashrc"]
-    for e in std.sys.Fs.list("/etc/profile.d") ?? [] { scripts.push("/etc/profile.d/${e.name}") }
+priv fn login(home: str, etc: str, cmd: std.sys.Command) -> Vec<str> needs { std.sys.Host, bleet.sys.C } {
+    // Older caches may have a banner attached to the first name.
+    let stamp = "bleet-login-v2\n"
+    let scripts: Vec<str> = ["$etc/profile", "$etc/profile.d", "$etc/bash.bashrc", "$home/.profile", "$home/.bashrc"]
+    for e in std.sys.Fs.list("$etc/profile.d") ?? [] { scripts.push("$etc/profile.d/${e.name}") }
     for p in scripts { if bleet.sys.look(p) is .Some(st) { stamp.push("$p ${st.len} ${st.modified.ns} ${st.changed.ns}\n") } }
     let at = "$home/.bleet-login"
     let wall = std.sys.Clock.wall().ns
@@ -443,14 +449,38 @@ priv fn login() -> Vec<str> needs { std.sys.Host, bleet.sys.C } {
         for e in rest.split("\0") { if e.contains("=") { had.push(e.clone()) } }
         return had
     }
-    let cmd = std.sys.command("/bin/sh")
-    for a in ["-lc", "exec env -0"] { std.sys.arg(mut cmd, a) }
-    cmd.timeout_ns = 10_000_000_000
-    let got = std.sys.run_bytes(cmd, 1 << 20) catch { _ => return ["PATH=/usr/local/bin:/usr/bin:/bin", "HOME=$home"] }
+    let fallback: Vec<str> = ["PATH=/usr/local/bin:/usr/bin:/bin", "HOME=$home"]
+    let got = std.sys.run_bytes(cmd, 1 << 20) catch { _ => return fallback }
+    if !(got.status is .Code(0)) || got.truncated { return fallback }
+    let marker = "\0bleet-login\0"
+    let raw: [u8] = got.stdout
+    let start = std.bytes.find(raw, 0, raw.len, marker)
+    if start == raw.len { return fallback }
     let out: Vec<str> = []
-    for e in std.text.from_utf8_lossy(got.stdout).split("\0") { if e.contains("=") && !e.starts_with("=") && !e.starts_with("SUDO_") && !e.starts_with("_=") && !e.starts_with("SHLVL=") && !e.starts_with("OLDPWD=") { out.push(e.clone()) } }
+    for e in std.text.from_utf8_lossy(raw[start + marker.len()..raw.len]).split("\0") { if e.contains("=") && !e.starts_with("=") && !e.starts_with("SUDO_") && !e.starts_with("_=") && !e.starts_with("SHLVL=") && !e.starts_with("OLDPWD=") { out.push(e.clone()) } }
     let _ = bleet.sys.replace_private(at, "$stamp\0${std.text.join(out, "\0")}")
     out
+}
+
+test "login output keeps the first variable after a banner" {
+    provide { std.sys.Host, bleet.sys.C } {
+        let t = std.r#test.TempDir.with_prefix("bleet")?
+        defer std.r#test.TempDir.close(move t)?
+        let home = t.path()
+        let quiet = ""
+        for banner in ["", "welcome\n", "welcome", "a=b", "a=b\nmore\n"] {
+            // With no profile files the old cache stamp was empty.
+            std.sys.write_text("$home/.bleet-login", "\0a=bFIRST=broken")?
+            let cmd = std.sys.command("/bin/sh")
+            for a in ["-c", "printf '%s' \"$$1\"; $LOGIN_ENV", "sh", banner.clone()] { std.sys.arg(mut cmd, a) }
+            cmd.env = .Some(["PATH=/usr/bin:/bin", "FIRST=one=two\nline\n", "EMPTY=", "SUDO_FAKE=omit", "SHLVL=7", "OLDPWD=/test", "_=omit"])
+            let got = login(home, home, cmd)
+            assert got.contains("FIRST=one=two\nline\n") && got.contains("EMPTY=")
+            for e in got { assert !e.starts_with("SUDO_") && !e.starts_with("SHLVL=") && !e.starts_with("OLDPWD=") && !e.starts_with("_=") }
+            if banner.is_empty() { quiet = std.text.join(got, "\0") }
+            assert std.text.join(got, "\0") == quiet
+        }
+    }
 }
 
 /// NixOS keeps programs with rights of their own in one place, the others in another.
