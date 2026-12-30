@@ -309,8 +309,8 @@ const INDEX_BOATS: u64 = 32
 
 /// Passages and open connections refer to positions in this list. Keep their targets
 /// and adjust later positions when a completed machine leaves. Keep offer order too.
-priv fn retire_boats(mut vessels: Vec<Vessel>, mut passages: Vec<Passage>, mut conns: Vec<Conn>, mut former: Vec<FormerBoat>) -> bool needs { mutual.Native } {
-    let previous = former.len()
+priv fn retire_boats(mut vessels: Vec<Vessel>, mut passages: Vec<Passage>, mut conns: Vec<Conn>, mut former: Vec<FormerBoat>, mut at: Map<str, u64>) -> bool needs { mutual.Native } {
+    let updates: Vec<(FormerBoat, bool)> = []
     let b = vessels.len()
     while b > 0 {
         b -= 1
@@ -320,10 +320,10 @@ priv fn retire_boats(mut vessels: Vec<Vessel>, mut passages: Vec<Passage>, mut c
         let old = vessels.remove(b) ?? continue
         if old.circle is .Some(circle) { circle.close() }
         if !old.st.id.is_empty() {
-            former.push(FormerBoat {
+            updates.push((FormerBoat {
                 id: old.st.id.clone(), initial_bill: old.initial_bill,
                 cpu: if old.state is .Some(st) { st.cpu } else { 0 }, jobs: if old.state is .Some(st) { running(st) } else { 0 },
-            })
+            }, old.state is .Some(_)))
         }
         if b == vessels.len() { continue }
         for p in mut passages { if p.b != NONE && p.b > b { p.b -= 1 } }
@@ -336,14 +336,18 @@ priv fn retire_boats(mut vessels: Vec<Vessel>, mut passages: Vec<Passage>, mut c
             }
         }
     }
-    if previous == former.len() { return false }
-    // A stalled refresh needs just the last reading for each distinct id.
-    // Keep the same last-match precedence as the bill display.
-    if former.len() > 1 {
-        let seen: Set<str> = Set.new()
-        former.reverse()
-        former.retain({ old => seen.insert(old.id.clone()) })
-        former.reverse()
+    if updates.is_empty() { return false }
+    // Removal runs backwards. Apply readings in the same order as match_vessels.
+    // A missing state still establishes ownership, but only a reading can report zero.
+    while !updates.is_empty() {
+        let (next, measured) = updates.pop() ?? break
+        if at.get_cloned(next.id) is .Some(i) {
+            if measured { former[i] = next }
+            else { former[i].initial_bill = next.initial_bill }
+        } else {
+            at.insert(next.id.clone(), former.len())
+            former.push(next)
+        }
     }
     true
 }
@@ -402,21 +406,22 @@ test "gone machines leave only billing totals and keep every live route in order
             conns.push(Conn { w, gen: 1, watching: std.sys.Interest.empty(), role, pair: NONE, pair_gen: 0, ask: .None, asked: 0, told: false, job: "", attached: false, log_at: 0, ended: false, runs_told: 0, kept: [], aside: -1, looks: false, at_once: false, skip: false })
         }
         let former: Vec<FormerBoat> = []
-        retire_boats(mut vessels, mut passages, mut conns, mut former)
+        let at: Map<str, u64> = Map.new()
+        retire_boats(mut vessels, mut passages, mut conns, mut former, mut at)
         assert vessels.len() == 6 && vessels[0].st.state == "failed" && vessels[1].st.id == "bx_2"
         assert vessels[2].pid == 123 && vessels[3].st.id == "bx_5" && vessels[4].st.id == "bx_6" && vessels[5].st.id == "bx_7"
         assert passages[0].b == 1 && passages[1].b == NONE && passages[2].b == 5
         assert conns[0].role == .Through(3) && conns[1].role == .Boat(4) && conns[2].role == .Boat(5) && conns[3].role == .Through(5)
         assert former.len() == 2 && former.any({ x => x.id == "bx_3" && x.cpu == 13 && x.jobs == 2 })
         // Repeating the check with pending references must not duplicate the totals.
-        retire_boats(mut vessels, mut passages, mut conns, mut former)
+        retire_boats(mut vessels, mut passages, mut conns, mut former, mut at)
         assert former.len() == 2 && vessels.len() == 6
         let _ = passages.remove(0)?
         vessels[2].pid = 0
         vessels[2].state = .None
         conns[0].w.fd = -1
         conns[1].w.fd = -1
-        retire_boats(mut vessels, mut passages, mut conns, mut former)
+        retire_boats(mut vessels, mut passages, mut conns, mut former, mut at)
         assert former.len() == 6 && former.any({ x => x.id == "bx_4" && x.cpu == 0 && x.jobs == 0 })
         assert vessels.len() == 2 && vessels[0].st.state == "failed" && vessels[1].st.id == "bx_7"
         assert passages[0].b == NONE && passages[1].b == 1
@@ -455,18 +460,35 @@ test "gone machines leave only billing totals and keep every live route in order
         former = [FormerBoat { id: "bx_${i + 3}", cpu: 13 + i, jobs: 2, initial_bill: before } for i in 0..1025]
         for _ in 0..10 { let _ = read_bill(empty, false, before, mut former) }
         assert former.len() == 1025
+        at = Map.new()
+        for i in 0..former.len() { at.insert(former[i].id.clone(), i) }
         let later: Vec<Vessel> = []
-        for _ in 0..2 {
+        let no_passages: Vec<Passage> = []
+        let no_conns: Vec<Conn> = []
+        for k in 0..2 {
             let v = vessels[1].clone()
             v.st.id = "later"
             v.initial_bill = before
             v.gone = true
+            if k == 1 { v.state = .None }
             later.push(v)
-            assert retire_boats(mut later, mut passages, mut conns, mut former)
+            assert retire_boats(mut later, mut no_passages, mut no_conns, mut former, mut at)
             let _ = read_bill(empty, false, before, mut former)
             let _ = read_bill("{", false, after, mut former)
-            assert former.len() == 1026
+            assert former.len() == 1026 && at.len() == 1026
+            assert former[1025].cpu == 17 && former[1025].jobs == 2
         }
+        // Duplicate plans can retire together. A later zero reading is real.
+        for k in 0..3 {
+            let v = vessels[1].clone()
+            v.st.id = "later"
+            v.gone = true
+            if k == 1 { v.state = .Some(bleet.talk.State { name: "idle" }) }
+            if k == 2 { v.state = .None }
+            later.push(v)
+        }
+        assert retire_boats(mut later, mut no_passages, mut no_conns, mut former, mut at)
+        assert later.is_empty() && former.len() == 1026 && former[1025].cpu == 0 && former[1025].jobs == 0
         let late = read_bill(listed, false, after, mut former)
         assert former.len() == 1 && former[0].id == late.boats[0].id && former[0].cpu == 13 && former[0].jobs == 2
         let _ = read_bill(empty, false, after, mut former)
@@ -530,7 +552,7 @@ fn Serve.measure_boats(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.N
         if !s.vessels[b].gone { s.measure_boat(b, idle_ms) }
         if s.vessels[b].gone && s.vessels[b].pid == 0 { retired = true }
     }
-    let new_totals = retired && retire_boats(mut s.vessels, mut s.passages, mut s.conns, mut s.former_boats)
+    let new_totals = retired && retire_boats(mut s.vessels, mut s.passages, mut s.conns, mut s.former_boats, mut s.former_at)
     // Collect the last child even if this machine stopped using cloud machines.
     let checking = s.bill_pid > 0
     let due = bill_due(mut s.bill_pid, s.billed, s.now)
@@ -556,23 +578,24 @@ fn Serve.measure_boats(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.N
         .Some((f.inode, f.modified.ns))
     } else { .None }
     let bill = read_bill(bleet.sys.text(file), pending, version, mut s.former_boats)
+    // Only pruning can change existing positions. Release removed ids even while disabled.
+    if s.former_at.len() != s.former_boats.len() {
+        s.former_at = Map.new()
+        for i in 0..s.former_boats.len() { s.former_at.insert(s.former_boats[i].id.clone(), i) }
+    }
     if disabled { return }
     let wall = s.wall / 1_000_000_000
     s.state.boat_known = bill.cost_known(wall)
     s.state.boat_cents = bill.cents
     s.state.boat_since = bill.since
-    let former_at: Option<Map<str, u64>> = if s.former_boats.len() >= INDEX_BOATS && bill.boats.len() >= INDEX_BOATS {
-        let at: Map<str, u64> = Map.new()
-        for i in 0..s.former_boats.len() { at.insert(s.former_boats[i].id.clone(), i) }
-        .Some(at)
-    } else { .None }
     let out: Vec<bleet.talk.Boat> = []
     for x in bill.boats {
         let one = bleet.talk.Boat { name: x.name.clone(), size: x.size.clone(), state: x.state.clone(), age_ms: std.num.max(wall - x.born_s, 0).to_u64() * 1000, cores: x.cores }
-        if former_at is .Some(at) {
-            if at.get_cloned(x.id) is .Some(i) { one.mine = true; one.cpu = s.former_boats[i].cpu; one.jobs = s.former_boats[i].jobs; s.former_boats[i].initial_bill = .None }
-        } else {
-            for old in mut s.former_boats { if old.id == x.id { one.mine = true; one.cpu = old.cpu; one.jobs = old.jobs; old.initial_bill = .None } }
+        if s.former_at.get_cloned(x.id) is .Some(i) {
+            one.mine = true
+            one.cpu = s.former_boats[i].cpu
+            one.jobs = s.former_boats[i].jobs
+            s.former_boats[i].initial_bill = .None
         }
         out.push(one)
     }
