@@ -20,7 +20,7 @@ fn Serve.job_state(s: Serve, j: u64) -> bleet.talk.Job {
     bleet.talk.Job {
         id: x.spec.id.clone(), from: x.spec.from.clone(), what: x.spec.what.clone(), cores: x.spec.cores, memory_mb: x.spec.memory_mb,
         state: match x.stage { .Held | .Sending => "sending", .Running => "running", .Done => if end.lost { "lost" } else if end.code == 0 { "done" } else { "failed" } },
-        age_ms: s.now - x.since, cpu: x.cpu, mb: x.mb, code: end.code, why: end.why, line: x.spec.line.clone(), place: x.spec.place.clone(),
+        age_ms: s.now - x.since, cpu: x.cpu, mb: x.mb, code: end.code, why: end.why.clone(), line: x.spec.line.clone(), place: x.spec.place.clone(),
     }
 }
 

@@ -39,7 +39,7 @@ pub fn close(mut out: std.bytes.Bytes) { out.push_byte('}') }
 pub fn is_key(raw: [u8], want: str) -> bool { std.json.key_eq(raw, want) }
 
 /// Reads an object field by field. A bit in `needed` is a field that has to be there, and `names` has all of them.
-pub fn object<T: Json>(c: std.json.Cursor, needed: u64, names: str, strict: bool) -> T fails { std.json.Bad } {
+pub fn object<T: Json + std.Storable>(c: std.json.Cursor, needed: u64, names: str, strict: bool) -> T fails { std.json.Bad } {
     let x: T = Json.blank()
     let seen: u64 = 0
     let at = c

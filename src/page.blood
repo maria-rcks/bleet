@@ -67,7 +67,10 @@ fn eater(e: bleet.talk.Eater) -> bleet.talk.Eater { bleet.talk.Eater { name: ble
 pub fn disk_name(s: str) -> str { if s == "/" { "/" } else { "/${bleet.talk.plain_name(s)}" } }
 
 fn one(x: bleet.talk.Seen, at: i64, names: Vec<str>) -> Machine {
-    let s = x.state ?? bleet.talk.State { name: x.name.clone() }
+    if x.state is .Some(s) { told(x, s, at, names) } else { told(x, bleet.talk.State { name: x.name.clone() }, at, names) }
+}
+
+fn told(x: bleet.talk.Seen, s: bleet.talk.State, at: i64, names: Vec<str>) -> Machine {
     // What a silent machine said last still counts from when it said it.
     let heard = at - x.silent_ms.to_i64()
     Machine {

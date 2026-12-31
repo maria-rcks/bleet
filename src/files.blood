@@ -123,7 +123,7 @@ priv fn paths(root: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process, bleet.
 
 /// Looks at everything inside `root`, by the ignore files inside it alone unless `all`.
 priv fn rules(root: str, all: bool) -> walk.Options {
-    let o = walk.Options.new([root.clone()])
+    let o = walk.Options.new([std.path.OsPath.from_str(root)])
     o.hidden = true
     o.no_ignore = all
     o.gitignore = .Always
@@ -138,7 +138,7 @@ priv fn rules(root: str, all: bool) -> walk.Options {
 pub fn walked(root: str, all: bool) -> Vec<str> needs { std.sys.Fs } {
     let w = walk.Walk.new(rules(root, all))
     let out: Vec<str> = []
-    while w.next() is .Some(e) { if e.kind != .Dir { out.push(e.rel.clone()) } }
+    while w.next() is .Some(e) { if e.kind != .Dir { out.push(e.rel.to_str_lossy()) } }
     out
 }
 
@@ -877,7 +877,7 @@ pub fn opened(root: str, all: bool) -> Vec<str> needs { std.sys.Fs, bleet.sys.C 
         let changed = open_one(root)
         out = []
         let w = walk.Walk.new(rules(root, all))
-        while w.next() is .Some(e) { if e.kind == .Dir { out.push(e.rel.clone()); if open_one("$root/${e.rel}") { changed = true } } }
+        while w.next() is .Some(e) { if e.kind == .Dir { let rel = e.rel.to_str_lossy(); if open_one("$root/$rel") { changed = true }; out.push(rel) } }
         if !changed { break }
     }
     out
@@ -911,7 +911,7 @@ pub fn survey(root: str, memory: Memory) -> Survey needs { std.sys.Fs, bleet.sys
     // One walk finds both. Only a folder that was closed shows what is in it the next time.
     let closed = open_one(root)
     let w = walk.Walk.new(rules(root, false))
-    while w.next() is .Some(e) { if e.kind != .Dir { all.push(e.rel.clone()) } else { s.dirs.push(e.rel.clone()); if open_one("$root/${e.rel}") { closed = true } } }
+    while w.next() is .Some(e) { let rel = e.rel.to_str_lossy(); if e.kind != .Dir { all.push(rel) } else { if open_one("$root/$rel") { closed = true }; s.dirs.push(rel) } }
     if closed { s.dirs = opened(root, false); all = walked(root, false) }
     let used: Set<str> = Set.new()
     let last = ""
