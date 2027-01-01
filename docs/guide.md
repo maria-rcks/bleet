@@ -24,7 +24,7 @@ bleet: 3 files came back
 
 Build it with `blood pkg fetch` and then `blood build bleet.main --opt s -o ./bleet` (Blood 0.0.30, clang 16 or newer, lld).
 
-The same source gives the same file, byte for byte, with the same tools and in a fresh clone. On Ubuntu 24.04 with Blood 0.0.28, clang 18.1.3, LLD 18.1.3 and GCC 13.3.0 (for the files a program starts with), the source of commit 1378fe1 gives 2,146,056 bytes with the sha256 `ff9fbfe5ee53304e93d5cf301fb29b674ec26bd01520c1f17afd956c20f43720`. Two things change the file. Without lld, Blood links with GNU ld, and the file is 2.5 MB. And in a folder where another version was built before, the compiler reuses that work and puts the functions in another order: delete `.blood` there before you compare.
+The same source gives the same file, byte for byte, with the same tools and in a fresh clone. On Ubuntu 24.04 with Blood 0.0.30, clang 18.1.3, LLD 18.1.3 and GCC 13.3.0 (for the files a program starts with), the source of commit 635360a gives 2,015,936 bytes with the sha256 `60cf4a26d21a4f3d3ca377cab9a34e230441be98324171612d955b70c51c2b9e`. Two things change the file. Without lld, Blood links with GNU ld, and the file is 2.5 MB. And in a folder where another version was built before, the compiler reuses that work and puts the functions in another order: delete `.blood` there before you compare.
 
 A machine that takes jobs needs Linux with systemd, `sudo` and OpenSSL 3. One that sends them needs OpenSSL 3, and `git` for folders that are git checkouts. The page shows more where there are `sqlite3` and `curl`. For a Mac, run `docs/build-mac.sh DIR` on Linux: that program has OpenSSL inside and needs nothing installed.
 
