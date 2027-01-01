@@ -19,7 +19,7 @@ Best in 9 of 15 tests, level in 3, behind in 3. ssh, tar and rsync set no limits
 ## Build
 
 ```sh
-blood pkg fetch && blood build bleet.main --opt s -o ./bleet     # Blood 0.0.28, clang 16 or newer, lld
+blood pkg fetch && blood build bleet.main --opt s -o ./bleet     # Blood 0.0.30, clang 16 or newer, lld
 bleet run --cores 8 --memory 16g --back dist -- make release
 ```
 

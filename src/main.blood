@@ -54,7 +54,7 @@ priv fn options(args: Vec<str>) -> bleet.run.Options fails { bleet.sys.Trouble }
 
 priv fn verb_of(args: Vec<str>) -> str { if args.is_empty() { "--help" } else { args[0].clone() } }
 
-priv fn go(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } fails { bleet.sys.Trouble } {
+priv fn go(args: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys, std.os.Libc } fails { bleet.sys.Trouble } {
     let verb = verb_of(args)
     let rest = if args.len() > 1 { args.slice(1, args.len()) } else { [] }
     if verb == "run" { return bleet.run.run(options(rest)?)? }
@@ -90,7 +90,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     // A connection that breaks is an error to handle and not a reason to end.
     let args = std.os.args()
     if verb_uses_network(args) { std.sys.Process.ignore_sigpipe() }
-    provide { bleet.sys.C, std.sys.ProcSys, std.Unsafe, std.tasks.Tasks = std.tasks.PoolTasks } { provide { mutual.Native } {
+    provide { bleet.sys.C, std.sys.ProcSys, std.os.Libc, std.Unsafe, std.tasks.Tasks = std.tasks.PoolTasks } { provide { mutual.Native } {
         try { go(args)? } catch { bleet.sys.Trouble { why } => {
             if verb_of(args) == "serve" { bleet.serve.log("ends: $why") } else { std.sys.Stdio.eprintln("bleet: $why") }
             bleet.run.FAILED

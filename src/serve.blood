@@ -190,7 +190,7 @@ pub fn Serve.mine(s: Serve) -> bleet.config.Machine { s.cfg.machines[s.me].clone
 
 priv fn config_file() -> std.sys.Stat needs { std.sys.Env, bleet.sys.C } { bleet.sys.look("${bleet.config.folder()}/bleet.json") ?? std.sys.stat_meta(std.sys.zero_stat()) }
 
-pub fn run() needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } fails { bleet.sys.Trouble } {
+pub fn run() needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys, std.os.Libc } fails { bleet.sys.Trouble } {
     if bleet.sys.C.getuid() == 0 { fail bleet.sys.Trouble { why: "the agent does not run as root" } }
     std.sys.Process.ignore_sigpipe()
     let lib = bleet.config.library()?
@@ -315,7 +315,7 @@ priv fn listen(a: std.sys.SocketAddr) -> i32 needs { std.sys.Net, std.sys.Clock,
     -1
 }
 
-priv fn take_one(listener: i32) -> i32 needs { std.sys.Net } {
+priv fn take_one(listener: i32) -> i32 needs { std.sys.Net, std.os.Libc } {
     let l = std.os.from_raw(listener)
     let got = try std.sys.Net.accept_nonblocking(l)
     let _ = std.os.into_raw(move l)
@@ -327,7 +327,7 @@ priv fn Serve.is_expected(s: Serve, from: str) -> bool {
     !from.is_empty() && s.cfg.machines.any({ m => s.cfg.is_at(m.name, from) })
 }
 
-priv fn Serve.accept(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+priv fn Serve.accept(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys, std.os.Libc } {
     for _ in 0..16 {
         let fd = take_one(s.listener)
         if fd < 0 { return }
@@ -340,7 +340,7 @@ priv fn Serve.accept(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Nat
     }
 }
 
-priv fn Serve.accept_page(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys } {
+priv fn Serve.accept_page(mut s: Serve) needs { std.sys.Host, bleet.sys.C, mutual.Native, std.sys.ProcSys, std.os.Libc } {
     for _ in 0..16 {
         let fd = take_one(s.page)
         if fd < 0 { return }

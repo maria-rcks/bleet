@@ -170,7 +170,7 @@ pub fn run(move o: Options) -> u8 needs { std.tasks.Tasks, std.sys.Host, bleet.s
                 if won.len() > 0 && won[0].offer is .Some(_) { r.take(mut won[0].w, false) }
             }
             // Whoever holds a place for us has to hear that we are still here.
-            while !done.wait_timeout(20_000_000) { if won.len() > 0 { r.keep_warm(mut won[0].w) } }
+            while !done.wait_timeout(20_000_000) { if won.len() > 0 { keep_warm(mut won[0].w) } }
             std.tasks.Task.join_ok(move look)
         }
         std.sync.WaitFlag.close(move done)
@@ -336,11 +336,10 @@ priv fn Run.take(r: Run, mut w: bleet.wire.Wire, early: bool) needs { std.sys.En
     w.flush(now())
 }
 
-priv fn Run.keep_warm(r: Run, mut w: bleet.wire.Wire) needs { std.sys.Clock, bleet.sys.C, mutual.Native } {
+priv fn keep_warm(mut w: bleet.wire.Wire) needs { std.sys.Clock, bleet.sys.C, mutual.Native } {
     let t = now()
     if w.is_open() && t - w.sent > ALIVE_MS / 2 { w.send(bleet.talk.PING, "") }
     w.flush(t)
-    let _ = r
 }
 
 priv fn Run.check_signals(mut r: Run, s: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } {
